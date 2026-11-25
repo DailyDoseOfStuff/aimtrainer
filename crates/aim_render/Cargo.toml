@@ -1,0 +1,18 @@
+[package]
+name = "aim_render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aim_core.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+egui.workspace = true
+egui-winit.workspace = true
+egui-wgpu.workspace = true
+serde.workspace = true
+log.workspace = true
