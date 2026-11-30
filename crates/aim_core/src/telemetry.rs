@@ -93,6 +93,11 @@ impl TelemetryRing {
     }
 
     pub fn summarize(&self) -> LatencySummary {
+        let mut scratch = Vec::new();
+        self.summarize_into(&mut scratch)
+    }
+
+    pub fn summarize_into(&self, scratch: &mut Vec<u64>) -> LatencySummary {
         let frame_slice = self.frame_times_ns.active_slice();
         let render_slice = self.render_submit_ns.active_slice();
         let input_slice = self.input_proc_ns.active_slice();
@@ -109,12 +114,13 @@ impl TelemetryRing {
                 } else {
                     0.0
                 };
-                let mut sorted = frame_slice.to_vec();
-                sorted.sort_unstable();
-                let p50 = percentile_sorted(&sorted, 50.0) as f64 / 1_000_000.0;
-                let p95 = percentile_sorted(&sorted, 95.0) as f64 / 1_000_000.0;
-                let p99 = percentile_sorted(&sorted, 99.0) as f64 / 1_000_000.0;
-                let max = sorted[sorted.len() - 1] as f64 / 1_000_000.0;
+                scratch.clear();
+                scratch.extend_from_slice(frame_slice);
+                scratch.sort_unstable();
+                let p50 = percentile_sorted(scratch, 50.0) as f64 / 1_000_000.0;
+                let p95 = percentile_sorted(scratch, 95.0) as f64 / 1_000_000.0;
+                let p99 = percentile_sorted(scratch, 99.0) as f64 / 1_000_000.0;
+                let max = scratch[scratch.len() - 1] as f64 / 1_000_000.0;
                 (fps, mean_ns / 1_000_000.0, p50, p95, p99, max)
             };
 
@@ -123,9 +129,10 @@ impl TelemetryRing {
         } else {
             let sum_ns: u128 = render_slice.iter().map(|&x| x as u128).sum();
             let mean_ms = (sum_ns as f64 / render_slice.len() as f64) / 1_000_000.0;
-            let mut sorted = render_slice.to_vec();
-            sorted.sort_unstable();
-            let p99_ms = percentile_sorted(&sorted, 99.0) as f64 / 1_000_000.0;
+            scratch.clear();
+            scratch.extend_from_slice(render_slice);
+            scratch.sort_unstable();
+            let p99_ms = percentile_sorted(scratch, 99.0) as f64 / 1_000_000.0;
             (mean_ms, p99_ms)
         };
 
@@ -134,10 +141,11 @@ impl TelemetryRing {
         } else {
             let sum_ns: u128 = input_slice.iter().map(|&x| x as u128).sum();
             let mean_us = (sum_ns as f64 / input_slice.len() as f64) / 1_000.0;
-            let mut sorted = input_slice.to_vec();
-            sorted.sort_unstable();
-            let p99_us = percentile_sorted(&sorted, 99.0) as f64 / 1_000.0;
-            let max_us = sorted[sorted.len() - 1] as f64 / 1_000.0;
+            scratch.clear();
+            scratch.extend_from_slice(input_slice);
+            scratch.sort_unstable();
+            let p99_us = percentile_sorted(scratch, 99.0) as f64 / 1_000.0;
+            let max_us = scratch[scratch.len() - 1] as f64 / 1_000.0;
             (mean_us, p99_us, max_us)
         };
 
@@ -165,6 +173,13 @@ fn percentile_sorted(sorted: &[u64], p: f64) -> u64 {
     let rank = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[idx]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MemoryTelemetry {
+    pub gpu_vram_bytes: u64,
+    pub working_set_bytes: u64,
+    pub private_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -267,5 +282,34 @@ mod tests {
         assert_eq!(ring.frame_sample_count(), 0);
         assert_eq!(ring.total_frames(), 0);
         assert_eq!(ring.summarize().sample_count, 0);
+    }
+
+    #[test]
+    fn summarize_into_matches_summarize_and_reuses_scratch_capacity() {
+        let mut ring = TelemetryRing::new();
+        for i in 1..=256_u64 {
+            ring.record_frame(i * 1_000_000, i * 250_000);
+            ring.record_input_proc(i * 500);
+        }
+
+        let expected = ring.summarize();
+        let mut scratch = Vec::new();
+        let s1 = ring.summarize_into(&mut scratch);
+        let cap_after_first = scratch.capacity();
+        assert_eq!(s1, expected);
+        assert!(cap_after_first >= 256);
+
+        let s2 = ring.summarize_into(&mut scratch);
+        assert_eq!(s2, expected);
+        assert_eq!(scratch.capacity(), cap_after_first);
+
+        let mem = MemoryTelemetry {
+            gpu_vram_bytes: 1_048_576,
+            working_set_bytes: 32_000_000,
+            private_bytes: 24_000_000,
+        };
+        let json = serde_json::to_string(&mem).unwrap();
+        let parsed: MemoryTelemetry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, mem);
     }
 }

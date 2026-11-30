@@ -1,6 +1,16 @@
 use std::f32::consts::{PI, TAU};
 
 pub const MAX_TARGET_INSTANCES: usize = 256;
+pub const MAX_PARTICLES: usize = 1024;
+pub const MAX_IMPULSES_PER_FRAME: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HumanoidMeshParts {
+    pub body_index_start: u32,
+    pub body_index_count: u32,
+    pub head_index_start: u32,
+    pub head_index_count: u32,
+}
 
 pub const ARENA_BOUNDS_MIN: [f32; 3] = [-8.0, 0.0, -13.0];
 pub const ARENA_BOUNDS_MAX: [f32; 3] = [8.0, 7.0, 6.0];
@@ -138,6 +148,137 @@ pub fn build_uv_sphere(stacks: u32, slices: u32) -> (Vec<SphereVertex>, Vec<u16>
     (vertices, indices)
 }
 
+/// Builds a normalized humanoid mesh (capsule torso + distinct head sphere) centered
+/// in `Y in [-1.0, +1.0]` with outward normals and outward CCW triangle winding.
+pub fn build_humanoid_mesh() -> (Vec<SphereVertex>, Vec<u16>) {
+    let (vertices, indices, _) = build_humanoid_mesh_with_parts();
+    (vertices, indices)
+}
+
+/// Builds the humanoid mesh along with contiguous body and head index ranges so
+/// M3.5 `Headshot` bots can reuse the same pre-uploaded VRAM vertex/index buffers.
+pub fn build_humanoid_mesh_with_parts() -> (Vec<SphereVertex>, Vec<u16>, HumanoidMeshParts) {
+    let slices = 24_u32;
+    let hemi_stacks = 8_u32;
+    let head_stacks = 14_u32;
+    let stride = slices + 1;
+
+    let torso_radius = 0.34_f32;
+    let torso_y_bot = -0.66_f32; // bottom pole at -0.66 - 0.34 = -1.00
+    let torso_y_top = 0.20_f32; // top shoulder at 0.20 + 0.34 = +0.54
+    let head_radius = 0.24_f32;
+    let head_y_center = 0.76_f32; // top of head at 0.76 + 0.24 = +1.00
+
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+
+    // 1. Capsule torso (top hemisphere -> cylinder wall -> bottom hemisphere)
+    let torso_base = vertices.len() as u16;
+    for i in 0..=hemi_stacks {
+        let phi = (PI * 0.5) * (i as f32) / (hemi_stacks as f32);
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        for j in 0..=slices {
+            let theta = TAU * (j as f32) / (slices as f32);
+            let nx = sin_phi * theta.cos();
+            let ny = cos_phi;
+            let nz = sin_phi * theta.sin();
+            vertices.push(SphereVertex {
+                position: [
+                    nx * torso_radius,
+                    torso_y_top + ny * torso_radius,
+                    nz * torso_radius,
+                ],
+                normal: [nx, ny, nz],
+            });
+        }
+    }
+    for i in 0..=hemi_stacks {
+        let phi = (PI * 0.5) + (PI * 0.5) * (i as f32) / (hemi_stacks as f32);
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        for j in 0..=slices {
+            let theta = TAU * (j as f32) / (slices as f32);
+            let nx = sin_phi * theta.cos();
+            let ny = cos_phi;
+            let nz = sin_phi * theta.sin();
+            vertices.push(SphereVertex {
+                position: [
+                    nx * torso_radius,
+                    torso_y_bot + ny * torso_radius,
+                    nz * torso_radius,
+                ],
+                normal: [nx, ny, nz],
+            });
+        }
+    }
+
+    let torso_rings = 2 * hemi_stacks + 2;
+    for r in 0..(torso_rings - 1) {
+        for j in 0..slices {
+            let a = torso_base + (r * stride + j) as u16;
+            let b = torso_base + ((r + 1) * stride + j) as u16;
+            let c = torso_base + ((r + 1) * stride + j + 1) as u16;
+            let d = torso_base + (r * stride + j + 1) as u16;
+
+            if r > 0 {
+                indices.extend_from_slice(&[a, d, c]);
+            }
+            if r + 1 < torso_rings - 1 {
+                indices.extend_from_slice(&[a, c, b]);
+            }
+        }
+    }
+    let body_index_count = indices.len() as u32;
+
+    // 2. Distinct head sphere
+    let head_index_start = indices.len() as u32;
+    let head_base = vertices.len() as u16;
+    for i in 0..=head_stacks {
+        let phi = PI * (i as f32) / (head_stacks as f32);
+        let sin_phi = phi.sin();
+        let cos_phi = phi.cos();
+        for j in 0..=slices {
+            let theta = TAU * (j as f32) / (slices as f32);
+            let nx = sin_phi * theta.cos();
+            let ny = cos_phi;
+            let nz = sin_phi * theta.sin();
+            vertices.push(SphereVertex {
+                position: [
+                    nx * head_radius,
+                    head_y_center + ny * head_radius,
+                    nz * head_radius,
+                ],
+                normal: [nx, ny, nz],
+            });
+        }
+    }
+    for i in 0..head_stacks {
+        for j in 0..slices {
+            let a = head_base + (i * stride + j) as u16;
+            let b = head_base + ((i + 1) * stride + j) as u16;
+            let c = head_base + ((i + 1) * stride + j + 1) as u16;
+            let d = head_base + (i * stride + j + 1) as u16;
+
+            if i > 0 {
+                indices.extend_from_slice(&[a, d, c]);
+            }
+            if i + 1 < head_stacks {
+                indices.extend_from_slice(&[a, c, b]);
+            }
+        }
+    }
+    let head_index_count = indices.len() as u32 - head_index_start;
+
+    let parts = HumanoidMeshParts {
+        body_index_start: 0,
+        body_index_count,
+        head_index_start,
+        head_index_count,
+    };
+    (vertices, indices, parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +355,91 @@ mod tests {
                 "sphere triangle is not outward CCW: geom={geom_normal:?}, centroid={centroid:?}"
             );
         }
+    }
+
+    #[test]
+    fn humanoid_mesh_has_outward_ccw_normals_and_unit_height() {
+        let (verts, idx, parts) = build_humanoid_mesh_with_parts();
+        assert!(!verts.is_empty());
+        assert!(!idx.is_empty());
+        assert_eq!(parts.body_index_start, 0);
+        assert!(parts.body_index_count > 0);
+        assert_eq!(parts.head_index_start, parts.body_index_count);
+        assert!(parts.head_index_count > 0);
+        assert_eq!(
+            (parts.body_index_count + parts.head_index_count) as usize,
+            idx.len()
+        );
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for v in &verts {
+            let n = Vec3::from(v.normal);
+            assert!(
+                (n.length() - 1.0).abs() < 1e-5,
+                "humanoid vertex normal is not unit length: {n:?}"
+            );
+            min_y = min_y.min(v.position[1]);
+            max_y = max_y.max(v.position[1]);
+        }
+        assert!(
+            (min_y - (-1.0)).abs() < 1e-4 && (max_y - 1.0).abs() < 1e-4,
+            "humanoid height should span [-1.0, +1.0], got [{min_y}, {max_y}]"
+        );
+
+        let body_idx = &idx[parts.body_index_start as usize
+            ..(parts.body_index_start + parts.body_index_count) as usize];
+        let (body_tris, rem) = body_idx.as_chunks::<3>();
+        assert!(rem.is_empty());
+        for tri in body_tris {
+            let v0 = verts[tri[0] as usize];
+            let v1 = verts[tri[1] as usize];
+            let v2 = verts[tri[2] as usize];
+            let p0 = Vec3::from(v0.position);
+            let p1 = Vec3::from(v1.position);
+            let p2 = Vec3::from(v2.position);
+            let geom_normal = (p1 - p0).cross(p2 - p0);
+            assert!(
+                geom_normal.length() > 1e-7,
+                "degenerate humanoid body triangle: {tri:?}"
+            );
+            let avg_n =
+                (Vec3::from(v0.normal) + Vec3::from(v1.normal) + Vec3::from(v2.normal)) / 3.0;
+            assert!(
+                geom_normal.dot(avg_n) > 0.0,
+                "humanoid body triangle is not outward CCW"
+            );
+            let centroid = (p0 + p1 + p2) / 3.0;
+            let spine = Vec3::new(0.0, centroid.y.clamp(-0.66, 0.20), 0.0);
+            assert!(
+                geom_normal.dot(centroid - spine) > 0.0,
+                "humanoid body triangle does not face outward from capsule axis"
+            );
+        }
+
+        let head_idx = &idx[parts.head_index_start as usize
+            ..(parts.head_index_start + parts.head_index_count) as usize];
+        let (head_tris, rem) = head_idx.as_chunks::<3>();
+        assert!(rem.is_empty());
+        let head_center = Vec3::new(0.0, 0.76, 0.0);
+        for tri in head_tris {
+            let p0 = Vec3::from(verts[tri[0] as usize].position);
+            let p1 = Vec3::from(verts[tri[1] as usize].position);
+            let p2 = Vec3::from(verts[tri[2] as usize].position);
+            let geom_normal = (p1 - p0).cross(p2 - p0);
+            assert!(
+                geom_normal.length() > 1e-7,
+                "degenerate humanoid head triangle: {tri:?}"
+            );
+            let centroid = (p0 + p1 + p2) / 3.0;
+            assert!(
+                geom_normal.dot(centroid - head_center) > 0.0,
+                "humanoid head triangle is not outward CCW"
+            );
+        }
+
+        let (plain_v, plain_i) = build_humanoid_mesh();
+        assert_eq!(plain_v, verts);
+        assert_eq!(plain_i, idx);
     }
 }

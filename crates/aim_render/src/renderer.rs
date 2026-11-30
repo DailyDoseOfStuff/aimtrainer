@@ -5,17 +5,21 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::arena::{
-    ArenaVertex, MAX_TARGET_INSTANCES, SphereVertex, build_arena_mesh, build_uv_sphere,
+    ArenaVertex, MAX_IMPULSES_PER_FRAME, MAX_PARTICLES, MAX_TARGET_INSTANCES, SphereVertex,
+    build_arena_mesh, build_humanoid_mesh, build_uv_sphere,
 };
 use crate::config::{
-    BackendPreference, PresentModePreference, RenderError, RenderSnapshot, RenderTimings,
-    RendererConfig, TargetRenderInstance,
+    BackendPreference, FrameEffects, HitEffectEvent, OffscreenEffectStep, OffscreenRenderReport,
+    PresentModePreference, RenderError, RenderSnapshot, RenderTimings, RendererConfig,
+    TargetComputeMeta, TargetMeshKind, TargetRenderInstance, VramStats,
 };
+use crate::memory::{ProcessMemoryStats, query_process_memory_stats};
 use crate::ui::UiOverlay;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_OVERLAY_QUADS: usize = 10;
+const PARTICLES_PER_IMPULSE: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -23,6 +27,46 @@ struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     light_dir: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct SimUniforms {
+    time_params: [f32; 4],
+    counts: [u32; 4],
+    camera_pos: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct TargetGpuInstance {
+    model_cols: [[f32; 4]; 4],
+    color_flash: [f32; 4],
+    shade_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParticleStateGpu {
+    pos_life: [f32; 4],
+    vel_max_life: [f32; 4],
+    color_size: [f32; 4],
+    kind_extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParticleRenderGpu {
+    pos_size: [f32; 4],
+    color_alpha: [f32; 4],
+    vel_kind: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParticleMetaGpu {
+    next_slot: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -56,50 +100,141 @@ struct SceneCore {
     sphere_vb: wgpu::Buffer,
     sphere_ib: wgpu::Buffer,
     sphere_index_count: u32,
-    target_instance_buf: wgpu::Buffer,
+    humanoid_vb: wgpu::Buffer,
+    humanoid_ib: wgpu::Buffer,
+    humanoid_index_count: u32,
+    target_input_buf: wgpu::Buffer,
+    target_meta_buf: wgpu::Buffer,
+    target_gpu_buf: wgpu::Buffer,
+    particle_state_buf: wgpu::Buffer,
+    particle_render_buf: wgpu::Buffer,
+    impulse_buf: wgpu::Buffer,
+    particle_meta_buf: wgpu::Buffer,
+    sim_uniform_buf: wgpu::Buffer,
+    sim_compute_bind_group: wgpu::BindGroup,
+    cs_targets_pipeline: wgpu::ComputePipeline,
+    cs_particles_step_pipeline: wgpu::ComputePipeline,
+    cs_particles_spawn_pipeline: wgpu::ComputePipeline,
     frame_uniform_buf: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     overlay_uniform_buf: wgpu::Buffer,
     overlay_bind_group: wgpu::BindGroup,
     arena_pipeline: wgpu::RenderPipeline,
     target_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
 }
 
 impl SceneCore {
     fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
-        let (arena_verts, arena_indices) = build_arena_mesh();
-        let (sphere_verts, sphere_indices) = build_uv_sphere(24, 36);
+        let (arena_vb, arena_ib, arena_index_count) = {
+            let (arena_verts, arena_indices) = build_arena_mesh();
+            let vb = create_buffer_init(
+                device,
+                "arena_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&arena_verts),
+            );
+            let ib = create_buffer_init(
+                device,
+                "arena_ib",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(&arena_indices),
+            );
+            (vb, ib, arena_indices.len() as u32)
+        };
 
-        let arena_vb = create_buffer_init(
-            device,
-            "arena_vb",
-            wgpu::BufferUsages::VERTEX,
-            bytemuck::cast_slice(&arena_verts),
-        );
-        let arena_ib = create_buffer_init(
-            device,
-            "arena_ib",
-            wgpu::BufferUsages::INDEX,
-            bytemuck::cast_slice(&arena_indices),
-        );
-        let sphere_vb = create_buffer_init(
-            device,
-            "sphere_vb",
-            wgpu::BufferUsages::VERTEX,
-            bytemuck::cast_slice(&sphere_verts),
-        );
-        let sphere_ib = create_buffer_init(
-            device,
-            "sphere_ib",
-            wgpu::BufferUsages::INDEX,
-            bytemuck::cast_slice(&sphere_indices),
-        );
+        let (sphere_vb, sphere_ib, sphere_index_count) = {
+            let (sphere_verts, sphere_indices) = build_uv_sphere(24, 36);
+            let vb = create_buffer_init(
+                device,
+                "sphere_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&sphere_verts),
+            );
+            let ib = create_buffer_init(
+                device,
+                "sphere_ib",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(&sphere_indices),
+            );
+            (vb, ib, sphere_indices.len() as u32)
+        };
 
-        let target_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("target_instance_buf"),
+        let (humanoid_vb, humanoid_ib, humanoid_index_count) = {
+            let (humanoid_verts, humanoid_indices) = build_humanoid_mesh();
+            let vb = create_buffer_init(
+                device,
+                "humanoid_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&humanoid_verts),
+            );
+            let ib = create_buffer_init(
+                device,
+                "humanoid_ib",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(&humanoid_indices),
+            );
+            (vb, ib, humanoid_indices.len() as u32)
+        };
+
+        let target_input_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("target_input_buf"),
             size: (MAX_TARGET_INSTANCES * std::mem::size_of::<TargetRenderInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let target_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("target_meta_buf"),
+            size: (MAX_TARGET_INSTANCES * std::mem::size_of::<TargetComputeMeta>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let target_gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("target_gpu_buf"),
+            size: (MAX_TARGET_INSTANCES * std::mem::size_of::<TargetGpuInstance>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let particle_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle_state_buf"),
+            size: (MAX_PARTICLES * std::mem::size_of::<ParticleStateGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let particle_render_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle_render_buf"),
+            size: (MAX_PARTICLES * std::mem::size_of::<ParticleRenderGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let impulse_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("impulse_buf"),
+            size: (MAX_IMPULSES_PER_FRAME * std::mem::size_of::<HitEffectEvent>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let particle_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle_meta_buf"),
+            size: std::mem::size_of::<ParticleMetaGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let sim_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sim_uniform_buf"),
+            size: std::mem::size_of::<SimUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
@@ -116,6 +251,173 @@ impl SceneCore {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        let sim_compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sim_compute_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let sim_compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sim_compute_bind_group"),
+            layout: &sim_compute_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: sim_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: target_input_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: target_meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: target_gpu_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: particle_state_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: particle_render_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: impulse_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: particle_meta_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let sim_compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sim_compute_pipeline_layout"),
+                bind_group_layouts: &[Some(&sim_compute_bgl)],
+                immediate_size: 0,
+            });
+
+        let sim_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sim_compute_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/sim_compute.wgsl").into()),
+        });
+
+        let cs_targets_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_targets_pipeline"),
+                layout: Some(&sim_compute_pipeline_layout),
+                module: &sim_compute_shader,
+                entry_point: Some("cs_targets"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        let cs_particles_step_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_particles_step_pipeline"),
+                layout: Some(&sim_compute_pipeline_layout),
+                module: &sim_compute_shader,
+                entry_point: Some("cs_particles_step"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+
+        let cs_particles_spawn_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cs_particles_spawn_pipeline"),
+                layout: Some(&sim_compute_pipeline_layout),
+                module: &sim_compute_shader,
+                entry_point: Some("cs_particles_spawn"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
 
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene_uniform_bgl"),
@@ -164,6 +466,10 @@ impl SceneCore {
             label: Some("target_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/target.wgsl").into()),
         });
+        let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("particle_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/particle.wgsl").into()),
+        });
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/overlay.wgsl").into()),
@@ -208,8 +514,8 @@ impl SceneCore {
             ],
         };
 
-        let target_instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TargetRenderInstance>() as u64,
+        let target_gpu_instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<TargetGpuInstance>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -222,6 +528,48 @@ impl SceneCore {
                     offset: 16,
                     shader_location: 3,
                 },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 32,
+                    shader_location: 4,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 48,
+                    shader_location: 5,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 64,
+                    shader_location: 6,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 80,
+                    shader_location: 7,
+                },
+            ],
+        };
+
+        let particle_instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ParticleRenderGpu>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 16,
+                    shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 32,
+                    shader_location: 2,
+                },
             ],
         };
 
@@ -233,9 +581,23 @@ impl SceneCore {
             bias: wgpu::DepthBiasState::default(),
         });
 
+        let particle_depth_stencil = Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+
         let color_target_opaque = [Some(wgpu::ColorTargetState {
             format: color_format,
             blend: Some(wgpu::BlendState::REPLACE),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+
+        let color_target_alpha = [Some(wgpu::ColorTargetState {
+            format: color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
 
@@ -276,7 +638,7 @@ impl SceneCore {
                 module: &target_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(sphere_vertex_layout), Some(target_instance_layout)],
+                buffers: &[Some(sphere_vertex_layout), Some(target_gpu_instance_layout)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -294,6 +656,36 @@ impl SceneCore {
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target_opaque,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("particle_pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &particle_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(particle_instance_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: particle_depth_stencil,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &particle_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target_alpha,
             }),
             multiview_mask: None,
             cache: None,
@@ -323,11 +715,7 @@ impl SceneCore {
                 module: &overlay_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &color_target_alpha,
             }),
             multiview_mask: None,
             cache: None,
@@ -336,28 +724,103 @@ impl SceneCore {
         Self {
             arena_vb,
             arena_ib,
-            arena_index_count: arena_indices.len() as u32,
+            arena_index_count,
             sphere_vb,
             sphere_ib,
-            sphere_index_count: sphere_indices.len() as u32,
-            target_instance_buf,
+            sphere_index_count,
+            humanoid_vb,
+            humanoid_ib,
+            humanoid_index_count,
+            target_input_buf,
+            target_meta_buf,
+            target_gpu_buf,
+            particle_state_buf,
+            particle_render_buf,
+            impulse_buf,
+            particle_meta_buf,
+            sim_uniform_buf,
+            sim_compute_bind_group,
+            cs_targets_pipeline,
+            cs_particles_step_pipeline,
+            cs_particles_spawn_pipeline,
             frame_uniform_buf,
             frame_bind_group,
             overlay_uniform_buf,
             overlay_bind_group,
             arena_pipeline,
             target_pipeline,
+            particle_pipeline,
             overlay_pipeline,
         }
     }
 
+    fn vram_stats(&self, render_target_bytes: u64) -> VramStats {
+        let static_geometry_bytes = self.arena_vb.size()
+            + self.arena_ib.size()
+            + self.sphere_vb.size()
+            + self.sphere_ib.size()
+            + self.humanoid_vb.size()
+            + self.humanoid_ib.size();
+        let target_buffers_bytes =
+            self.target_input_buf.size() + self.target_meta_buf.size() + self.target_gpu_buf.size();
+        let particle_buffers_bytes = self.particle_state_buf.size()
+            + self.particle_render_buf.size()
+            + self.impulse_buf.size()
+            + self.particle_meta_buf.size();
+        let uniform_bytes = self.frame_uniform_buf.size()
+            + self.overlay_uniform_buf.size()
+            + self.sim_uniform_buf.size();
+        let total_bytes = static_geometry_bytes
+            + target_buffers_bytes
+            + particle_buffers_bytes
+            + uniform_bytes
+            + render_target_bytes;
+        VramStats {
+            static_geometry_bytes,
+            target_buffers_bytes,
+            particle_buffers_bytes,
+            uniform_bytes,
+            render_target_bytes,
+            total_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    fn all_buffer_usages(&self) -> [(&'static str, wgpu::BufferUsages); 16] {
+        [
+            ("arena_vb", self.arena_vb.usage()),
+            ("arena_ib", self.arena_ib.usage()),
+            ("sphere_vb", self.sphere_vb.usage()),
+            ("sphere_ib", self.sphere_ib.usage()),
+            ("humanoid_vb", self.humanoid_vb.usage()),
+            ("humanoid_ib", self.humanoid_ib.usage()),
+            ("target_input_buf", self.target_input_buf.usage()),
+            ("target_meta_buf", self.target_meta_buf.usage()),
+            ("target_gpu_buf", self.target_gpu_buf.usage()),
+            ("particle_state_buf", self.particle_state_buf.usage()),
+            ("particle_render_buf", self.particle_render_buf.usage()),
+            ("impulse_buf", self.impulse_buf.usage()),
+            ("particle_meta_buf", self.particle_meta_buf.usage()),
+            ("sim_uniform_buf", self.sim_uniform_buf.usage()),
+            ("frame_uniform_buf", self.frame_uniform_buf.usage()),
+            ("overlay_uniform_buf", self.overlay_uniform_buf.usage()),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_frame(
         &self,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
         snapshot: &RenderSnapshot<'_>,
-    ) -> (u32, u32) {
+        target_kinds: &[TargetMeshKind],
+        target_yaws_rad: &[f32],
+        impulses: &[HitEffectEvent],
+        dt_secs: f32,
+        elapsed_secs: f32,
+        frame_index: u32,
+    ) -> (u32, u32, u32) {
         let camera_pos = extract_camera_pos(snapshot.view_proj);
         let light_dir = Vec3::new(0.35, 0.85, 0.40).normalize();
         let frame_uniforms = FrameUniforms {
@@ -374,11 +837,47 @@ impl SceneCore {
         let instance_count = snapshot.targets.len().min(MAX_TARGET_INSTANCES);
         if instance_count > 0 {
             queue.write_buffer(
-                &self.target_instance_buf,
+                &self.target_input_buf,
                 0,
                 bytemuck::cast_slice(&snapshot.targets[..instance_count]),
             );
+            let mut metas = [TargetComputeMeta::default(); MAX_TARGET_INSTANCES];
+            for (i, meta) in metas[..instance_count].iter_mut().enumerate() {
+                let kind = target_kinds
+                    .get(i)
+                    .copied()
+                    .unwrap_or(TargetMeshKind::Sphere);
+                let yaw = target_yaws_rad.get(i).copied().unwrap_or(0.0);
+                meta.mesh_kind = kind as u32;
+                meta.yaw_bits = yaw.to_bits();
+            }
+            queue.write_buffer(
+                &self.target_meta_buf,
+                0,
+                bytemuck::cast_slice(&metas[..instance_count]),
+            );
         }
+
+        let impulse_count = impulses.len().min(MAX_IMPULSES_PER_FRAME);
+        if impulse_count > 0 {
+            queue.write_buffer(
+                &self.impulse_buf,
+                0,
+                bytemuck::cast_slice(&impulses[..impulse_count]),
+            );
+        }
+
+        let sim_uniforms = SimUniforms {
+            time_params: [dt_secs.clamp(0.0, 0.5), elapsed_secs, -9.8, 2.2],
+            counts: [
+                instance_count as u32,
+                impulse_count as u32,
+                MAX_PARTICLES as u32,
+                frame_index,
+            ],
+            camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+        };
+        queue.write_buffer(&self.sim_uniform_buf, 0, bytemuck::bytes_of(&sim_uniforms));
 
         let (overlay_uniforms, overlay_quad_count) = pack_overlay_quads(width, height, snapshot);
         if overlay_quad_count > 0 {
@@ -389,7 +888,43 @@ impl SceneCore {
             );
         }
 
-        (instance_count as u32, overlay_quad_count)
+        (
+            instance_count as u32,
+            impulse_count as u32,
+            overlay_quad_count,
+        )
+    }
+
+    fn encode_compute_passes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        instance_count: u32,
+        impulse_count: u32,
+    ) {
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sim_compute_step_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_bind_group(0, &self.sim_compute_bind_group, &[]);
+            if instance_count > 0 {
+                cpass.set_pipeline(&self.cs_targets_pipeline);
+                cpass.dispatch_workgroups(instance_count.div_ceil(64), 1, 1);
+            }
+            cpass.set_pipeline(&self.cs_particles_step_pipeline);
+            cpass.dispatch_workgroups((MAX_PARTICLES as u32).div_ceil(64), 1, 1);
+        }
+
+        if impulse_count > 0 {
+            let mut spawn_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sim_compute_spawn_pass"),
+                timestamp_writes: None,
+            });
+            spawn_pass.set_pipeline(&self.cs_particles_spawn_pipeline);
+            spawn_pass.set_bind_group(0, &self.sim_compute_bind_group, &[]);
+            let total_spawns = impulse_count * PARTICLES_PER_IMPULSE;
+            spawn_pass.dispatch_workgroups(total_spawns.div_ceil(64), 1, 1);
+        }
     }
 
     fn encode_scene_pass(
@@ -398,6 +933,7 @@ impl SceneCore {
         color_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
         instance_count: u32,
+        target_kinds: &[TargetMeshKind],
     ) {
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("aim_scene_pass"),
@@ -435,11 +971,57 @@ impl SceneCore {
         if instance_count > 0 {
             rpass.set_pipeline(&self.target_pipeline);
             rpass.set_bind_group(0, &self.frame_bind_group, &[]);
-            rpass.set_vertex_buffer(0, self.sphere_vb.slice(..));
-            rpass.set_vertex_buffer(1, self.target_instance_buf.slice(..));
-            rpass.set_index_buffer(self.sphere_ib.slice(..), wgpu::IndexFormat::Uint16);
-            rpass.draw_indexed(0..self.sphere_index_count, 0, 0..instance_count);
+            rpass.set_vertex_buffer(1, self.target_gpu_buf.slice(..));
+
+            if target_kinds.is_empty() {
+                rpass.set_vertex_buffer(0, self.sphere_vb.slice(..));
+                rpass.set_index_buffer(self.sphere_ib.slice(..), wgpu::IndexFormat::Uint16);
+                rpass.draw_indexed(0..self.sphere_index_count, 0, 0..instance_count);
+            } else {
+                let mut start = 0_u32;
+                while start < instance_count {
+                    let kind = target_kinds
+                        .get(start as usize)
+                        .copied()
+                        .unwrap_or(TargetMeshKind::Sphere);
+                    let mut end = start + 1;
+                    while end < instance_count {
+                        let next_kind = target_kinds
+                            .get(end as usize)
+                            .copied()
+                            .unwrap_or(TargetMeshKind::Sphere);
+                        if next_kind != kind {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    match kind {
+                        TargetMeshKind::Sphere => {
+                            rpass.set_vertex_buffer(0, self.sphere_vb.slice(..));
+                            rpass.set_index_buffer(
+                                self.sphere_ib.slice(..),
+                                wgpu::IndexFormat::Uint16,
+                            );
+                            rpass.draw_indexed(0..self.sphere_index_count, 0, start..end);
+                        }
+                        TargetMeshKind::Humanoid => {
+                            rpass.set_vertex_buffer(0, self.humanoid_vb.slice(..));
+                            rpass.set_index_buffer(
+                                self.humanoid_ib.slice(..),
+                                wgpu::IndexFormat::Uint16,
+                            );
+                            rpass.draw_indexed(0..self.humanoid_index_count, 0, start..end);
+                        }
+                    }
+                    start = end;
+                }
+            }
         }
+
+        rpass.set_pipeline(&self.particle_pipeline);
+        rpass.set_bind_group(0, &self.frame_bind_group, &[]);
+        rpass.set_vertex_buffer(0, self.particle_render_buf.slice(..));
+        rpass.draw(0..6, 0..MAX_PARTICLES as u32);
     }
 
     fn encode_overlay_quads(&self, rpass: &mut wgpu::RenderPass<'_>, overlay_quad_count: u32) {
@@ -464,6 +1046,12 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     core: SceneCore,
     ui: UiOverlay,
+    pending_impulses: [HitEffectEvent; MAX_IMPULSES_PER_FRAME],
+    pending_impulse_count: usize,
+    last_frame_instant: Option<Instant>,
+    override_dt_secs: Option<f32>,
+    elapsed_secs: f32,
+    frame_index: u32,
 }
 
 impl Renderer {
@@ -532,6 +1120,16 @@ impl Renderer {
             depth_view,
             core,
             ui,
+            pending_impulses: [HitEffectEvent {
+                origin_kind: [0.0; 4],
+                dir_power: [0.0; 4],
+                color: [0.0; 4],
+            }; MAX_IMPULSES_PER_FRAME],
+            pending_impulse_count: 0,
+            last_frame_instant: None,
+            override_dt_secs: None,
+            elapsed_secs: 0.0,
+            frame_index: 0,
         })
     }
 
@@ -571,9 +1169,48 @@ impl Renderer {
         self.ui.context()
     }
 
+    pub fn vram_stats(&self) -> VramStats {
+        let rt_bytes = render_target_bytes(
+            self.surface_config.width,
+            self.surface_config.height,
+            self.surface_config.format,
+        );
+        self.core.vram_stats(rt_bytes)
+    }
+
+    pub fn vram_bytes(&self) -> u64 {
+        self.vram_stats().total_bytes
+    }
+
+    pub fn process_memory_stats(&self) -> ProcessMemoryStats {
+        query_process_memory_stats()
+    }
+
+    pub fn emit_hit_effect(&mut self, event: HitEffectEvent) {
+        if self.pending_impulse_count < MAX_IMPULSES_PER_FRAME {
+            self.pending_impulses[self.pending_impulse_count] = event;
+            self.pending_impulse_count += 1;
+        }
+    }
+
+    pub fn set_frame_dt(&mut self, dt_secs: f32) {
+        if dt_secs.is_finite() && dt_secs >= 0.0 {
+            self.override_dt_secs = Some(dt_secs.clamp(0.0, 0.5));
+        }
+    }
+
     pub fn render(
         &mut self,
         snapshot: &RenderSnapshot<'_>,
+        ui_callback: impl FnMut(&egui::Context),
+    ) -> Result<RenderTimings, RenderError> {
+        self.render_with_effects(snapshot, &FrameEffects::default(), ui_callback)
+    }
+
+    pub fn render_with_effects(
+        &mut self,
+        snapshot: &RenderSnapshot<'_>,
+        effects: &FrameEffects<'_>,
         ui_callback: impl FnMut(&egui::Context),
     ) -> Result<RenderTimings, RenderError> {
         if self.minimized {
@@ -594,11 +1231,57 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceValidation),
         };
 
+        let dt_secs = if effects.dt_secs.is_finite() && effects.dt_secs > 0.0 {
+            self.override_dt_secs = None;
+            self.last_frame_instant = Some(start);
+            effects.dt_secs.clamp(0.0, 0.5)
+        } else if let Some(dt) = self.override_dt_secs.take() {
+            self.last_frame_instant = Some(start);
+            dt
+        } else if let Some(prev) = self.last_frame_instant.replace(start) {
+            start.duration_since(prev).as_secs_f32().clamp(0.0, 0.1)
+        } else {
+            1.0 / 60.0
+        };
+        self.elapsed_secs += dt_secs;
+        let frame_index = self.frame_index;
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let mut merged_impulses = [HitEffectEvent {
+            origin_kind: [0.0; 4],
+            dir_power: [0.0; 4],
+            color: [0.0; 4],
+        }; MAX_IMPULSES_PER_FRAME];
+        let mut total_impulses = 0_usize;
+        let queued = self.pending_impulse_count.min(MAX_IMPULSES_PER_FRAME);
+        merged_impulses[..queued].copy_from_slice(&self.pending_impulses[..queued]);
+        total_impulses += queued;
+        self.pending_impulse_count = 0;
+
+        let extra = effects
+            .impulses
+            .len()
+            .min(MAX_IMPULSES_PER_FRAME - total_impulses);
+        if extra > 0 {
+            merged_impulses[total_impulses..total_impulses + extra]
+                .copy_from_slice(&effects.impulses[..extra]);
+            total_impulses += extra;
+        }
+
         let width = self.surface_config.width;
         let height = self.surface_config.height;
-        let (instance_count, overlay_quad_count) =
-            self.core
-                .prepare_frame(&self.queue, width, height, snapshot);
+        let (instance_count, impulse_count, overlay_quad_count) = self.core.prepare_frame(
+            &self.queue,
+            width,
+            height,
+            snapshot,
+            effects.target_kinds,
+            effects.target_yaws_rad,
+            &merged_impulses[..total_impulses],
+            dt_secs,
+            self.elapsed_secs,
+            frame_index,
+        );
 
         let color_view = surface_texture
             .texture
@@ -621,7 +1304,14 @@ impl Renderer {
         );
 
         self.core
-            .encode_scene_pass(&mut encoder, &color_view, &self.depth_view, instance_count);
+            .encode_compute_passes(&mut encoder, instance_count, impulse_count);
+        self.core.encode_scene_pass(
+            &mut encoder,
+            &color_view,
+            &self.depth_view,
+            instance_count,
+            effects.target_kinds,
+        );
 
         {
             let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -659,6 +1349,7 @@ impl Renderer {
         Ok(RenderTimings {
             encode_submit_ns: start.elapsed().as_nanos() as u64,
             suboptimal,
+            gpu_vram_bytes: self.vram_bytes(),
         })
     }
 
@@ -668,20 +1359,38 @@ impl Renderer {
         snapshot: &RenderSnapshot<'_>,
         force_warp: bool,
     ) -> Result<Vec<u8>, RenderError> {
+        let step = OffscreenEffectStep {
+            snapshot: *snapshot,
+            effects: FrameEffects {
+                dt_secs: 1.0 / 60.0,
+                ..Default::default()
+            },
+        };
+        let mut report =
+            Self::render_offscreen_test_with_effects(width, height, &[step], force_warp)?;
+        Ok(report.frames.pop().unwrap_or_default())
+    }
+
+    pub fn render_offscreen_test_with_effects(
+        width: u32,
+        height: u32,
+        steps: &[OffscreenEffectStep<'_>],
+        force_warp: bool,
+    ) -> Result<OffscreenRenderReport, RenderError> {
         if width == 0 || height == 0 {
             return Err(RenderError::InvalidDimensions { width, height });
         }
-        pollster::block_on(Self::render_offscreen_test_async(
-            width, height, snapshot, force_warp,
+        pollster::block_on(Self::render_offscreen_test_with_effects_async(
+            width, height, steps, force_warp,
         ))
     }
 
-    async fn render_offscreen_test_async(
+    async fn render_offscreen_test_with_effects_async(
         width: u32,
         height: u32,
-        snapshot: &RenderSnapshot<'_>,
+        steps: &[OffscreenEffectStep<'_>],
         force_warp: bool,
-    ) -> Result<Vec<u8>, RenderError> {
+    ) -> Result<OffscreenRenderReport, RenderError> {
         let adapter = request_headless_adapter(force_warp).await?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -719,86 +1428,130 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let (instance_count, overlay_quad_count) =
-            core.prepare_frame(&queue, width, height, snapshot);
+        let mut frames = Vec::with_capacity(steps.len());
+        let mut elapsed_secs = 0.0_f32;
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("offscreen_encoder"),
-        });
+        for (frame_idx, step) in steps.iter().enumerate() {
+            let dt = if step.effects.dt_secs.is_finite() && step.effects.dt_secs >= 0.0 {
+                step.effects.dt_secs
+            } else {
+                1.0 / 60.0
+            };
+            elapsed_secs += dt;
 
-        core.encode_scene_pass(&mut encoder, &color_view, &depth_view, instance_count);
-
-        {
-            let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("offscreen_overlay_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            core.encode_overlay_quads(&mut overlay_pass, overlay_quad_count);
-        }
-
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &color_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback_buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
+            let (instance_count, impulse_count, overlay_quad_count) = core.prepare_frame(
+                &queue,
                 width,
                 height,
-                depth_or_array_layers: 1,
-            },
-        );
+                &step.snapshot,
+                step.effects.target_kinds,
+                step.effects.target_yaws_rad,
+                step.effects.impulses,
+                dt,
+                elapsed_secs,
+                frame_idx as u32,
+            );
 
-        queue.submit(std::iter::once(encoder.finish()));
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("offscreen_encoder"),
+            });
 
-        let slice = readback_buffer.slice(..);
-        let (tx, rx) = mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|err| RenderError::Poll(err.to_string()))?;
+            core.encode_compute_passes(&mut encoder, instance_count, impulse_count);
+            core.encode_scene_pass(
+                &mut encoder,
+                &color_view,
+                &depth_view,
+                instance_count,
+                step.effects.target_kinds,
+            );
 
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(RenderError::BufferMap(err.to_string())),
-            Err(err) => return Err(RenderError::BufferMap(err.to_string())),
+            {
+                let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("offscreen_overlay_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                core.encode_overlay_quads(&mut overlay_pass, overlay_quad_count);
+            }
+
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &color_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback_buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+
+            queue.submit(std::iter::once(encoder.finish()));
+
+            let slice = readback_buffer.slice(..);
+            let (tx, rx) = mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|err| RenderError::Poll(err.to_string()))?;
+
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(RenderError::BufferMap(err.to_string())),
+                Err(err) => return Err(RenderError::BufferMap(err.to_string())),
+            }
+
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|err| RenderError::BufferMap(err.to_string()))?;
+            let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
+            for row in 0..height as usize {
+                let start = row * padded_bytes_per_row as usize;
+                let end = start + unpadded_bytes_per_row as usize;
+                pixels.extend_from_slice(&mapped[start..end]);
+            }
+            drop(mapped);
+            readback_buffer.unmap();
+            frames.push(pixels);
         }
 
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|err| RenderError::BufferMap(err.to_string()))?;
-        let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
-        for row in 0..height as usize {
-            let start = row * padded_bytes_per_row as usize;
-            let end = start + unpadded_bytes_per_row as usize;
-            pixels.extend_from_slice(&mapped[start..end]);
-        }
-        drop(mapped);
-        readback_buffer.unmap();
+        let vram_stats = core.vram_stats(render_target_bytes(width, height, OFFSCREEN_FORMAT));
+        let process_memory = query_process_memory_stats();
 
-        Ok(pixels)
+        Ok(OffscreenRenderReport {
+            frames,
+            vram_stats,
+            process_memory,
+        })
     }
+}
+
+fn render_target_bytes(width: u32, height: u32, color_format: wgpu::TextureFormat) -> u64 {
+    let px = width.max(1) as u64 * height.max(1) as u64;
+    let color_bpp = color_format.block_copy_size(None).unwrap_or(4) as u64;
+    let depth_bpp = DEPTH_FORMAT.block_copy_size(None).unwrap_or(4) as u64;
+    px * (color_bpp + depth_bpp)
 }
 
 fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
@@ -1384,5 +2137,303 @@ mod tests {
         let warp_info = warp.get_info();
         assert_eq!(warp_info.backend, wgpu::Backend::Dx12);
         assert_eq!(warp_info.device_type, wgpu::DeviceType::Cpu);
+    }
+
+    #[test]
+    fn scene_core_zero_cpu_mesh_mirrors_and_zero_readback_buffers() {
+        assert!(
+            std::mem::size_of::<SceneCore>() < 4096,
+            "SceneCore unexpectedly large: {}",
+            std::mem::size_of::<SceneCore>()
+        );
+
+        for force_warp in [false, true] {
+            let adapter = pollster::block_on(request_headless_adapter(force_warp))
+                .expect("adapter should be available");
+            let (device, _queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("m2_5_audit_device"),
+                    ..Default::default()
+                }))
+                .expect("device should open");
+
+            let core = SceneCore::new(&device, OFFSCREEN_FORMAT);
+            for (name, usage) in core.all_buffer_usages() {
+                assert!(
+                    !usage.intersects(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE),
+                    "SceneCore buffer {name} must never carry MAP_READ or MAP_WRITE (warp={force_warp})"
+                );
+            }
+
+            let rt_bytes = render_target_bytes(320, 240, OFFSCREEN_FORMAT);
+            let stats = core.vram_stats(rt_bytes);
+            assert!(stats.static_geometry_bytes > 0);
+            assert!(stats.target_buffers_bytes > 0);
+            assert!(stats.particle_buffers_bytes > 0);
+            assert!(stats.uniform_bytes > 0);
+            assert_eq!(stats.render_target_bytes, rt_bytes);
+            assert_eq!(
+                stats.total_bytes,
+                stats.static_geometry_bytes
+                    + stats.target_buffers_bytes
+                    + stats.particle_buffers_bytes
+                    + stats.uniform_bytes
+                    + stats.render_target_bytes
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_compute_targets_and_vram_telemetry_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let target_normal = TargetRenderInstance {
+            center_radius: [0.0, 1.6, -10.0, 0.55],
+            color_flash: [0.95, 0.2, 0.2, 0.0],
+        };
+        let target_flash = TargetRenderInstance {
+            center_radius: [0.0, 1.6, -10.0, 0.55],
+            color_flash: [0.95, 0.2, 0.2, 1.0],
+        };
+
+        let snap_normal = RenderSnapshot {
+            view_proj,
+            targets: &[target_normal],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let snap_flash = RenderSnapshot {
+            view_proj,
+            targets: &[target_flash],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+
+        let steps = [
+            OffscreenEffectStep {
+                snapshot: snap_normal,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    ..Default::default()
+                },
+            },
+            OffscreenEffectStep {
+                snapshot: snap_flash,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    ..Default::default()
+                },
+            },
+        ];
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &steps, force_warp)
+                    .expect("compute target offscreen test should succeed");
+            assert_eq!(report.frames.len(), 2);
+            let px_normal = pixel_at(&report.frames[0], width, 160, 120);
+            let px_flash = pixel_at(&report.frames[1], width, 160, 120);
+            assert!(
+                px_normal[0] > 160 && px_normal[0] > px_normal[1] + 50,
+                "expected red sphere from cs_targets, got {px_normal:?} (warp={force_warp})"
+            );
+            assert!(
+                luma(px_flash) > luma(px_normal) + 60,
+                "expected cs_targets hit-flash boost: normal={px_normal:?}, flash={px_flash:?}"
+            );
+            assert!(report.vram_stats.total_bytes > 0);
+            assert!(report.vram_stats.static_geometry_bytes > 0);
+            assert!(report.vram_stats.target_buffers_bytes > 0);
+            assert!(report.vram_stats.particle_buffers_bytes > 0);
+            #[cfg(windows)]
+            {
+                assert!(report.process_memory.working_set_bytes > 0);
+                assert!(report.process_memory.private_bytes > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_compute_particles_and_tracers_lifecycle_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let snap_empty = RenderSnapshot {
+            view_proj,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+
+        let hit_impulse = [HitEffectEvent::hit(
+            Vec3::new(0.0, 1.6, -10.0),
+            Vec3::Z,
+            [1.0, 0.92, 0.35, 1.0],
+        )];
+        let miss_impulse = [HitEffectEvent::miss(
+            Vec3::new(0.0, 1.5, -1.0),
+            Vec3::new(0.0, 0.01, -1.0),
+            10.0,
+            [0.35, 0.9, 1.0, 1.0],
+        )];
+
+        let steps = [
+            // Frame 0: clean baseline
+            OffscreenEffectStep {
+                snapshot: snap_empty,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    ..Default::default()
+                },
+            },
+            // Frame 1: spawn bright hit sparks at center
+            OffscreenEffectStep {
+                snapshot: snap_empty,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    impulses: &hit_impulse,
+                    ..Default::default()
+                },
+            },
+            // Frame 2: spawn miss tracer + sparks
+            OffscreenEffectStep {
+                snapshot: snap_empty,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    impulses: &miss_impulse,
+                    ..Default::default()
+                },
+            },
+            // Frames 3..6: step past max particle lifetime so GPU compute expires all particles
+            OffscreenEffectStep {
+                snapshot: snap_empty,
+                effects: FrameEffects {
+                    dt_secs: 0.25,
+                    ..Default::default()
+                },
+            },
+            OffscreenEffectStep {
+                snapshot: snap_empty,
+                effects: FrameEffects {
+                    dt_secs: 0.25,
+                    ..Default::default()
+                },
+            },
+            OffscreenEffectStep {
+                snapshot: snap_empty,
+                effects: FrameEffects {
+                    dt_secs: 0.25,
+                    ..Default::default()
+                },
+            },
+        ];
+
+        fn roi_max_luma(rgba: &[u8], width: u32) -> u32 {
+            let mut best = 0;
+            for y in 104..=136 {
+                for x in 144..=176 {
+                    best = best.max(luma(pixel_at(rgba, width, x, y)));
+                }
+            }
+            best
+        }
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &steps, force_warp)
+                    .expect("particle lifecycle offscreen test should succeed");
+            assert_eq!(report.frames.len(), 6);
+
+            let base_max = roi_max_luma(&report.frames[0], width);
+            let hit_max = roi_max_luma(&report.frames[1], width);
+            let miss_max = roi_max_luma(&report.frames[2], width);
+            let expired_max = roi_max_luma(&report.frames[5], width);
+
+            assert!(
+                hit_max > base_max + 80,
+                "hit sparks should light up center ROI: base={base_max}, hit={hit_max} (warp={force_warp})"
+            );
+            assert!(
+                miss_max > base_max + 50,
+                "miss tracer/sparks should light up center ROI: base={base_max}, miss={miss_max} (warp={force_warp})"
+            );
+            assert_eq!(
+                report.frames[5], report.frames[0],
+                "expired particles (max_luma={expired_max}) should return framebuffer to exact baseline (warp={force_warp})"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_humanoid_mesh_render_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let project_px = |world: Vec3| -> (u32, u32) {
+            let clip = view_proj * world.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            let px = ((ndc.x * 0.5 + 0.5) * width as f32).round() as u32;
+            let py = ((1.0 - (ndc.y * 0.5 + 0.5)) * height as f32).round() as u32;
+            (px, py)
+        };
+
+        let humanoid_target = TargetRenderInstance {
+            center_radius: [0.0, 1.6, -8.0, 1.0],
+            color_flash: [0.22, 0.78, 0.96, 0.0],
+        };
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[humanoid_target],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let kinds = [TargetMeshKind::Humanoid];
+        let yaws = [0.25_f32];
+        let step = OffscreenEffectStep {
+            snapshot: snap,
+            effects: FrameEffects {
+                dt_secs: 0.016,
+                target_kinds: &kinds,
+                target_yaws_rad: &yaws,
+                impulses: &[],
+            },
+        };
+
+        let (torso_x, torso_y) = project_px(Vec3::new(0.0, 1.4, -8.0));
+        let (head_x, head_y) = project_px(Vec3::new(0.0, 2.36, -8.0));
+        let (shoulder_gap_x, shoulder_gap_y) = project_px(Vec3::new(0.65, 2.36, -8.0));
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &[step], force_warp)
+                    .expect("humanoid offscreen render should succeed");
+            let torso_px = pixel_at(&report.frames[0], width, torso_x, torso_y);
+            let head_px = pixel_at(&report.frames[0], width, head_x, head_y);
+            let bg_px = pixel_at(&report.frames[0], width, shoulder_gap_x, shoulder_gap_y);
+
+            assert!(
+                torso_px[2] > 160 && torso_px[2] > torso_px[0] + 60,
+                "expected cyan humanoid torso at ({torso_x},{torso_y}), got {torso_px:?} (warp={force_warp})"
+            );
+            assert!(
+                head_px[2] > 160 && head_px[2] > head_px[0] + 60,
+                "expected cyan humanoid head at ({head_x},{head_y}), got {head_px:?} (warp={force_warp})"
+            );
+            assert!(
+                bg_px[2] < 100,
+                "expected dark wall beside humanoid head at ({shoulder_gap_x},{shoulder_gap_y}), got {bg_px:?} (warp={force_warp})"
+            );
+        }
     }
 }

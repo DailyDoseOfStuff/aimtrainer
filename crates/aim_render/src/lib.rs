@@ -1,12 +1,16 @@
 pub mod arena;
 pub mod config;
+pub mod memory;
 pub mod renderer;
 pub mod ui;
 
 pub use config::{
-    BackendPreference, CrosshairStyle, PresentModePreference, RenderError, RenderSnapshot,
-    RenderTimings, RendererConfig, TargetRenderInstance,
+    BackendPreference, CrosshairStyle, FrameEffects, HitEffectEvent, HitEffectKind,
+    OffscreenEffectStep, OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot,
+    RenderTimings, RendererConfig, TargetComputeMeta, TargetMeshKind, TargetRenderInstance,
+    VramStats,
 };
+pub use memory::{ProcessMemoryStats, query_process_memory_stats};
 pub use renderer::Renderer;
 
 #[cfg(test)]
