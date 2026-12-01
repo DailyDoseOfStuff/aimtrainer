@@ -2,6 +2,11 @@ struct FrameUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     light_dir: vec4<f32>,
+    arena_floor_tint: vec4<f32>,
+    arena_wall_tint: vec4<f32>,
+    arena_sky_tint: vec4<f32>,
+    hit_target_color: vec4<f32>,
+    target_material: vec4<f32>,
 };
 
 @group(0) @binding(0)

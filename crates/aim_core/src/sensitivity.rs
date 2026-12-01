@@ -1,8 +1,17 @@
+//! Clean-room sensitivity conversion, FOV parity, ADS focal-length scaling, and
+//! sensitivity randomization primitives.
+//!
+//! Informed by observed Aim Lab runtime configuration schemas (`WindowsPlayer_PlayerSettingsData.json`,
+//! `SensData` in `Klutch.bytes`; `AimLab_tb.exe` and KovaaK's `FPSAimTrainer.exe` binaries were absent).
+
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
 pub const APP_YAW_DEG_PER_COUNT: f64 = 0.022;
+pub const AIMLAB_YAW_DEG_PER_COUNT: f64 = 0.05;
 pub const R6S_DEFAULT_MULTIPLIER: f64 = 0.02;
 pub const R6S_RAD_PER_COUNT_UNIT: f64 = 0.0001;
 pub const CM_PER_INCH: f64 = 2.54;
@@ -18,10 +27,11 @@ pub enum GameId {
     Fortnite,
     RainbowSixSiege { multiplier: f64 },
     Raw,
+    AimLab,
 }
 
 impl GameId {
-    pub const ALL_PRESETS: [GameId; 9] = [
+    pub const LEGACY_PRESETS_9: [GameId; 9] = [
         GameId::Valorant,
         GameId::Overwatch,
         GameId::Cs2,
@@ -33,6 +43,21 @@ impl GameId {
             multiplier: R6S_DEFAULT_MULTIPLIER,
         },
         GameId::Raw,
+    ];
+
+    pub const ALL_PRESETS: [GameId; 10] = [
+        GameId::Valorant,
+        GameId::Overwatch,
+        GameId::Cs2,
+        GameId::ApexLegends,
+        GameId::Quake,
+        GameId::CallOfDuty,
+        GameId::Fortnite,
+        GameId::RainbowSixSiege {
+            multiplier: R6S_DEFAULT_MULTIPLIER,
+        },
+        GameId::Raw,
+        GameId::AimLab,
     ];
 
     pub fn yaw_deg_per_count(&self) -> f64 {
@@ -50,6 +75,7 @@ impl GameId {
                     0.0
                 }
             }
+            GameId::AimLab => AIMLAB_YAW_DEG_PER_COUNT,
         }
     }
 
@@ -76,6 +102,7 @@ impl GameId {
             GameId::Fortnite => "fortnite",
             GameId::RainbowSixSiege { .. } => "r6s",
             GameId::Raw => "raw",
+            GameId::AimLab => "aimlab",
         }
     }
 
@@ -90,6 +117,7 @@ impl GameId {
             GameId::Fortnite => "Fortnite (%)",
             GameId::RainbowSixSiege { .. } => "Rainbow Six Siege",
             GameId::Raw => "Raw",
+            GameId::AimLab => "Aim Lab",
         }
     }
 
@@ -114,6 +142,7 @@ impl GameId {
                 Ok(GameId::RainbowSixSiege { multiplier: mult })
             }
             "raw" | "native" => Ok(GameId::Raw),
+            "aimlab" | "aim_lab" | "aim-lab" | "aimlabs" => Ok(GameId::AimLab),
             _ => Err(SensitivityError::UnknownGame(s.trim().to_string())),
         }
     }
@@ -140,6 +169,203 @@ impl fmt::Display for GameId {
     }
 }
 
+fn default_zoom_fov_deg() -> f64 {
+    70.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_rand_std_dev() -> f64 {
+    0.15
+}
+
+fn default_rand_min() -> f64 {
+    0.5
+}
+
+fn default_rand_max() -> f64 {
+    1.5
+}
+
+fn default_rand_interval() -> f64 {
+    1.5
+}
+
+fn default_rand_seed() -> u64 {
+    42
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AdsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_zoom_fov_deg")]
+    pub zoom_fov_deg: f64,
+    #[serde(default)]
+    pub ads_sens_x: Option<f64>,
+    #[serde(default)]
+    pub ads_sens_y: Option<f64>,
+    #[serde(default = "default_true")]
+    pub focal_length_scaling: bool,
+    #[serde(default = "default_one")]
+    pub ads_multiplier: f64,
+}
+
+impl Default for AdsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            zoom_fov_deg: default_zoom_fov_deg(),
+            ads_sens_x: None,
+            ads_sens_y: None,
+            focal_length_scaling: true,
+            ads_multiplier: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SensitivityRandomizerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_rand_std_dev")]
+    pub std_dev: f64,
+    #[serde(default = "default_rand_min")]
+    pub min_multiplier: f64,
+    #[serde(default = "default_rand_max")]
+    pub max_multiplier: f64,
+    #[serde(default = "default_rand_interval")]
+    pub interval_secs: f64,
+    #[serde(default = "default_rand_seed")]
+    pub seed: u64,
+}
+
+impl Default for SensitivityRandomizerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            std_dev: default_rand_std_dev(),
+            min_multiplier: default_rand_min(),
+            max_multiplier: default_rand_max(),
+            interval_secs: default_rand_interval(),
+            seed: default_rand_seed(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SensitivityRandomizer {
+    config: SensitivityRandomizerConfig,
+    rng: SmallRng,
+    current_multiplier: f64,
+    elapsed_in_interval_secs: f64,
+}
+
+impl SensitivityRandomizer {
+    pub fn new(config: SensitivityRandomizerConfig) -> Self {
+        let mut r = Self {
+            config,
+            rng: SmallRng::seed_from_u64(config.seed),
+            current_multiplier: 1.0,
+            elapsed_in_interval_secs: 0.0,
+        };
+        if r.config.enabled {
+            r.sample_next();
+        }
+        r
+    }
+
+    pub fn config(&self) -> &SensitivityRandomizerConfig {
+        &self.config
+    }
+
+    pub fn set_config(&mut self, config: SensitivityRandomizerConfig) {
+        let seed_changed = self.config.seed != config.seed;
+        let enabled_now = !self.config.enabled && config.enabled;
+        self.config = config;
+        if seed_changed {
+            self.rng = SmallRng::seed_from_u64(config.seed);
+            self.elapsed_in_interval_secs = 0.0;
+        }
+        if !self.config.enabled {
+            self.current_multiplier = 1.0;
+            self.elapsed_in_interval_secs = 0.0;
+        } else if enabled_now || seed_changed {
+            self.sample_next();
+        } else {
+            self.current_multiplier = self
+                .current_multiplier
+                .clamp(self.config.min_multiplier, self.config.max_multiplier);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.rng = SmallRng::seed_from_u64(self.config.seed);
+        self.elapsed_in_interval_secs = 0.0;
+        if self.config.enabled {
+            self.sample_next();
+        } else {
+            self.current_multiplier = 1.0;
+        }
+    }
+
+    pub fn current_multiplier(&self) -> f64 {
+        if self.config.enabled {
+            self.current_multiplier
+        } else {
+            1.0
+        }
+    }
+
+    pub fn tick(&mut self, dt_secs: f64) -> f64 {
+        if !self.config.enabled {
+            return 1.0;
+        }
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return self.current_multiplier;
+        }
+        let interval = if self.config.interval_secs.is_finite() && self.config.interval_secs > 0.0 {
+            self.config.interval_secs
+        } else {
+            default_rand_interval()
+        };
+        self.elapsed_in_interval_secs += dt_secs;
+        if self.elapsed_in_interval_secs >= interval {
+            self.elapsed_in_interval_secs %= interval;
+            self.sample_next();
+        }
+        self.current_multiplier
+    }
+
+    fn sample_next(&mut self) {
+        let u1 = self.rng.random_range(1e-12_f64..1.0_f64);
+        let u2 = self.rng.random_range(0.0_f64..std::f64::consts::TAU);
+        let z = (-2.0 * u1.ln()).sqrt() * u2.cos();
+        let lo = if self.config.min_multiplier.is_finite() && self.config.min_multiplier > 0.0 {
+            self.config.min_multiplier
+        } else {
+            default_rand_min()
+        };
+        let hi = if self.config.max_multiplier.is_finite() && self.config.max_multiplier >= lo {
+            self.config.max_multiplier
+        } else {
+            lo.max(default_rand_max())
+        };
+        let std_dev = if self.config.std_dev.is_finite() && self.config.std_dev >= 0.0 {
+            self.config.std_dev
+        } else {
+            default_rand_std_dev()
+        };
+        self.current_multiplier = (1.0 + z * std_dev).clamp(lo, hi);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SensitivityConfig {
     pub game: GameId,
@@ -148,6 +374,14 @@ pub struct SensitivityConfig {
     /// Horizontal 16:9 FOV in degrees (matches Valorant/Overwatch 103.0 convention).
     pub fov_deg: f64,
     pub invert_y: bool,
+    #[serde(default)]
+    pub sens_x: Option<f64>,
+    #[serde(default)]
+    pub sens_y: Option<f64>,
+    #[serde(default)]
+    pub ads: AdsConfig,
+    #[serde(default)]
+    pub randomizer: SensitivityRandomizerConfig,
 }
 
 impl Default for SensitivityConfig {
@@ -158,6 +392,10 @@ impl Default for SensitivityConfig {
             dpi: 800.0,
             fov_deg: 103.0,
             invert_y: false,
+            sens_x: None,
+            sens_y: None,
+            ads: AdsConfig::default(),
+            randomizer: SensitivityRandomizerConfig::default(),
         }
     }
 }
@@ -176,6 +414,7 @@ impl SensitivityConfig {
             dpi,
             fov_deg,
             invert_y,
+            ..Self::default()
         };
         cfg.validate()?;
         Ok(cfg)
@@ -190,17 +429,97 @@ impl SensitivityConfig {
         if !self.in_game_sens.is_finite() || self.in_game_sens <= 0.0 {
             return Err(SensitivityError::InvalidInGameSens(self.in_game_sens));
         }
+        if let Some(sx) = self.sens_x
+            && (!sx.is_finite() || sx <= 0.0)
+        {
+            return Err(SensitivityError::InvalidInGameSens(sx));
+        }
+        if let Some(sy) = self.sens_y
+            && (!sy.is_finite() || sy <= 0.0)
+        {
+            return Err(SensitivityError::InvalidInGameSens(sy));
+        }
         if !self.dpi.is_finite() || self.dpi <= 0.0 {
             return Err(SensitivityError::InvalidDpi(self.dpi));
         }
         if !self.fov_deg.is_finite() || self.fov_deg <= 0.0 || self.fov_deg >= 180.0 {
             return Err(SensitivityError::InvalidFovDeg(self.fov_deg));
         }
+        if !self.ads.zoom_fov_deg.is_finite()
+            || self.ads.zoom_fov_deg <= 0.0
+            || self.ads.zoom_fov_deg >= 180.0
+        {
+            return Err(SensitivityError::InvalidFovDeg(self.ads.zoom_fov_deg));
+        }
+        if let Some(ax) = self.ads.ads_sens_x
+            && (!ax.is_finite() || ax <= 0.0)
+        {
+            return Err(SensitivityError::InvalidInGameSens(ax));
+        }
+        if let Some(ay) = self.ads.ads_sens_y
+            && (!ay.is_finite() || ay <= 0.0)
+        {
+            return Err(SensitivityError::InvalidInGameSens(ay));
+        }
+        if !self.ads.ads_multiplier.is_finite() || self.ads.ads_multiplier <= 0.0 {
+            return Err(SensitivityError::InvalidAdsMultiplier(
+                self.ads.ads_multiplier,
+            ));
+        }
+        if !self.randomizer.std_dev.is_finite() || self.randomizer.std_dev < 0.0 {
+            return Err(SensitivityError::InvalidRandomizer(format!(
+                "invalid randomizer std_dev {}: must be finite and >= 0",
+                self.randomizer.std_dev
+            )));
+        }
+        if !self.randomizer.min_multiplier.is_finite() || self.randomizer.min_multiplier <= 0.0 {
+            return Err(SensitivityError::InvalidRandomizer(format!(
+                "invalid randomizer min_multiplier {}: must be finite and > 0",
+                self.randomizer.min_multiplier
+            )));
+        }
+        if !self.randomizer.max_multiplier.is_finite()
+            || self.randomizer.max_multiplier < self.randomizer.min_multiplier
+        {
+            return Err(SensitivityError::InvalidRandomizer(format!(
+                "invalid randomizer max_multiplier {}: must be >= min_multiplier",
+                self.randomizer.max_multiplier
+            )));
+        }
+        if !self.randomizer.interval_secs.is_finite() || self.randomizer.interval_secs <= 0.0 {
+            return Err(SensitivityError::InvalidRandomizer(format!(
+                "invalid randomizer interval_secs {}: must be finite and > 0",
+                self.randomizer.interval_secs
+            )));
+        }
         Ok(())
     }
 
     pub fn conversion_factor(&self) -> f64 {
         self.game.conversion_factor()
+    }
+
+    pub fn vertical_fov_deg(&self) -> f64 {
+        crate::camera::horizontal_fov_deg_to_vertical_deg(
+            self.fov_deg,
+            crate::camera::REFERENCE_ASPECT_16_9,
+        )
+    }
+
+    pub fn active_fov_deg(&self, ads_active: bool) -> f64 {
+        if ads_active && self.ads.enabled {
+            self.ads.zoom_fov_deg
+        } else {
+            self.fov_deg
+        }
+    }
+
+    pub fn effective_sens_x(&self) -> f64 {
+        self.sens_x.unwrap_or(self.in_game_sens)
+    }
+
+    pub fn effective_sens_y(&self) -> f64 {
+        self.sens_y.unwrap_or(self.in_game_sens)
     }
 
     pub fn app_sensitivity(&self) -> f64 {
@@ -211,18 +530,121 @@ impl SensitivityConfig {
         }
     }
 
+    pub fn app_sensitivity_x(&self) -> f64 {
+        let sx = self.effective_sens_x();
+        if sx.is_finite() && sx > 0.0 {
+            sx * self.conversion_factor()
+        } else {
+            0.0
+        }
+    }
+
+    pub fn app_sensitivity_y(&self) -> f64 {
+        let sy = self.effective_sens_y();
+        if sy.is_finite() && sy > 0.0 {
+            sy * self.conversion_factor()
+        } else {
+            0.0
+        }
+    }
+
+    pub fn app_sensitivity_xy(&self, ads_active: bool, randomizer_mult: f64) -> (f64, f64) {
+        let mult = if randomizer_mult.is_finite() && randomizer_mult > 0.0 {
+            randomizer_mult
+        } else {
+            1.0
+        };
+        let conv = self.conversion_factor();
+        if !ads_active || !self.ads.enabled {
+            let sx = self.effective_sens_x();
+            let sy = self.effective_sens_y();
+            let out_x = if sx.is_finite() && sx > 0.0 {
+                sx * conv * mult
+            } else {
+                0.0
+            };
+            let out_y = if sy.is_finite() && sy > 0.0 {
+                sy * conv * mult
+            } else {
+                0.0
+            };
+            return (out_x, out_y);
+        }
+
+        let sx = self
+            .ads
+            .ads_sens_x
+            .unwrap_or_else(|| self.effective_sens_x());
+        let sy = self
+            .ads
+            .ads_sens_y
+            .unwrap_or_else(|| self.effective_sens_y());
+        let focal = if self.ads.focal_length_scaling {
+            crate::camera::focal_length_zoom_scale(self.fov_deg, self.ads.zoom_fov_deg)
+        } else {
+            1.0
+        };
+        let ads_mult = if self.ads.ads_multiplier.is_finite() && self.ads.ads_multiplier > 0.0 {
+            self.ads.ads_multiplier
+        } else {
+            1.0
+        };
+        let scale = conv * ads_mult * focal * mult;
+        let out_x = if sx.is_finite() && sx > 0.0 {
+            sx * scale
+        } else {
+            0.0
+        };
+        let out_y = if sy.is_finite() && sy > 0.0 {
+            sy * scale
+        } else {
+            0.0
+        };
+        (out_x, out_y)
+    }
+
     pub fn deg_per_count(&self) -> f64 {
         self.app_sensitivity() * APP_YAW_DEG_PER_COUNT
+    }
+
+    pub fn deg_per_count_xy(&self, ads_active: bool, randomizer_mult: f64) -> (f64, f64) {
+        let (ax, ay) = self.app_sensitivity_xy(ads_active, randomizer_mult);
+        (ax * APP_YAW_DEG_PER_COUNT, ay * APP_YAW_DEG_PER_COUNT)
     }
 
     pub fn rad_per_count(&self) -> f64 {
         self.deg_per_count().to_radians()
     }
 
+    pub fn rad_per_count_xy(&self, ads_active: bool, randomizer_mult: f64) -> (f64, f64) {
+        let (dx, dy) = self.deg_per_count_xy(ads_active, randomizer_mult);
+        (dx.to_radians(), dy.to_radians())
+    }
+
     pub fn cm_per_360(&self) -> f64 {
         let dpc = self.deg_per_count();
         if dpc > 0.0 && self.dpi.is_finite() && self.dpi > 0.0 {
             let result = (360.0 / (self.dpi * dpc)) * CM_PER_INCH;
+            if result.is_finite() { result } else { 0.0 }
+        } else {
+            0.0
+        }
+    }
+
+    pub fn cm_per_360_x(&self) -> f64 {
+        let (dpc_x, _) = self.deg_per_count_xy(false, 1.0);
+        if dpc_x > 0.0 && self.dpi.is_finite() && self.dpi > 0.0 {
+            let result = (360.0 / (self.dpi * dpc_x)) * CM_PER_INCH;
+            if result.is_finite() { result } else { 0.0 }
+        } else {
+            0.0
+        }
+    }
+
+    pub fn cm_per_360_y(&self) -> f64 {
+        let (_, dpc_y) = self.deg_per_count_xy(false, 1.0);
+        if dpc_y > 0.0 && self.dpi.is_finite() && self.dpi > 0.0 {
+            let result = (360.0 / (self.dpi * dpc_y)) * CM_PER_INCH;
             if result.is_finite() { result } else { 0.0 }
         } else {
             0.0
@@ -241,6 +663,8 @@ pub enum SensitivityError {
     InvalidDpi(f64),
     InvalidFovDeg(f64),
     InvalidR6Multiplier(f64),
+    InvalidAdsMultiplier(f64),
+    InvalidRandomizer(String),
     UnknownGame(String),
 }
 
@@ -259,6 +683,10 @@ impl fmt::Display for SensitivityError {
             SensitivityError::InvalidR6Multiplier(v) => {
                 write!(f, "invalid R6S multiplier {v}: must be finite and > 0")
             }
+            SensitivityError::InvalidAdsMultiplier(v) => {
+                write!(f, "invalid ADS multiplier {v}: must be finite and > 0")
+            }
+            SensitivityError::InvalidRandomizer(msg) => f.write_str(msg),
             SensitivityError::UnknownGame(s) => write!(f, "unknown game preset: '{s}'"),
         }
     }
@@ -313,6 +741,11 @@ mod tests {
                 r6s_custom_yaw,
                 r6s_custom_yaw / APP_YAW_DEG_PER_COUNT,
             ),
+            (
+                GameId::AimLab,
+                AIMLAB_YAW_DEG_PER_COUNT,
+                AIMLAB_YAW_DEG_PER_COUNT / APP_YAW_DEG_PER_COUNT,
+            ),
         ];
 
         for (game, exp_yaw, exp_factor) in cases {
@@ -330,7 +763,9 @@ mod tests {
                 game.display_name(),
             );
         }
-        assert_eq!(GameId::ALL_PRESETS.len(), 9);
+        assert_eq!(GameId::LEGACY_PRESETS_9.len(), 9);
+        assert_eq!(GameId::ALL_PRESETS.len(), 10);
+        assert_eq!(GameId::ALL_PRESETS[9], GameId::AimLab);
     }
 
     #[test]
@@ -492,6 +927,7 @@ mod tests {
             dpi: f64::INFINITY,
             fov_deg: 0.0,
             invert_y: false,
+            ..SensitivityConfig::default()
         };
         assert_eq!(invalid_cfg.conversion_factor(), 0.0);
         assert_eq!(invalid_cfg.app_sensitivity(), 0.0);
@@ -499,5 +935,74 @@ mod tests {
         assert_eq!(invalid_cfg.rad_per_count(), 0.0);
         assert_eq!(invalid_cfg.cm_per_360(), 0.0);
         assert!(invalid_cfg.try_cm_per_360().is_err());
+    }
+
+    #[test]
+    fn aimlab_equivalence_xy_ads_focal_and_randomizer() {
+        // Valorant 0.3 == Aim Lab 0.42 (0.07 / 0.05 = 1.4x)
+        let val = SensitivityConfig::try_new(GameId::Valorant, 0.3, 800.0, 103.0, false).unwrap();
+        let al = SensitivityConfig::try_new(GameId::AimLab, 0.42, 800.0, 103.0, false).unwrap();
+        assert_close(val.cm_per_360(), al.cm_per_360(), 1e-9, "AimLab 1.4x match");
+        assert_close(al.vertical_fov_deg(), 70.5328, 1e-3, "AimLab VFOV 16:9");
+
+        // Independent X/Y sensitivity
+        let mut xy_cfg = val;
+        xy_cfg.sens_x = Some(0.4);
+        xy_cfg.sens_y = Some(0.2);
+        xy_cfg.validate().unwrap();
+        let (ax, ay) = xy_cfg.app_sensitivity_xy(false, 1.0);
+        assert_close(ax, 0.4 * val.conversion_factor(), 1e-12, "sens_x");
+        assert_close(ay, 0.2 * val.conversion_factor(), 1e-12, "sens_y");
+        let mut cam = Camera::from_sensitivity_config(DVec3::new(0.0, 1.6, 0.0), &xy_cfg);
+        cam.apply_raw_mouse_delta_xy(100.0, -100.0, ax, ay);
+        assert_close(cam.yaw_rad.to_degrees(), 100.0 * 0.4 * 0.07, 1e-9, "yaw X");
+        assert_close(
+            cam.pitch_rad.to_degrees(),
+            100.0 * 0.2 * 0.07,
+            1e-9,
+            "pitch Y",
+        );
+
+        // ADS focal-length scaling
+        xy_cfg.ads = AdsConfig {
+            enabled: true,
+            zoom_fov_deg: 60.0,
+            ads_sens_x: Some(0.5),
+            ads_sens_y: Some(0.5),
+            focal_length_scaling: true,
+            ads_multiplier: 1.0,
+        };
+        xy_cfg.validate().unwrap();
+        let expected_focal = (30.0_f64.to_radians()).tan() / (51.5_f64.to_radians()).tan();
+        let (ads_x, ads_y) = xy_cfg.app_sensitivity_xy(true, 1.0);
+        assert_close(
+            ads_x,
+            0.5 * xy_cfg.conversion_factor() * expected_focal,
+            1e-12,
+            "ADS focal X",
+        );
+        assert_close(ads_x, ads_y, 1e-12, "ADS focal Y");
+
+        // SensitivityRandomizer: off by default -> 1.0; enabled -> deterministic & bounded
+        let mut rand_off = SensitivityRandomizer::new(SensitivityRandomizerConfig::default());
+        assert_eq!(rand_off.current_multiplier(), 1.0);
+        assert_eq!(rand_off.tick(5.0), 1.0);
+
+        let rcfg = SensitivityRandomizerConfig {
+            enabled: true,
+            std_dev: 0.25,
+            min_multiplier: 0.6,
+            max_multiplier: 1.4,
+            interval_secs: 0.5,
+            seed: 1234,
+        };
+        let mut r1 = SensitivityRandomizer::new(rcfg);
+        let mut r2 = SensitivityRandomizer::new(rcfg);
+        for _ in 0..20 {
+            let m1 = r1.tick(0.25);
+            let m2 = r2.tick(0.25);
+            assert_eq!(m1, m2);
+            assert!((0.6..=1.4).contains(&m1), "multiplier out of bounds: {m1}");
+        }
     }
 }

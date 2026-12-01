@@ -10,10 +10,10 @@ struct TargetInput {
 };
 
 struct TargetMeta {
-    mesh_kind: u32,       // 0=Sphere, 1=Humanoid
-    yaw_bits: u32,        // f32 bits of yaw_rad
-    head_flash_bits: u32, // reserved for M3.5 headshot flash
-    _pad: u32,
+    mesh_kind: u32,         // 0=Sphere, 1=Humanoid
+    yaw_bits: u32,          // f32 bits of yaw_rad
+    head_flash_bits: u32,   // f32 bits of headshot flash [0..1]
+    health_ratio_bits: u32, // f32 bits of health ratio (<0 hidden, 0..1 shown)
 };
 
 struct TargetGpuInstance {
@@ -23,6 +23,7 @@ struct TargetGpuInstance {
     model_col3: vec4<f32>,
     color_flash: vec4<f32>,
     shade_params: vec4<f32>, // x=pulse_scale, y=rim_boost, z=mesh_kind, w=active
+    extra_params: vec4<f32>, // x=head_flash, y=health_ratio, z=raw_radius, w=0.0
 };
 
 struct ParticleState {
@@ -87,9 +88,12 @@ fn cs_targets(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tmeta = target_metas[idx];
 
     let flash = clamp(inp.color_flash.w, 0.0, 1.0);
+    let head_flash = clamp(bitcast<f32>(tmeta.head_flash_bits), 0.0, 1.0);
+    let health_ratio = bitcast<f32>(tmeta.health_ratio_bits);
     let pulse = 0.5 + 0.5 * sin(sim.time_params.y * 28.0);
-    let pulse_scale = 1.0 + flash * (0.06 + 0.04 * pulse);
-    let radius = max(inp.center_radius.w, 0.001) * pulse_scale;
+    let pulse_scale = 1.0 + max(flash, head_flash) * (0.06 + 0.04 * pulse);
+    let raw_radius = max(inp.center_radius.w, 0.001);
+    let radius = raw_radius * pulse_scale;
 
     let yaw = bitcast<f32>(tmeta.yaw_bits);
     let c = cos(yaw);
@@ -101,7 +105,8 @@ fn cs_targets(@builtin(global_invocation_id) gid: vec3<u32>) {
     out.model_col2 = vec4<f32>(s * radius, 0.0, c * radius, 0.0);
     out.model_col3 = vec4<f32>(inp.center_radius.xyz, 1.0);
     out.color_flash = vec4<f32>(inp.color_flash.xyz, flash);
-    out.shade_params = vec4<f32>(pulse_scale, flash * 0.35, f32(tmeta.mesh_kind), 1.0);
+    out.shade_params = vec4<f32>(pulse_scale, max(flash, head_flash) * 0.35, f32(tmeta.mesh_kind), 1.0);
+    out.extra_params = vec4<f32>(head_flash, health_ratio, raw_radius, 0.0);
     target_gpu_out[idx] = out;
 }
 

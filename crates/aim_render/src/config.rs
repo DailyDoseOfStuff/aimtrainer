@@ -82,6 +82,159 @@ impl Default for CrosshairStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CrosshairBuilderConfig {
+    #[serde(default)]
+    pub dot: bool,
+    #[serde(default = "default_dot_size_px")]
+    pub dot_size_px: f32,
+    #[serde(default = "default_ch_length_px")]
+    pub length_px: f32,
+    #[serde(default = "default_ch_thickness_px")]
+    pub thickness_px: f32,
+    #[serde(default = "default_ch_gap_px")]
+    pub center_gap_px: f32,
+    #[serde(default)]
+    pub circle_radius_px: f32,
+    #[serde(default)]
+    pub outline_opacity: f32,
+    #[serde(default = "default_ch_color")]
+    pub color: [f32; 4],
+}
+
+fn default_dot_size_px() -> f32 {
+    2.0
+}
+fn default_ch_length_px() -> f32 {
+    6.0
+}
+fn default_ch_thickness_px() -> f32 {
+    2.0
+}
+fn default_ch_gap_px() -> f32 {
+    3.0
+}
+fn default_ch_color() -> [f32; 4] {
+    [0.2, 1.0, 0.4, 1.0]
+}
+
+impl Default for CrosshairBuilderConfig {
+    fn default() -> Self {
+        Self {
+            dot: false,
+            dot_size_px: default_dot_size_px(),
+            length_px: default_ch_length_px(),
+            thickness_px: default_ch_thickness_px(),
+            center_gap_px: default_ch_gap_px(),
+            circle_radius_px: 0.0,
+            outline_opacity: 0.0,
+            color: default_ch_color(),
+        }
+    }
+}
+
+impl From<CrosshairStyle> for CrosshairBuilderConfig {
+    fn from(s: CrosshairStyle) -> Self {
+        Self {
+            dot: s.dot,
+            dot_size_px: s.thickness_px,
+            length_px: s.size_px,
+            thickness_px: s.thickness_px,
+            center_gap_px: s.gap_px,
+            circle_radius_px: 0.0,
+            outline_opacity: 0.0,
+            color: s.color,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ArenaTargetCosmetics {
+    #[serde(default = "default_target_color")]
+    pub target_color: [f32; 4],
+    #[serde(default = "default_hit_target_color")]
+    pub hit_target_color: [f32; 4],
+    #[serde(default = "default_miss_target_color")]
+    pub miss_target_color: [f32; 4],
+    #[serde(default)]
+    pub target_metallic: f32,
+    #[serde(default = "default_target_smoothness")]
+    pub target_smoothness: f32,
+    #[serde(default = "default_one_f32")]
+    pub healthbar_scale: f32,
+    #[serde(default = "default_healthbar_opacity")]
+    pub healthbar_opacity: f32,
+    #[serde(default = "default_tint_one")]
+    pub floor_tint: [f32; 4],
+    #[serde(default = "default_tint_one")]
+    pub wall_tint: [f32; 4],
+    #[serde(default = "default_tint_one")]
+    pub sky_tint: [f32; 4],
+}
+
+fn default_target_color() -> [f32; 4] {
+    [0.95, 0.24, 0.22, 1.0]
+}
+fn default_hit_target_color() -> [f32; 4] {
+    [1.0, 0.96, 0.82, 1.0]
+}
+fn default_miss_target_color() -> [f32; 4] {
+    [1.0, 0.45, 0.25, 0.9]
+}
+fn default_target_smoothness() -> f32 {
+    0.5
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
+fn default_healthbar_opacity() -> f32 {
+    0.9
+}
+fn default_tint_one() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
+}
+
+impl Default for ArenaTargetCosmetics {
+    fn default() -> Self {
+        Self {
+            target_color: default_target_color(),
+            hit_target_color: default_hit_target_color(),
+            miss_target_color: default_miss_target_color(),
+            target_metallic: 0.0,
+            target_smoothness: default_target_smoothness(),
+            healthbar_scale: 1.0,
+            healthbar_opacity: default_healthbar_opacity(),
+            floor_tint: default_tint_one(),
+            wall_tint: default_tint_one(),
+            sky_tint: default_tint_one(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowLatencyRenderOptions {
+    #[serde(default = "default_max_queued_frames")]
+    pub max_queued_frames: u32,
+    #[serde(default)]
+    pub fps_limit: u32,
+    #[serde(default)]
+    pub post_processing_fx: bool,
+}
+
+fn default_max_queued_frames() -> u32 {
+    1
+}
+
+impl Default for LowLatencyRenderOptions {
+    fn default() -> Self {
+        Self {
+            max_queued_frames: 1,
+            fps_limit: 0,
+            post_processing_fx: false,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct TargetRenderInstance {
@@ -91,6 +244,13 @@ pub struct TargetRenderInstance {
 
 impl TargetRenderInstance {
     pub fn from_target_state(target: &TargetState) -> Option<Self> {
+        Self::from_target_state_with_cosmetics(target, &ArenaTargetCosmetics::default())
+    }
+
+    pub fn from_target_state_with_cosmetics(
+        target: &TargetState,
+        cosmetics: &ArenaTargetCosmetics,
+    ) -> Option<Self> {
         let Collider::Sphere { center, radius } = target.collider else {
             return None;
         };
@@ -100,7 +260,11 @@ impl TargetRenderInstance {
         let base_color = if target.is_anchor {
             [0.24, 0.74, 0.98]
         } else {
-            [0.95, 0.24, 0.22]
+            [
+                cosmetics.target_color[0],
+                cosmetics.target_color[1],
+                cosmetics.target_color[2],
+            ]
         };
         let flash = if target.hit_flash_secs.is_finite() && HIT_FLASH_DURATION_SECS > 0.0 {
             (target.hit_flash_secs / HIT_FLASH_DURATION_SECS).clamp(0.0, 1.0)
@@ -160,7 +324,7 @@ pub struct TargetComputeMeta {
     pub mesh_kind: u32,
     pub yaw_bits: u32,
     pub head_flash_bits: u32,
-    pub _pad: u32,
+    pub health_ratio_bits: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -223,7 +387,12 @@ pub struct FrameEffects<'a> {
     pub dt_secs: f32,
     pub target_kinds: &'a [TargetMeshKind],
     pub target_yaws_rad: &'a [f32],
+    pub target_head_flashes: &'a [f32],
+    pub target_health_ratios: &'a [f32],
     pub impulses: &'a [HitEffectEvent],
+    pub crosshair_override: Option<CrosshairBuilderConfig>,
+    pub cosmetics_override: Option<ArenaTargetCosmetics>,
+    pub post_processing_fx: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]

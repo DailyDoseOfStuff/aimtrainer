@@ -11,6 +11,14 @@ pub struct Ray {
 pub enum Collider {
     Sphere { center: DVec3, radius: f64 },
     Aabb { min: DVec3, max: DVec3 },
+    Capsule { a: DVec3, b: DVec3, radius: f64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitZone {
+    Body,
+    Head,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -18,6 +26,14 @@ pub struct HitResult {
     pub target_id: u64,
     pub distance: f64,
     pub point: DVec3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZoneHitResult {
+    pub target_id: u64,
+    pub distance: f64,
+    pub point: DVec3,
+    pub zone: HitZone,
 }
 
 fn normalize_dir(dir: DVec3) -> Option<DVec3> {
@@ -66,6 +82,90 @@ pub fn intersect_aabb(origin: DVec3, dir: DVec3, min: DVec3, max: DVec3) -> Opti
     }
     let unit_dir = normalize_dir(dir)?;
     intersect_aabb_unit(origin, unit_dir, min, max)
+}
+
+pub fn intersect_capsule(
+    origin: DVec3,
+    dir: DVec3,
+    a: DVec3,
+    b: DVec3,
+    radius: f64,
+) -> Option<f64> {
+    if !origin.is_finite() {
+        return None;
+    }
+    let unit_dir = normalize_dir(dir)?;
+    intersect_capsule_unit(origin, unit_dir, a, b, radius)
+}
+
+fn intersect_capsule_unit(
+    origin: DVec3,
+    unit_dir: DVec3,
+    a: DVec3,
+    b: DVec3,
+    radius: f64,
+) -> Option<f64> {
+    if !a.is_finite() || !b.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let ba = b - a;
+    let ba_len_sq = ba.length_squared();
+    if ba_len_sq <= 1e-24 {
+        return intersect_sphere_unit(origin, unit_dir, a, radius);
+    }
+
+    let ba_len = ba_len_sq.sqrt();
+    let u = ba / ba_len;
+    let oa = origin - a;
+
+    let proj = oa.dot(u).clamp(0.0, ba_len);
+    let closest = a + u * proj;
+    if (origin - closest).length_squared() <= radius * radius {
+        return Some(0.0);
+    }
+
+    let d_dot_u = unit_dir.dot(u);
+    let oa_dot_u = oa.dot(u);
+    let d_perp = unit_dir - u * d_dot_u;
+    let oa_perp = oa - u * oa_dot_u;
+
+    let a_q = d_perp.length_squared();
+    let b_q = oa_perp.dot(d_perp);
+    let c_q = oa_perp.length_squared() - radius * radius;
+
+    let mut best_t: Option<f64> = None;
+    if a_q > 1e-18 {
+        let disc = b_q * b_q - a_q * c_q;
+        if disc >= 0.0 {
+            let sqrt_d = disc.sqrt();
+            for t in [(-b_q - sqrt_d) / a_q, (-b_q + sqrt_d) / a_q] {
+                if t >= 0.0 {
+                    let axial = oa_dot_u + t * d_dot_u;
+                    if axial >= 0.0 && axial <= ba_len {
+                        best_t = Some(match best_t {
+                            Some(prev) => prev.min(t),
+                            None => t,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(t_a) = intersect_sphere_unit(origin, unit_dir, a, radius) {
+        best_t = Some(match best_t {
+            Some(prev) => prev.min(t_a),
+            None => t_a,
+        });
+    }
+    if let Some(t_b) = intersect_sphere_unit(origin, unit_dir, b, radius) {
+        best_t = Some(match best_t {
+            Some(prev) => prev.min(t_b),
+            None => t_b,
+        });
+    }
+
+    best_t
 }
 
 fn intersect_sphere_unit(
@@ -140,6 +240,9 @@ impl Collider {
                 intersect_sphere_unit(origin, unit_dir, center, radius)
             }
             Collider::Aabb { min, max } => intersect_aabb_unit(origin, unit_dir, min, max),
+            Collider::Capsule { a, b, radius } => {
+                intersect_capsule_unit(origin, unit_dir, a, b, radius)
+            }
         }
     }
 }
@@ -167,6 +270,47 @@ pub fn raycast_targets<'a>(
         target_id,
         distance,
         point: ray.origin + unit_dir * distance,
+    })
+}
+
+pub fn raycast_target_zones<'a>(
+    ray: &Ray,
+    targets: impl IntoIterator<Item = (u64, &'a Collider, Option<&'a Collider>)>,
+) -> Option<ZoneHitResult> {
+    let unit_dir = ray.normalized_dir()?;
+    let mut best: Option<(u64, f64, HitZone)> = None;
+    for (id, body, head) in targets {
+        let t_body = body.intersect_unit(ray.origin, unit_dir);
+        let t_head = head.and_then(|h| h.intersect_unit(ray.origin, unit_dir));
+        let local_hit = match (t_body, t_head) {
+            (Some(tb), Some(th)) => {
+                if th <= tb + 1e-6 {
+                    Some((th, HitZone::Head))
+                } else {
+                    Some((tb, HitZone::Body))
+                }
+            }
+            (Some(tb), None) => Some((tb, HitZone::Body)),
+            (None, Some(th)) => Some((th, HitZone::Head)),
+            (None, None) => None,
+        };
+        if let Some((dist, zone)) = local_hit {
+            let is_better = match best {
+                None => true,
+                Some((best_id, best_dist, _)) => {
+                    dist < best_dist || (dist == best_dist && id < best_id)
+                }
+            };
+            if is_better {
+                best = Some((id, dist, zone));
+            }
+        }
+    }
+    best.map(|(target_id, distance, zone)| ZoneHitResult {
+        target_id,
+        distance,
+        point: ray.origin + unit_dir * distance,
+        zone,
     })
 }
 
@@ -283,5 +427,53 @@ mod tests {
         let res = raycast_targets(&ray, [(2, &sphere), (1, &aabb)]).unwrap();
         assert_eq!(res.target_id, 1);
         assert!((res.distance - 9.0).abs() <= 1e-12);
+    }
+
+    #[test]
+    fn ray_capsule_and_zone_hit_detection() {
+        let a = DVec3::new(0.0, 1.0, -10.0);
+        let b = DVec3::new(0.0, 2.0, -10.0);
+        let radius = 0.34;
+        let origin = DVec3::new(0.0, 1.6, 0.0);
+
+        // Cylinder wall hit
+        let dist_mid = intersect_capsule(origin, DVec3::new(0.0, 0.0, -1.0), a, b, radius).unwrap();
+        assert!((dist_mid - (10.0 - radius)).abs() <= 1e-9);
+
+        // Top end-cap hemisphere hit (y = 2.0 + 0.2 -> inside cap)
+        let cap_target = DVec3::new(0.0, 2.2, -10.0);
+        let cap_dir = (cap_target - origin).normalize();
+        assert!(intersect_capsule(origin, cap_dir, a, b, radius).is_some());
+
+        // Miss above top cap (y = 2.4 > 2.34)
+        let miss_dir = (DVec3::new(0.0, 2.5, -10.0) - origin).normalize();
+        assert!(intersect_capsule(origin, miss_dir, a, b, radius).is_none());
+
+        // Inside capsule -> 0.0
+        assert_eq!(
+            intersect_capsule(
+                DVec3::new(0.0, 1.5, -10.0),
+                DVec3::new(0.0, 0.0, -1.0),
+                a,
+                b,
+                radius
+            )
+            .unwrap(),
+            0.0
+        );
+
+        // Zone raycast: head vs body
+        let body = Collider::Capsule { a, b, radius };
+        let head = Collider::Sphere {
+            center: DVec3::new(0.0, 2.45, -10.0),
+            radius: 0.24,
+        };
+        let ray_head = Ray::new(origin, DVec3::new(0.0, 2.45, -10.0) - origin);
+        let z_head = raycast_target_zones(&ray_head, [(1, &body, Some(&head))]).unwrap();
+        assert_eq!(z_head.zone, HitZone::Head);
+
+        let ray_body = Ray::new(origin, DVec3::new(0.0, 1.5, -10.0) - origin);
+        let z_body = raycast_target_zones(&ray_body, [(1, &body, Some(&head))]).unwrap();
+        assert_eq!(z_body.zone, HitZone::Body);
     }
 }

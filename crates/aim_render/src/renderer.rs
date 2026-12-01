@@ -5,20 +5,21 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::arena::{
-    ArenaVertex, MAX_IMPULSES_PER_FRAME, MAX_PARTICLES, MAX_TARGET_INSTANCES, SphereVertex,
-    build_arena_mesh, build_humanoid_mesh, build_uv_sphere,
+    ArenaVertex, HumanoidMeshParts, MAX_IMPULSES_PER_FRAME, MAX_PARTICLES, MAX_TARGET_INSTANCES,
+    SphereVertex, build_arena_mesh, build_humanoid_mesh_with_parts, build_uv_sphere,
 };
 use crate::config::{
-    BackendPreference, FrameEffects, HitEffectEvent, OffscreenEffectStep, OffscreenRenderReport,
-    PresentModePreference, RenderError, RenderSnapshot, RenderTimings, RendererConfig,
-    TargetComputeMeta, TargetMeshKind, TargetRenderInstance, VramStats,
+    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, FrameEffects, HitEffectEvent,
+    OffscreenEffectStep, OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot,
+    RenderTimings, RendererConfig, TargetComputeMeta, TargetMeshKind, TargetRenderInstance,
+    VramStats,
 };
 use crate::memory::{ProcessMemoryStats, query_process_memory_stats};
 use crate::ui::UiOverlay;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const MAX_OVERLAY_QUADS: usize = 10;
+const MAX_OVERLAY_QUADS: usize = 24;
 const PARTICLES_PER_IMPULSE: u32 = 16;
 
 #[repr(C)]
@@ -27,6 +28,11 @@ struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     light_dir: [f32; 4],
+    arena_floor_tint: [f32; 4],
+    arena_wall_tint: [f32; 4],
+    arena_sky_tint: [f32; 4],
+    hit_target_color: [f32; 4],
+    target_material: [f32; 4],
 }
 
 #[repr(C)]
@@ -43,6 +49,7 @@ struct TargetGpuInstance {
     model_cols: [[f32; 4]; 4],
     color_flash: [f32; 4],
     shade_params: [f32; 4],
+    extra_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -93,6 +100,71 @@ impl Default for OverlayUniforms {
     }
 }
 
+struct PostFxTarget {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
+impl PostFxTarget {
+    fn new(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("post_fx_color_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post_fx_bind_group"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Self {
+            _texture: texture,
+            view,
+            bind_group,
+            width: w,
+            height: h,
+            format,
+        }
+    }
+
+    fn vram_bytes(&self) -> u64 {
+        let bpp = self.format.block_copy_size(None).unwrap_or(4) as u64;
+        self.width as u64 * self.height as u64 * bpp
+    }
+}
+
 struct SceneCore {
     arena_vb: wgpu::Buffer,
     arena_ib: wgpu::Buffer,
@@ -102,7 +174,7 @@ struct SceneCore {
     sphere_index_count: u32,
     humanoid_vb: wgpu::Buffer,
     humanoid_ib: wgpu::Buffer,
-    humanoid_index_count: u32,
+    humanoid_parts: HumanoidMeshParts,
     target_input_buf: wgpu::Buffer,
     target_meta_buf: wgpu::Buffer,
     target_gpu_buf: wgpu::Buffer,
@@ -121,8 +193,14 @@ struct SceneCore {
     overlay_bind_group: wgpu::BindGroup,
     arena_pipeline: wgpu::RenderPipeline,
     target_pipeline: wgpu::RenderPipeline,
+    target_head_pipeline: wgpu::RenderPipeline,
+    healthbar_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    post_fx_bgl: wgpu::BindGroupLayout,
+    post_fx_sampler: wgpu::Sampler,
+    post_fx_pipeline: wgpu::RenderPipeline,
+    color_format: wgpu::TextureFormat,
 }
 
 impl SceneCore {
@@ -161,8 +239,8 @@ impl SceneCore {
             (vb, ib, sphere_indices.len() as u32)
         };
 
-        let (humanoid_vb, humanoid_ib, humanoid_index_count) = {
-            let (humanoid_verts, humanoid_indices) = build_humanoid_mesh();
+        let (humanoid_vb, humanoid_ib, humanoid_parts) = {
+            let (humanoid_verts, humanoid_indices, parts) = build_humanoid_mesh_with_parts();
             let vb = create_buffer_init(
                 device,
                 "humanoid_vb",
@@ -175,7 +253,7 @@ impl SceneCore {
                 wgpu::BufferUsages::INDEX,
                 bytemuck::cast_slice(&humanoid_indices),
             );
-            (vb, ib, humanoid_indices.len() as u32)
+            (vb, ib, parts)
         };
 
         let target_input_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -466,6 +544,10 @@ impl SceneCore {
             label: Some("target_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/target.wgsl").into()),
         });
+        let healthbar_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("healthbar_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/healthbar.wgsl").into()),
+        });
         let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particle_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/particle.wgsl").into()),
@@ -473,6 +555,10 @@ impl SceneCore {
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/overlay.wgsl").into()),
+        });
+        let post_fx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post_fx_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/post_fx.wgsl").into()),
         });
 
         let arena_vertex_layout = wgpu::VertexBufferLayout {
@@ -547,6 +633,11 @@ impl SceneCore {
                     format: wgpu::VertexFormat::Float32x4,
                     offset: 80,
                     shader_location: 7,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 96,
+                    shader_location: 8,
                 },
             ],
         };
@@ -638,7 +729,43 @@ impl SceneCore {
                 module: &target_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(sphere_vertex_layout), Some(target_gpu_instance_layout)],
+                buffers: &[
+                    Some(sphere_vertex_layout.clone()),
+                    Some(target_gpu_instance_layout.clone()),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &target_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target_opaque,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let target_head_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("target_head_pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &target_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[
+                    Some(sphere_vertex_layout),
+                    Some(target_gpu_instance_layout.clone()),
+                ],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -653,9 +780,39 @@ impl SceneCore {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &target_shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_head"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &color_target_opaque,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let healthbar_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("healthbar_pipeline"),
+            layout: Some(&scene_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &healthbar_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[Some(target_gpu_instance_layout)],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: particle_depth_stencil.clone(),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &healthbar_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target_alpha,
             }),
             multiview_mask: None,
             cache: None,
@@ -721,6 +878,68 @@ impl SceneCore {
             cache: None,
         });
 
+        let post_fx_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post_fx_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let post_fx_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post_fx_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let post_fx_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post_fx_pipeline_layout"),
+            bind_group_layouts: &[Some(&post_fx_bgl)],
+            immediate_size: 0,
+        });
+        let post_fx_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("post_fx_pipeline"),
+            layout: Some(&post_fx_layout),
+            vertex: wgpu::VertexState {
+                module: &post_fx_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &post_fx_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_target_opaque,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             arena_vb,
             arena_ib,
@@ -730,7 +949,7 @@ impl SceneCore {
             sphere_index_count,
             humanoid_vb,
             humanoid_ib,
-            humanoid_index_count,
+            humanoid_parts,
             target_input_buf,
             target_meta_buf,
             target_gpu_buf,
@@ -749,8 +968,14 @@ impl SceneCore {
             overlay_bind_group,
             arena_pipeline,
             target_pipeline,
+            target_head_pipeline,
+            healthbar_pipeline,
             particle_pipeline,
             overlay_pipeline,
+            post_fx_bgl,
+            post_fx_sampler,
+            post_fx_pipeline,
+            color_format,
         }
     }
 
@@ -816,17 +1041,40 @@ impl SceneCore {
         snapshot: &RenderSnapshot<'_>,
         target_kinds: &[TargetMeshKind],
         target_yaws_rad: &[f32],
+        target_head_flashes: &[f32],
+        target_health_ratios: &[f32],
         impulses: &[HitEffectEvent],
+        crosshair_override: Option<CrosshairBuilderConfig>,
+        cosmetics: &ArenaTargetCosmetics,
         dt_secs: f32,
         elapsed_secs: f32,
         frame_index: u32,
     ) -> (u32, u32, u32) {
         let camera_pos = extract_camera_pos(snapshot.view_proj);
         let light_dir = Vec3::new(0.35, 0.85, 0.40).normalize();
+        let sanitize_f = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        let sanitize_v4 = |v: [f32; 4], default: [f32; 4]| {
+            [
+                sanitize_f(v[0], default[0]),
+                sanitize_f(v[1], default[1]),
+                sanitize_f(v[2], default[2]),
+                sanitize_f(v[3], default[3]),
+            ]
+        };
         let frame_uniforms = FrameUniforms {
             view_proj: snapshot.view_proj.to_cols_array_2d(),
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+            arena_floor_tint: sanitize_v4(cosmetics.floor_tint, [1.0; 4]),
+            arena_wall_tint: sanitize_v4(cosmetics.wall_tint, [1.0; 4]),
+            arena_sky_tint: sanitize_v4(cosmetics.sky_tint, [1.0; 4]),
+            hit_target_color: sanitize_v4(cosmetics.hit_target_color, [1.0, 0.96, 0.82, 1.0]),
+            target_material: [
+                sanitize_f(cosmetics.target_metallic, 0.0).clamp(0.0, 1.0),
+                sanitize_f(cosmetics.target_smoothness, 0.5).clamp(0.0, 1.0),
+                sanitize_f(cosmetics.healthbar_scale, 1.0).max(0.0),
+                sanitize_f(cosmetics.healthbar_opacity, 0.9).clamp(0.0, 1.0),
+            ],
         };
         queue.write_buffer(
             &self.frame_uniform_buf,
@@ -847,9 +1095,20 @@ impl SceneCore {
                     .get(i)
                     .copied()
                     .unwrap_or(TargetMeshKind::Sphere);
-                let yaw = target_yaws_rad.get(i).copied().unwrap_or(0.0);
+                let raw_yaw = target_yaws_rad.get(i).copied().unwrap_or(0.0);
+                let yaw = if raw_yaw.is_finite() { raw_yaw } else { 0.0 };
+                let raw_hf = target_head_flashes.get(i).copied().unwrap_or(0.0);
+                let head_flash = if raw_hf.is_finite() {
+                    raw_hf.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let raw_hr = target_health_ratios.get(i).copied().unwrap_or(-1.0);
+                let health_ratio = if raw_hr.is_finite() { raw_hr } else { -1.0 };
                 meta.mesh_kind = kind as u32;
                 meta.yaw_bits = yaw.to_bits();
+                meta.head_flash_bits = head_flash.to_bits();
+                meta.health_ratio_bits = health_ratio.to_bits();
             }
             queue.write_buffer(
                 &self.target_meta_buf,
@@ -879,7 +1138,8 @@ impl SceneCore {
         };
         queue.write_buffer(&self.sim_uniform_buf, 0, bytemuck::bytes_of(&sim_uniforms));
 
-        let (overlay_uniforms, overlay_quad_count) = pack_overlay_quads(width, height, snapshot);
+        let (overlay_uniforms, overlay_quad_count) =
+            pack_overlay_quads(width, height, snapshot, crosshair_override);
         if overlay_quad_count > 0 {
             queue.write_buffer(
                 &self.overlay_uniform_buf,
@@ -997,6 +1257,7 @@ impl SceneCore {
                     }
                     match kind {
                         TargetMeshKind::Sphere => {
+                            rpass.set_pipeline(&self.target_pipeline);
                             rpass.set_vertex_buffer(0, self.sphere_vb.slice(..));
                             rpass.set_index_buffer(
                                 self.sphere_ib.slice(..),
@@ -1010,18 +1271,63 @@ impl SceneCore {
                                 self.humanoid_ib.slice(..),
                                 wgpu::IndexFormat::Uint16,
                             );
-                            rpass.draw_indexed(0..self.humanoid_index_count, 0, start..end);
+                            rpass.set_pipeline(&self.target_pipeline);
+                            let body_end = self.humanoid_parts.body_index_start
+                                + self.humanoid_parts.body_index_count;
+                            rpass.draw_indexed(
+                                self.humanoid_parts.body_index_start..body_end,
+                                0,
+                                start..end,
+                            );
+                            rpass.set_pipeline(&self.target_head_pipeline);
+                            let head_end = self.humanoid_parts.head_index_start
+                                + self.humanoid_parts.head_index_count;
+                            rpass.draw_indexed(
+                                self.humanoid_parts.head_index_start..head_end,
+                                0,
+                                start..end,
+                            );
                         }
                     }
                     start = end;
                 }
             }
+
+            rpass.set_pipeline(&self.healthbar_pipeline);
+            rpass.set_bind_group(0, &self.frame_bind_group, &[]);
+            rpass.set_vertex_buffer(0, self.target_gpu_buf.slice(..));
+            rpass.draw(0..6, 0..instance_count);
         }
 
         rpass.set_pipeline(&self.particle_pipeline);
         rpass.set_bind_group(0, &self.frame_bind_group, &[]);
         rpass.set_vertex_buffer(0, self.particle_render_buf.slice(..));
         rpass.draw(0..6, 0..MAX_PARTICLES as u32);
+    }
+
+    fn encode_post_fx_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        src_bind_group: &wgpu::BindGroup,
+    ) {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("aim_post_fx_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        rpass.set_pipeline(&self.post_fx_pipeline);
+        rpass.set_bind_group(0, src_bind_group, &[]);
+        rpass.draw(0..3, 0..1);
     }
 
     fn encode_overlay_quads(&self, rpass: &mut wgpu::RenderPass<'_>, overlay_quad_count: u32) {
@@ -1046,6 +1352,10 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     core: SceneCore,
     ui: UiOverlay,
+    crosshair_override: Option<CrosshairBuilderConfig>,
+    cosmetics: ArenaTargetCosmetics,
+    post_processing_fx: bool,
+    post_fx_target: Option<PostFxTarget>,
     pending_impulses: [HitEffectEvent; MAX_IMPULSES_PER_FRAME],
     pending_impulse_count: usize,
     last_frame_instant: Option<Instant>,
@@ -1120,6 +1430,10 @@ impl Renderer {
             depth_view,
             core,
             ui,
+            crosshair_override: None,
+            cosmetics: ArenaTargetCosmetics::default(),
+            post_processing_fx: false,
+            post_fx_target: None,
             pending_impulses: [HitEffectEvent {
                 origin_kind: [0.0; 4],
                 dir_power: [0.0; 4],
@@ -1148,6 +1462,7 @@ impl Renderer {
         let (depth_texture, depth_view) = create_depth_texture(&self.device, width, height);
         self._depth_texture = depth_texture;
         self.depth_view = depth_view;
+        self.sync_post_fx_target();
     }
 
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -1156,6 +1471,62 @@ impl Renderer {
 
     pub fn active_present_mode(&self) -> wgpu::PresentMode {
         self.present_mode
+    }
+
+    pub fn set_crosshair_builder(&mut self, style: Option<CrosshairBuilderConfig>) {
+        self.crosshair_override = style;
+    }
+
+    pub fn set_cosmetics(&mut self, cosmetics: ArenaTargetCosmetics) {
+        self.cosmetics = cosmetics;
+    }
+
+    pub fn cosmetics(&self) -> &ArenaTargetCosmetics {
+        &self.cosmetics
+    }
+
+    pub fn set_max_queued_frames(&mut self, frames: u32) {
+        let clamped = frames.clamp(1, 3);
+        if self.surface_config.desired_maximum_frame_latency != clamped {
+            self.surface_config.desired_maximum_frame_latency = clamped;
+            if !self.minimized {
+                self.surface.configure(&self.device, &self.surface_config);
+            }
+        }
+    }
+
+    pub fn set_post_processing_fx(&mut self, enabled: bool) {
+        if self.post_processing_fx != enabled {
+            self.post_processing_fx = enabled;
+            self.sync_post_fx_target();
+        }
+    }
+
+    pub fn post_processing_fx(&self) -> bool {
+        self.post_processing_fx
+    }
+
+    fn sync_post_fx_target(&mut self) {
+        if !self.post_processing_fx {
+            self.post_fx_target = None;
+            return;
+        }
+        let w = self.surface_config.width.max(1);
+        let h = self.surface_config.height.max(1);
+        let needs_rebuild = match &self.post_fx_target {
+            Some(t) => t.width != w || t.height != h || t.format != self.core.color_format,
+            None => true,
+        };
+        if needs_rebuild {
+            self.post_fx_target = Some(PostFxTarget::new(
+                &self.device,
+                &self.core.post_fx_bgl,
+                &self.core.post_fx_sampler,
+                w,
+                h,
+                self.core.color_format,
+            ));
+        }
     }
 
     pub fn handle_window_event(
@@ -1170,11 +1541,15 @@ impl Renderer {
     }
 
     pub fn vram_stats(&self) -> VramStats {
+        let post_fx_bytes = self
+            .post_fx_target
+            .as_ref()
+            .map_or(0, PostFxTarget::vram_bytes);
         let rt_bytes = render_target_bytes(
             self.surface_config.width,
             self.surface_config.height,
             self.surface_config.format,
-        );
+        ) + post_fx_bytes;
         self.core.vram_stats(rt_bytes)
     }
 
@@ -1268,6 +1643,12 @@ impl Renderer {
             total_impulses += extra;
         }
 
+        if let Some(post_fx) = effects.post_processing_fx {
+            self.set_post_processing_fx(post_fx);
+        }
+        let active_crosshair = effects.crosshair_override.or(self.crosshair_override);
+        let active_cosmetics = effects.cosmetics_override.unwrap_or(self.cosmetics);
+
         let width = self.surface_config.width;
         let height = self.surface_config.height;
         let (instance_count, impulse_count, overlay_quad_count) = self.core.prepare_frame(
@@ -1277,7 +1658,11 @@ impl Renderer {
             snapshot,
             effects.target_kinds,
             effects.target_yaws_rad,
+            effects.target_head_flashes,
+            effects.target_health_ratios,
             &merged_impulses[..total_impulses],
+            active_crosshair,
+            &active_cosmetics,
             dt_secs,
             self.elapsed_secs,
             frame_index,
@@ -1305,13 +1690,25 @@ impl Renderer {
 
         self.core
             .encode_compute_passes(&mut encoder, instance_count, impulse_count);
-        self.core.encode_scene_pass(
-            &mut encoder,
-            &color_view,
-            &self.depth_view,
-            instance_count,
-            effects.target_kinds,
-        );
+        if let Some(post_fx) = &self.post_fx_target {
+            self.core.encode_scene_pass(
+                &mut encoder,
+                &post_fx.view,
+                &self.depth_view,
+                instance_count,
+                effects.target_kinds,
+            );
+            self.core
+                .encode_post_fx_pass(&mut encoder, &color_view, &post_fx.bind_group);
+        } else {
+            self.core.encode_scene_pass(
+                &mut encoder,
+                &color_view,
+                &self.depth_view,
+                instance_count,
+                effects.target_kinds,
+            );
+        }
 
         {
             let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1430,6 +1827,7 @@ impl Renderer {
 
         let mut frames = Vec::with_capacity(steps.len());
         let mut elapsed_secs = 0.0_f32;
+        let mut post_fx_target: Option<PostFxTarget> = None;
 
         for (frame_idx, step) in steps.iter().enumerate() {
             let dt = if step.effects.dt_secs.is_finite() && step.effects.dt_secs >= 0.0 {
@@ -1439,6 +1837,22 @@ impl Renderer {
             };
             elapsed_secs += dt;
 
+            if let Some(enabled) = step.effects.post_processing_fx {
+                if enabled && post_fx_target.is_none() {
+                    post_fx_target = Some(PostFxTarget::new(
+                        &device,
+                        &core.post_fx_bgl,
+                        &core.post_fx_sampler,
+                        width,
+                        height,
+                        OFFSCREEN_FORMAT,
+                    ));
+                } else if !enabled {
+                    post_fx_target = None;
+                }
+            }
+
+            let cosmetics = step.effects.cosmetics_override.unwrap_or_default();
             let (instance_count, impulse_count, overlay_quad_count) = core.prepare_frame(
                 &queue,
                 width,
@@ -1446,7 +1860,11 @@ impl Renderer {
                 &step.snapshot,
                 step.effects.target_kinds,
                 step.effects.target_yaws_rad,
+                step.effects.target_head_flashes,
+                step.effects.target_health_ratios,
                 step.effects.impulses,
+                step.effects.crosshair_override,
+                &cosmetics,
                 dt,
                 elapsed_secs,
                 frame_idx as u32,
@@ -1457,13 +1875,24 @@ impl Renderer {
             });
 
             core.encode_compute_passes(&mut encoder, instance_count, impulse_count);
-            core.encode_scene_pass(
-                &mut encoder,
-                &color_view,
-                &depth_view,
-                instance_count,
-                step.effects.target_kinds,
-            );
+            if let Some(post_fx) = &post_fx_target {
+                core.encode_scene_pass(
+                    &mut encoder,
+                    &post_fx.view,
+                    &depth_view,
+                    instance_count,
+                    step.effects.target_kinds,
+                );
+                core.encode_post_fx_pass(&mut encoder, &color_view, &post_fx.bind_group);
+            } else {
+                core.encode_scene_pass(
+                    &mut encoder,
+                    &color_view,
+                    &depth_view,
+                    instance_count,
+                    step.effects.target_kinds,
+                );
+            }
 
             {
                 let mut overlay_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1762,6 +2191,7 @@ fn pack_overlay_quads(
     width: u32,
     height: u32,
     snapshot: &RenderSnapshot<'_>,
+    crosshair_override: Option<CrosshairBuilderConfig>,
 ) -> (OverlayUniforms, u32) {
     let mut uniforms = OverlayUniforms {
         viewport_size: [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0],
@@ -1771,50 +2201,99 @@ fn pack_overlay_quads(
 
     let cx = width as f32 * 0.5;
     let cy = height as f32 * 0.5;
-    let ch = snapshot.crosshair;
+    let ch = crosshair_override.unwrap_or_else(|| CrosshairBuilderConfig::from(snapshot.crosshair));
 
     if snapshot.show_crosshair {
-        let arm_len = ch.size_px.max(0.0);
-        let half_thick = (ch.thickness_px * 0.5).max(0.5);
-        let gap = ch.gap_px.max(0.0);
+        let arm_len = if ch.length_px.is_finite() {
+            ch.length_px.max(0.0)
+        } else {
+            0.0
+        };
+        let half_thick = if ch.thickness_px.is_finite() {
+            (ch.thickness_px * 0.5).max(0.5)
+        } else {
+            1.0
+        };
+        let gap = if ch.center_gap_px.is_finite() {
+            ch.center_gap_px.max(0.0)
+        } else {
+            0.0
+        };
+        let outline_op = if ch.outline_opacity.is_finite() {
+            ch.outline_opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let color = ch.color;
 
         if arm_len > 0.0 {
             let offset = gap + arm_len * 0.5;
             let half_len = arm_len * 0.5;
-            // Left, Right, Top, Bottom arms
+            let arm_rects = [
+                [cx - offset, cy, half_len, half_thick],
+                [cx + offset, cy, half_len, half_thick],
+                [cx, cy - offset, half_thick, half_len],
+                [cx, cy + offset, half_thick, half_len],
+            ];
+            if outline_op > 0.001 {
+                let outline_col = [0.0, 0.0, 0.0, outline_op * color[3].clamp(0.0, 1.0)];
+                for rect in arm_rects {
+                    if count < MAX_OVERLAY_QUADS {
+                        uniforms.quads[count] = OverlayQuad {
+                            center_half: [rect[0], rect[1], rect[2] + 1.0, rect[3] + 1.0],
+                            angle_pad: [0.0; 4],
+                            color: outline_col,
+                        };
+                        count += 1;
+                    }
+                }
+            }
+            for rect in arm_rects {
+                if count < MAX_OVERLAY_QUADS {
+                    uniforms.quads[count] = OverlayQuad {
+                        center_half: rect,
+                        angle_pad: [0.0; 4],
+                        color,
+                    };
+                    count += 1;
+                }
+            }
+        }
+
+        if ch.circle_radius_px.is_finite() && ch.circle_radius_px > 0.5 && count < MAX_OVERLAY_QUADS
+        {
+            let circle_r = ch.circle_radius_px;
+            let pad = half_thick + if outline_op > 0.001 { 2.5 } else { 1.5 };
+            let extent = circle_r + pad;
             uniforms.quads[count] = OverlayQuad {
-                center_half: [cx - offset, cy, half_len, half_thick],
-                angle_pad: [0.0; 4],
-                color,
-            };
-            count += 1;
-            uniforms.quads[count] = OverlayQuad {
-                center_half: [cx + offset, cy, half_len, half_thick],
-                angle_pad: [0.0; 4],
-                color,
-            };
-            count += 1;
-            uniforms.quads[count] = OverlayQuad {
-                center_half: [cx, cy - offset, half_thick, half_len],
-                angle_pad: [0.0; 4],
-                color,
-            };
-            count += 1;
-            uniforms.quads[count] = OverlayQuad {
-                center_half: [cx, cy + offset, half_thick, half_len],
-                angle_pad: [0.0; 4],
+                center_half: [cx, cy, extent, extent],
+                angle_pad: [outline_op, 2.0, circle_r, half_thick],
                 color,
             };
             count += 1;
         }
 
-        if ch.dot {
-            uniforms.quads[count] = OverlayQuad {
-                center_half: [cx, cy, half_thick, half_thick],
-                angle_pad: [0.0; 4],
-                color,
+        if ch.dot && count < MAX_OVERLAY_QUADS {
+            let dot_size = if ch.dot_size_px.is_finite() && ch.dot_size_px > 0.0 {
+                ch.dot_size_px
+            } else {
+                ch.thickness_px.max(1.0)
             };
+            if outline_op <= 0.001 && (dot_size - ch.thickness_px).abs() < 0.01 {
+                uniforms.quads[count] = OverlayQuad {
+                    center_half: [cx, cy, half_thick, half_thick],
+                    angle_pad: [0.0; 4],
+                    color,
+                };
+            } else {
+                let dot_r = (dot_size * 0.5).max(0.5);
+                let extent = dot_r + if outline_op > 0.001 { 2.5 } else { 1.5 };
+                uniforms.quads[count] = OverlayQuad {
+                    center_half: [cx, cy, extent, extent],
+                    angle_pad: [0.0, 1.0, dot_r, outline_op],
+                    color,
+                };
+            }
             count += 1;
         }
     }
@@ -1825,12 +2304,15 @@ fn pack_overlay_quads(
         0.0
     };
     if hm_alpha > 0.001 {
-        let gap = ch.gap_px.max(0.0);
+        let gap = ch.center_gap_px.max(0.0);
         let tick_dist = gap + 7.0;
         let half_len = 5.0;
         let half_thick = 1.25;
         let color = [1.0, 1.0, 1.0, hm_alpha];
         for k in 0..4 {
+            if count >= MAX_OVERLAY_QUADS {
+                break;
+            }
             let angle = FRAC_PI_4 + (k as f32) * std::f32::consts::FRAC_PI_2;
             let dx = angle.cos() * tick_dist;
             let dy = angle.sin() * tick_dist;
@@ -2104,6 +2586,7 @@ mod tests {
             },
             is_anchor: true,
             hit_flash_secs: HIT_FLASH_DURATION_SECS * 0.5,
+            ..TargetState::default()
         };
         let inst = TargetRenderInstance::from_target_state(&ts).unwrap();
         assert_eq!(inst.center_radius, [1.0, 2.0, -10.0, 0.35]);
@@ -2117,6 +2600,7 @@ mod tests {
             },
             is_anchor: false,
             hit_flash_secs: 0.0,
+            ..TargetState::default()
         };
         assert!(TargetRenderInstance::from_target_state(&ts_aabb).is_none());
     }
@@ -2407,6 +2891,7 @@ mod tests {
                 target_kinds: &kinds,
                 target_yaws_rad: &yaws,
                 impulses: &[],
+                ..Default::default()
             },
         };
 
@@ -2433,6 +2918,178 @@ mod tests {
             assert!(
                 bg_px[2] < 100,
                 "expected dark wall beside humanoid head at ({shoulder_gap_x},{shoulder_gap_y}), got {bg_px:?} (warp={force_warp})"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_crosshair_builder_and_arena_cosmetics_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: true,
+        };
+        let ch_builder = CrosshairBuilderConfig {
+            dot: true,
+            dot_size_px: 6.0,
+            length_px: 0.0,
+            thickness_px: 2.0,
+            center_gap_px: 4.0,
+            circle_radius_px: 14.0,
+            outline_opacity: 0.85,
+            color: [0.1, 0.95, 1.0, 1.0],
+        };
+        let tinted_cosmetics = ArenaTargetCosmetics {
+            floor_tint: [0.3, 1.8, 0.3, 2.0],
+            ..ArenaTargetCosmetics::default()
+        };
+
+        let steps = [
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    crosshair_override: Some(ch_builder),
+                    ..Default::default()
+                },
+            },
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    crosshair_override: Some(ch_builder),
+                    cosmetics_override: Some(tinted_cosmetics),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &steps, force_warp)
+                    .expect("crosshair builder + cosmetics offscreen test should succeed");
+            // Center dot (cyan)
+            let center = pixel_at(&report.frames[0], width, 160, 120);
+            assert!(
+                center[1] > 180 && center[2] > 200 && center[0] < 80,
+                "expected cyan center dot, got {center:?} (warp={force_warp})"
+            );
+            // Circle ring at radius 14px -> (174, 120)
+            let ring = pixel_at(&report.frames[0], width, 174, 120);
+            assert!(
+                ring[1] > 150 && ring[2] > 170,
+                "expected cyan circle ring at +14px, got {ring:?} (warp={force_warp})"
+            );
+            // Green-tinted floor should raise green relative to blue vs default floor
+            let floor_def = pixel_at(&report.frames[0], width, 160, 220);
+            let floor_tint = pixel_at(&report.frames[1], width, 160, 220);
+            assert!(
+                floor_tint[1] > floor_def[1] + 15,
+                "expected green floor tint boost: def={floor_def:?}, tint={floor_tint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_head_flash_healthbar_postfx_and_nan_yaw_sanitization() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let project_px = |world: Vec3| -> (u32, u32) {
+            let clip = view_proj * world.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            let px = ((ndc.x * 0.5 + 0.5) * width as f32).round() as u32;
+            let py = ((1.0 - (ndc.y * 0.5 + 0.5)) * height as f32).round() as u32;
+            (px, py)
+        };
+
+        let humanoid_target = TargetRenderInstance {
+            center_radius: [0.0, 1.6, -8.0, 1.0],
+            color_flash: [0.95, 0.24, 0.22, 0.0],
+        };
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[humanoid_target],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let kinds = [TargetMeshKind::Humanoid];
+        let nan_yaws = [f32::NAN];
+        let head_flash_off = [0.0_f32];
+        let head_flash_on = [1.0_f32];
+        let health_half = [0.5_f32];
+
+        let steps = [
+            // 0: Normal head, NaN yaw sanitized, healthbar at 50%
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    target_kinds: &kinds,
+                    target_yaws_rad: &nan_yaws,
+                    target_head_flashes: &head_flash_off,
+                    target_health_ratios: &health_half,
+                    post_processing_fx: Some(false),
+                    ..Default::default()
+                },
+            },
+            // 1: Head flash = 1.0 (head brightens independently of torso) + post_fx ON
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    target_kinds: &kinds,
+                    target_yaws_rad: &[0.0],
+                    target_head_flashes: &head_flash_on,
+                    target_health_ratios: &health_half,
+                    post_processing_fx: Some(true),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let (torso_x, torso_y) = project_px(Vec3::new(0.0, 1.4, -8.0));
+        let (head_x, head_y) = project_px(Vec3::new(0.0, 2.36, -8.0));
+        let (hb_x, hb_y) = project_px(Vec3::new(0.0, 2.95, -8.0));
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &steps, force_warp)
+                    .expect("head flash + healthbar + postfx test should succeed");
+            // NaN yaw sanitized -> torso still renders red
+            let torso0 = pixel_at(&report.frames[0], width, torso_x, torso_y);
+            assert!(
+                torso0[0] > 160 && torso0[0] > torso0[2] + 40,
+                "expected red humanoid torso with NaN yaw sanitized, got {torso0:?}"
+            );
+            // Head flash brightens head significantly
+            let head0 = pixel_at(&report.frames[0], width, head_x, head_y);
+            let head1 = pixel_at(&report.frames[1], width, head_x, head_y);
+            assert!(
+                luma(head1) > luma(head0) + 50,
+                "expected head flash boost: head0={head0:?}, head1={head1:?}"
+            );
+            // Healthbar pixel above head is rendered (brighter than dark ceiling)
+            let mut max_hb_luma = 0_u32;
+            for py in hb_y.saturating_sub(3)..=(hb_y + 3).min(height - 1) {
+                for px in hb_x.saturating_sub(3)..=(hb_x + 3).min(width - 1) {
+                    max_hb_luma = max_hb_luma.max(luma(pixel_at(&report.frames[0], width, px, py)));
+                }
+            }
+            let hb_px = pixel_at(&report.frames[0], width, hb_x, hb_y);
+            assert!(
+                max_hb_luma > 70,
+                "expected visible healthbar above humanoid at ({hb_x},{hb_y}), got {hb_px:?} (max_luma={max_hb_luma})"
             );
         }
     }

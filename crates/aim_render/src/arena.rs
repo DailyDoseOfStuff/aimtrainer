@@ -1,7 +1,11 @@
 use std::f32::consts::{PI, TAU};
 
 pub const MAX_TARGET_INSTANCES: usize = 256;
+/// Fixed-capacity GPU particle ring size. Must remain a power of two so `u32` wrapping
+/// arithmetic in `sim_compute.wgsl` (`atomicAdd(&particle_meta.next_slot, 1u) % sim.counts.z`)
+/// stays uniform modulo `MAX_PARTICLES` across `2^32` wraparound.
 pub const MAX_PARTICLES: usize = 1024;
+const _: () = assert!(MAX_PARTICLES.is_power_of_two());
 pub const MAX_IMPULSES_PER_FRAME: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

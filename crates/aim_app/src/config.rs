@@ -1,6 +1,12 @@
+use crate::audio::AudioConfig;
 use aim_core::scenario::{ScenarioConfig, ScenarioKind};
-use aim_core::sensitivity::{GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig};
-use aim_render::{BackendPreference, PresentModePreference, RendererConfig};
+use aim_core::sensitivity::{
+    AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
+};
+use aim_render::{
+    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, LowLatencyRenderOptions,
+    PresentModePreference, RendererConfig,
+};
 use serde::Deserialize;
 use std::fmt;
 use std::fs;
@@ -59,18 +65,84 @@ impl FromStr for ScriptedProfile {
     }
 }
 
+fn deserialize_opt_color<'de, D>(deserializer: D) -> Result<Option<[f32; 4]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ColorVal {
+        Arr([f32; 4]),
+        Str(String),
+    }
+
+    let opt = Option::<ColorVal>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(ColorVal::Arr(arr)) => Ok(Some(arr)),
+        Some(ColorVal::Str(s)) => parse_color_str(&s)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FileConfig {
     pub game: Option<String>,
     pub in_game_sens: Option<f64>,
+    pub sens_x: Option<f64>,
+    pub sens_y: Option<f64>,
     pub dpi: Option<f64>,
     pub r6_multiplier: Option<f64>,
     pub fov_deg: Option<f64>,
     pub invert_y: Option<bool>,
+    pub ads_enabled: Option<bool>,
+    pub ads_sens_x: Option<f64>,
+    pub ads_sens_y: Option<f64>,
+    pub zoom_fov_deg: Option<f64>,
+    pub ads_focal_scaling: Option<bool>,
+    pub ads_multiplier: Option<f64>,
+    pub sens_randomizer: Option<bool>,
+    pub rand_std_dev: Option<f64>,
+    pub rand_min_mult: Option<f64>,
+    pub rand_max_mult: Option<f64>,
+    pub rand_interval_secs: Option<f64>,
+    pub rand_seed: Option<u64>,
     pub scenario: Option<String>,
     pub duration_secs: Option<f64>,
     pub seed: Option<u64>,
     pub present_mode: Option<String>,
+    pub crosshair_dot: Option<bool>,
+    pub crosshair_dot_size: Option<f32>,
+    pub crosshair_length: Option<f32>,
+    pub crosshair_thickness: Option<f32>,
+    pub crosshair_gap: Option<f32>,
+    pub crosshair_circle_radius: Option<f32>,
+    pub crosshair_outline_opacity: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub crosshair_color: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub target_color: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub hit_target_color: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub miss_target_color: Option<[f32; 4]>,
+    pub target_metallic: Option<f32>,
+    pub target_smoothness: Option<f32>,
+    pub healthbar_scale: Option<f32>,
+    pub healthbar_opacity: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub arena_floor_tint: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub arena_wall_tint: Option<[f32; 4]>,
+    #[serde(default, deserialize_with = "deserialize_opt_color")]
+    pub arena_sky_tint: Option<[f32; 4]>,
+    pub max_queued_frames: Option<u32>,
+    pub fps_limit: Option<u32>,
+    pub post_processing_fx: Option<bool>,
+    pub audio_enabled: Option<bool>,
+    pub hit_sound_cooldown_secs: Option<f32>,
+    pub audio_pitch_scaling: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -78,10 +150,25 @@ struct CliOverrides {
     mode: CliMode,
     game: Option<String>,
     in_game_sens: Option<f64>,
+    sens_x: Option<f64>,
+    sens_y: Option<f64>,
     dpi: Option<f64>,
     r6_multiplier: Option<f64>,
     fov_deg: Option<f64>,
     invert_y: Option<bool>,
+    ads_active: bool,
+    ads_enabled: Option<bool>,
+    ads_sens_x: Option<f64>,
+    ads_sens_y: Option<f64>,
+    zoom_fov_deg: Option<f64>,
+    ads_focal_scaling: Option<bool>,
+    ads_multiplier: Option<f64>,
+    sens_randomizer: Option<bool>,
+    rand_std_dev: Option<f64>,
+    rand_min_mult: Option<f64>,
+    rand_max_mult: Option<f64>,
+    rand_interval_secs: Option<f64>,
+    rand_seed: Option<u64>,
     scenario: Option<String>,
     duration_secs: Option<f64>,
     seed: Option<u64>,
@@ -96,6 +183,30 @@ struct CliOverrides {
     scripted_profile: Option<ScriptedProfile>,
     dx: Option<f64>,
     dy: Option<f64>,
+    crosshair_dot: Option<bool>,
+    crosshair_dot_size: Option<f32>,
+    crosshair_length: Option<f32>,
+    crosshair_thickness: Option<f32>,
+    crosshair_gap: Option<f32>,
+    crosshair_circle_radius: Option<f32>,
+    crosshair_outline_opacity: Option<f32>,
+    crosshair_color: Option<[f32; 4]>,
+    target_color: Option<[f32; 4]>,
+    hit_target_color: Option<[f32; 4]>,
+    miss_target_color: Option<[f32; 4]>,
+    target_metallic: Option<f32>,
+    target_smoothness: Option<f32>,
+    healthbar_scale: Option<f32>,
+    healthbar_opacity: Option<f32>,
+    arena_floor_tint: Option<[f32; 4]>,
+    arena_wall_tint: Option<[f32; 4]>,
+    arena_sky_tint: Option<[f32; 4]>,
+    max_queued_frames: Option<u32>,
+    fps_limit: Option<u32>,
+    post_processing_fx: Option<bool>,
+    audio_enabled: Option<bool>,
+    hit_sound_cooldown_secs: Option<f32>,
+    audio_pitch_scaling: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,8 +214,13 @@ pub struct AppConfig {
     pub mode: CliMode,
     pub sensitivity: SensitivityConfig,
     pub r6_multiplier: f64,
+    pub ads_active: bool,
     pub scenario: ScenarioConfig,
     pub renderer: RendererConfig,
+    pub crosshair: CrosshairBuilderConfig,
+    pub cosmetics: ArenaTargetCosmetics,
+    pub render_options: LowLatencyRenderOptions,
+    pub audio: AudioConfig,
     pub window_width: u32,
     pub window_height: u32,
     pub scripted_run: bool,
@@ -120,8 +236,13 @@ impl Default for AppConfig {
             mode: CliMode::Run,
             sensitivity: SensitivityConfig::default(),
             r6_multiplier: R6S_DEFAULT_MULTIPLIER,
+            ads_active: false,
             scenario: ScenarioConfig::default(),
             renderer: RendererConfig::default(),
+            crosshair: CrosshairBuilderConfig::default(),
+            cosmetics: ArenaTargetCosmetics::default(),
+            render_options: LowLatencyRenderOptions::default(),
+            audio: AudioConfig::default(),
             window_width: 1280,
             window_height: 720,
             scripted_run: false,
@@ -190,18 +311,59 @@ pub fn help_text() -> &'static str {
        aimtrainer [OPTIONS]\n\
      \n\
      OPTIONS:\n\
-       --game <valorant|overwatch|cs2|apex|quake|cod|fortnite|r6s|raw>  Game sensitivity preset (default: valorant)\n\
+       --game <valorant|overwatch|cs2|apex|quake|cod|fortnite|r6s|raw|aimlab>  Game sensitivity preset (default: valorant)\n\
        --sens <f64>                  In-game sensitivity (default: 0.35)\n\
+       --sens-x <f64>                Optional horizontal sensitivity override\n\
+       --sens-y <f64>                Optional vertical sensitivity override\n\
        --dpi <f64>                   Mouse DPI (default: 800.0)\n\
        --r6-multiplier <f64>         R6 Siege MouseSensitivityMultiplierUnit (default: 0.02)\n\
        --fov <f64>                   Horizontal 16:9 FOV in degrees (default: 103.0)\n\
        --invert-y                    Invert vertical mouse pitch\n\
-       --scenario <gridshot|flick|microshot|tracking>  Training scenario (default: gridshot)\n\
+       --ads                         Evaluate/start in ADS zoom mode\n\
+       --ads-enabled[=<bool>]        Allow RMB ADS zoom toggle (default: true)\n\
+       --ads-sens-x <f64>            ADS horizontal sensitivity override\n\
+       --ads-sens-y <f64>            ADS vertical sensitivity override\n\
+       --zoom-fov <f64>              ADS horizontal FOV in degrees (default: 70.0)\n\
+       --ads-focal-scaling[=<bool>]  Scale ADS sens by focal-length ratio (default: true)\n\
+       --no-ads-focal-scaling        Disable focal-length ADS scaling\n\
+       --ads-multiplier <f64>        Additional ADS multiplier (default: 1.0)\n\
+       --sens-randomizer[=<bool>]    Enable sensitivity randomizer (default: false)\n\
+       --rand-std-dev <f64>          Randomizer Gaussian std dev (default: 0.15)\n\
+       --rand-min-mult <f64>         Randomizer min multiplier (default: 0.5)\n\
+       --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
+       --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
+       --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch>\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
        --present-mode <immediate|mailbox|fifo>         Swapchain present mode (default: immediate)\n\
        --backend <auto|dx12|vulkan>  Graphics backend preference (default: auto)\n\
        --force-warp                  Force WARP software adapter fallback\n\
+       --max-queued-frames <1..=3>   Swapchain frame latency queue depth (default: 1)\n\
+       --fps-limit <u32>             Optional FPS cap (0 = uncapped, default: 0)\n\
+       --post-processing-fx[=<bool>] Optional post-FX pass (default: false)\n\
+       --crosshair-dot[=<bool>]      Enable center dot\n\
+       --crosshair-dot-size <f32>    Center dot diameter in px\n\
+       --crosshair-length <f32>      Crosshair arm length in px\n\
+       --crosshair-thickness <f32>   Crosshair arm thickness in px\n\
+       --crosshair-gap <f32>         Crosshair center gap in px\n\
+       --crosshair-circle-radius <f32> Optional circle reticle radius in px\n\
+       --crosshair-outline-opacity <f32> Outline opacity [0..1]\n\
+       --crosshair-color <hex|rgba>  Crosshair color (#RRGGBB[AA] or r,g,b,a)\n\
+       --target-color <hex|rgba>     Target color (#RRGGBB[AA] or r,g,b,a)\n\
+       --hit-target-color <hex|rgba> Hit flash color\n\
+       --miss-target-color <hex|rgba> Miss tracer color\n\
+       --target-metallic <f32>       Target metallic factor [0..1]\n\
+       --target-smoothness <f32>     Target smoothness factor [0..1]\n\
+       --healthbar-scale <f32>       Target healthbar scale (>= 0)\n\
+       --healthbar-opacity <f32>     Target healthbar opacity [0..1]\n\
+       --floor-tint <hex|rgba>       Arena floor RGB tint + tile scale\n\
+       --wall-tint <hex|rgba>        Arena wall RGB tint + tile scale\n\
+       --sky-tint <hex|rgba>         Arena ceiling/fog RGB tint + fog scale\n\
+       --audio-enabled[=<bool>]      Enable synthesized hit feedback audio (default: true)\n\
+       --no-audio                    Disable audio feedback\n\
+       --hit-sound-cooldown <f32>    Hit audio cooldown in seconds (default: 0.025)\n\
+       --audio-pitch-scaling[=<bool>] Enable streak pitch scaling (default: true)\n\
        --width <u32>                 Window width (default: 1280)\n\
        --height <u32>                Window height (default: 720)\n\
        --config <path>               Optional JSON configuration file\n\
@@ -240,6 +402,12 @@ fn parse_f64_arg(flag: &str, val: &str) -> Result<f64, ConfigError> {
         .map_err(|_| ConfigError(format!("invalid numeric value '{val}' for '{flag}'")))
 }
 
+fn parse_f32_arg(flag: &str, val: &str) -> Result<f32, ConfigError> {
+    val.trim()
+        .parse::<f32>()
+        .map_err(|_| ConfigError(format!("invalid numeric value '{val}' for '{flag}'")))
+}
+
 fn parse_u64_arg(flag: &str, val: &str) -> Result<u64, ConfigError> {
     val.trim()
         .parse::<u64>()
@@ -250,6 +418,78 @@ fn parse_u32_arg(flag: &str, val: &str) -> Result<u32, ConfigError> {
     val.trim()
         .parse::<u32>()
         .map_err(|_| ConfigError(format!("invalid integer value '{val}' for '{flag}'")))
+}
+
+fn parse_bool_flag(flag: &str, inline_val: Option<&str>) -> Result<bool, ConfigError> {
+    match inline_val {
+        None => Ok(true),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError(format!(
+                "invalid boolean value '{v}' for '{flag}'"
+            ))),
+        },
+    }
+}
+
+fn parse_color_str(raw: &str) -> Result<[f32; 4], String> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).map_err(|e| e.to_string())? as f32 / 255.0;
+        let g = u8::from_str_radix(&hex[2..4], 16).map_err(|e| e.to_string())? as f32 / 255.0;
+        let b = u8::from_str_radix(&hex[4..6], 16).map_err(|e| e.to_string())? as f32 / 255.0;
+        let a = if hex.len() == 8 {
+            u8::from_str_radix(&hex[6..8], 16).map_err(|e| e.to_string())? as f32 / 255.0
+        } else {
+            1.0
+        };
+        return Ok([r, g, b, a]);
+    }
+    let trimmed = s.trim_start_matches('[').trim_end_matches(']');
+    let parts: Vec<&str> = trimmed.split(',').collect();
+    if parts.len() == 3 || parts.len() == 4 {
+        let r = parts[0]
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("invalid color component '{}'", parts[0]))?;
+        let g = parts[1]
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("invalid color component '{}'", parts[1]))?;
+        let b = parts[2]
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("invalid color component '{}'", parts[2]))?;
+        let a = if parts.len() == 4 {
+            parts[3]
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid color component '{}'", parts[3]))?
+        } else {
+            1.0
+        };
+        return Ok([r, g, b, a]);
+    }
+    Err(format!(
+        "invalid color '{raw}': expected #RRGGBB, #RRGGBBAA, or r,g,b,a"
+    ))
+}
+
+fn parse_color_arg(flag: &str, val: &str) -> Result<[f32; 4], ConfigError> {
+    parse_color_str(val).map_err(|e| ConfigError(format!("invalid value for '{flag}': {e}")))
+}
+
+fn validate_color(label: &str, c: [f32; 4], max_val: f32) -> Result<(), ConfigError> {
+    for &ch in &c {
+        if !ch.is_finite() || ch < 0.0 || ch > max_val {
+            return Err(ConfigError(format!(
+                "invalid color {label} {c:?}: channels must be finite and in [0, {max_val}]"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
@@ -301,21 +541,45 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
                 }
                 out.force_warp = true;
             }
-            "--invert-y" => match inline_val {
-                None => out.invert_y = Some(true),
-                Some(v) => {
-                    let b = match v.trim().to_ascii_lowercase().as_str() {
-                        "true" | "1" => true,
-                        "false" | "0" => false,
-                        _ => {
-                            return Err(ConfigError(format!(
-                                "invalid boolean value '{v}' for '--invert-y'"
-                            )));
-                        }
-                    };
-                    out.invert_y = Some(b);
+            "--invert-y" => {
+                out.invert_y = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--ads" => {
+                out.ads_active = parse_bool_flag(flag, inline_val)?;
+            }
+            "--ads-enabled" => {
+                out.ads_enabled = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--ads-focal-scaling" => {
+                out.ads_focal_scaling = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--no-ads-focal-scaling" => {
+                if inline_val.is_some() {
+                    return Err(ConfigError(format!("flag '{flag}' does not take a value")));
                 }
-            },
+                out.ads_focal_scaling = Some(false);
+            }
+            "--sens-randomizer" => {
+                out.sens_randomizer = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--crosshair-dot" => {
+                out.crosshair_dot = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--post-processing-fx" => {
+                out.post_processing_fx = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--audio-enabled" => {
+                out.audio_enabled = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--no-audio" => {
+                if inline_val.is_some() {
+                    return Err(ConfigError(format!("flag '{flag}' does not take a value")));
+                }
+                out.audio_enabled = Some(false);
+            }
+            "--audio-pitch-scaling" => {
+                out.audio_pitch_scaling = Some(parse_bool_flag(flag, inline_val)?);
+            }
             "--game" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.game = Some(v.to_string());
@@ -323,6 +587,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
             "--sens" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.in_game_sens = Some(parse_f64_arg(flag, v)?);
+            }
+            "--sens-x" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.sens_x = Some(parse_f64_arg(flag, v)?);
+            }
+            "--sens-y" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.sens_y = Some(parse_f64_arg(flag, v)?);
             }
             "--dpi" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
@@ -335,6 +607,42 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
             "--fov" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.fov_deg = Some(parse_f64_arg(flag, v)?);
+            }
+            "--ads-sens-x" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.ads_sens_x = Some(parse_f64_arg(flag, v)?);
+            }
+            "--ads-sens-y" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.ads_sens_y = Some(parse_f64_arg(flag, v)?);
+            }
+            "--zoom-fov" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.zoom_fov_deg = Some(parse_f64_arg(flag, v)?);
+            }
+            "--ads-multiplier" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.ads_multiplier = Some(parse_f64_arg(flag, v)?);
+            }
+            "--rand-std-dev" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.rand_std_dev = Some(parse_f64_arg(flag, v)?);
+            }
+            "--rand-min-mult" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.rand_min_mult = Some(parse_f64_arg(flag, v)?);
+            }
+            "--rand-max-mult" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.rand_max_mult = Some(parse_f64_arg(flag, v)?);
+            }
+            "--rand-interval" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.rand_interval_secs = Some(parse_f64_arg(flag, v)?);
+            }
+            "--rand-seed" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.rand_seed = Some(parse_u64_arg(flag, v)?);
             }
             "--scenario" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
@@ -355,6 +663,86 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
             "--backend" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.backend = Some(parse_backend(v)?);
+            }
+            "--max-queued-frames" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.max_queued_frames = Some(parse_u32_arg(flag, v)?);
+            }
+            "--fps-limit" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.fps_limit = Some(parse_u32_arg(flag, v)?);
+            }
+            "--crosshair-dot-size" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_dot_size = Some(parse_f32_arg(flag, v)?);
+            }
+            "--crosshair-length" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_length = Some(parse_f32_arg(flag, v)?);
+            }
+            "--crosshair-thickness" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_thickness = Some(parse_f32_arg(flag, v)?);
+            }
+            "--crosshair-gap" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_gap = Some(parse_f32_arg(flag, v)?);
+            }
+            "--crosshair-circle-radius" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_circle_radius = Some(parse_f32_arg(flag, v)?);
+            }
+            "--crosshair-outline-opacity" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_outline_opacity = Some(parse_f32_arg(flag, v)?);
+            }
+            "--crosshair-color" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.crosshair_color = Some(parse_color_arg(flag, v)?);
+            }
+            "--target-color" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.target_color = Some(parse_color_arg(flag, v)?);
+            }
+            "--hit-target-color" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.hit_target_color = Some(parse_color_arg(flag, v)?);
+            }
+            "--miss-target-color" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.miss_target_color = Some(parse_color_arg(flag, v)?);
+            }
+            "--target-metallic" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.target_metallic = Some(parse_f32_arg(flag, v)?);
+            }
+            "--target-smoothness" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.target_smoothness = Some(parse_f32_arg(flag, v)?);
+            }
+            "--healthbar-scale" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.healthbar_scale = Some(parse_f32_arg(flag, v)?);
+            }
+            "--healthbar-opacity" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.healthbar_opacity = Some(parse_f32_arg(flag, v)?);
+            }
+            "--floor-tint" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.arena_floor_tint = Some(parse_color_arg(flag, v)?);
+            }
+            "--wall-tint" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.arena_wall_tint = Some(parse_color_arg(flag, v)?);
+            }
+            "--sky-tint" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.arena_sky_tint = Some(parse_color_arg(flag, v)?);
+            }
+            "--hit-sound-cooldown" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.hit_sound_cooldown_secs = Some(parse_f32_arg(flag, v)?);
             }
             "--width" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
@@ -394,8 +782,11 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
 }
 
 pub fn parse_file_config_str(raw: &str, source_label: &str) -> Result<FileConfig, ConfigError> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     if raw.trim().is_empty() {
-        return Err(ConfigError(format!("config file '{source_label}' is empty")));
+        return Err(ConfigError(format!(
+            "config file '{source_label}' is empty"
+        )));
     }
     let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| ConfigError(format!("invalid JSON in '{source_label}': {e}")))?;
@@ -442,6 +833,10 @@ fn parse_and_load_with_loader(
 
     let default_sens = SensitivityConfig::default();
     let default_scenario = ScenarioConfig::default();
+    let default_ch = CrosshairBuilderConfig::default();
+    let default_cos = ArenaTargetCosmetics::default();
+    let default_ro = LowLatencyRenderOptions::default();
+    let default_audio = AudioConfig::default();
 
     let game_str = cli
         .game
@@ -470,7 +865,58 @@ fn parse_and_load_with_loader(
 
     let game = GameId::parse_cli(&game_str, Some(r6_multiplier))
         .map_err(|e| ConfigError(e.to_string()))?;
-    let sensitivity = SensitivityConfig::try_new(game, in_game_sens, dpi, fov_deg, invert_y)
+    let mut sensitivity = SensitivityConfig::try_new(game, in_game_sens, dpi, fov_deg, invert_y)
+        .map_err(|e| ConfigError(e.to_string()))?;
+    sensitivity.sens_x = cli.sens_x.or(file.sens_x);
+    sensitivity.sens_y = cli.sens_y.or(file.sens_y);
+    sensitivity.ads = AdsConfig {
+        enabled: cli
+            .ads_enabled
+            .or(file.ads_enabled)
+            .unwrap_or(default_sens.ads.enabled),
+        zoom_fov_deg: cli
+            .zoom_fov_deg
+            .or(file.zoom_fov_deg)
+            .unwrap_or(default_sens.ads.zoom_fov_deg),
+        ads_sens_x: cli.ads_sens_x.or(file.ads_sens_x),
+        ads_sens_y: cli.ads_sens_y.or(file.ads_sens_y),
+        focal_length_scaling: cli
+            .ads_focal_scaling
+            .or(file.ads_focal_scaling)
+            .unwrap_or(default_sens.ads.focal_length_scaling),
+        ads_multiplier: cli
+            .ads_multiplier
+            .or(file.ads_multiplier)
+            .unwrap_or(default_sens.ads.ads_multiplier),
+    };
+    sensitivity.randomizer = SensitivityRandomizerConfig {
+        enabled: cli
+            .sens_randomizer
+            .or(file.sens_randomizer)
+            .unwrap_or(default_sens.randomizer.enabled),
+        std_dev: cli
+            .rand_std_dev
+            .or(file.rand_std_dev)
+            .unwrap_or(default_sens.randomizer.std_dev),
+        min_multiplier: cli
+            .rand_min_mult
+            .or(file.rand_min_mult)
+            .unwrap_or(default_sens.randomizer.min_multiplier),
+        max_multiplier: cli
+            .rand_max_mult
+            .or(file.rand_max_mult)
+            .unwrap_or(default_sens.randomizer.max_multiplier),
+        interval_secs: cli
+            .rand_interval_secs
+            .or(file.rand_interval_secs)
+            .unwrap_or(default_sens.randomizer.interval_secs),
+        seed: cli
+            .rand_seed
+            .or(file.rand_seed)
+            .unwrap_or(default_sens.randomizer.seed),
+    };
+    sensitivity
+        .validate()
         .map_err(|e| ConfigError(e.to_string()))?;
 
     let scenario_kind = match cli.scenario.or(file.scenario) {
@@ -509,10 +955,204 @@ fn parse_and_load_with_loader(
         )));
     }
 
+    let crosshair = CrosshairBuilderConfig {
+        dot: cli
+            .crosshair_dot
+            .or(file.crosshair_dot)
+            .unwrap_or(default_ch.dot),
+        dot_size_px: cli
+            .crosshair_dot_size
+            .or(file.crosshair_dot_size)
+            .unwrap_or(default_ch.dot_size_px),
+        length_px: cli
+            .crosshair_length
+            .or(file.crosshair_length)
+            .unwrap_or(default_ch.length_px),
+        thickness_px: cli
+            .crosshair_thickness
+            .or(file.crosshair_thickness)
+            .unwrap_or(default_ch.thickness_px),
+        center_gap_px: cli
+            .crosshair_gap
+            .or(file.crosshair_gap)
+            .unwrap_or(default_ch.center_gap_px),
+        circle_radius_px: cli
+            .crosshair_circle_radius
+            .or(file.crosshair_circle_radius)
+            .unwrap_or(default_ch.circle_radius_px),
+        outline_opacity: cli
+            .crosshair_outline_opacity
+            .or(file.crosshair_outline_opacity)
+            .unwrap_or(default_ch.outline_opacity),
+        color: cli
+            .crosshair_color
+            .or(file.crosshair_color)
+            .unwrap_or(default_ch.color),
+    };
+    if !crosshair.dot_size_px.is_finite() || crosshair.dot_size_px < 0.0 {
+        return Err(ConfigError(format!(
+            "invalid crosshair dot size {}",
+            crosshair.dot_size_px
+        )));
+    }
+    if !crosshair.length_px.is_finite() || crosshair.length_px < 0.0 {
+        return Err(ConfigError(format!(
+            "invalid crosshair length {}",
+            crosshair.length_px
+        )));
+    }
+    if !crosshair.thickness_px.is_finite() || crosshair.thickness_px <= 0.0 {
+        return Err(ConfigError(format!(
+            "invalid crosshair thickness {}",
+            crosshair.thickness_px
+        )));
+    }
+    if !crosshair.center_gap_px.is_finite() || crosshair.center_gap_px < 0.0 {
+        return Err(ConfigError(format!(
+            "invalid crosshair gap {}",
+            crosshair.center_gap_px
+        )));
+    }
+    if !crosshair.circle_radius_px.is_finite() || crosshair.circle_radius_px < 0.0 {
+        return Err(ConfigError(format!(
+            "invalid crosshair circle radius {}",
+            crosshair.circle_radius_px
+        )));
+    }
+    if !crosshair.outline_opacity.is_finite()
+        || crosshair.outline_opacity < 0.0
+        || crosshair.outline_opacity > 1.0
+    {
+        return Err(ConfigError(format!(
+            "invalid crosshair outline opacity {}",
+            crosshair.outline_opacity
+        )));
+    }
+    validate_color("crosshair_color", crosshair.color, 1.0)?;
+
+    let cosmetics = ArenaTargetCosmetics {
+        target_color: cli
+            .target_color
+            .or(file.target_color)
+            .unwrap_or(default_cos.target_color),
+        hit_target_color: cli
+            .hit_target_color
+            .or(file.hit_target_color)
+            .unwrap_or(default_cos.hit_target_color),
+        miss_target_color: cli
+            .miss_target_color
+            .or(file.miss_target_color)
+            .unwrap_or(default_cos.miss_target_color),
+        target_metallic: cli
+            .target_metallic
+            .or(file.target_metallic)
+            .unwrap_or(default_cos.target_metallic),
+        target_smoothness: cli
+            .target_smoothness
+            .or(file.target_smoothness)
+            .unwrap_or(default_cos.target_smoothness),
+        healthbar_scale: cli
+            .healthbar_scale
+            .or(file.healthbar_scale)
+            .unwrap_or(default_cos.healthbar_scale),
+        healthbar_opacity: cli
+            .healthbar_opacity
+            .or(file.healthbar_opacity)
+            .unwrap_or(default_cos.healthbar_opacity),
+        floor_tint: cli
+            .arena_floor_tint
+            .or(file.arena_floor_tint)
+            .unwrap_or(default_cos.floor_tint),
+        wall_tint: cli
+            .arena_wall_tint
+            .or(file.arena_wall_tint)
+            .unwrap_or(default_cos.wall_tint),
+        sky_tint: cli
+            .arena_sky_tint
+            .or(file.arena_sky_tint)
+            .unwrap_or(default_cos.sky_tint),
+    };
+    validate_color("target_color", cosmetics.target_color, 1.0)?;
+    validate_color("hit_target_color", cosmetics.hit_target_color, 1.0)?;
+    validate_color("miss_target_color", cosmetics.miss_target_color, 1.0)?;
+    validate_color("floor_tint", cosmetics.floor_tint, 2.0)?;
+    validate_color("wall_tint", cosmetics.wall_tint, 2.0)?;
+    validate_color("sky_tint", cosmetics.sky_tint, 2.0)?;
+    if !cosmetics.target_metallic.is_finite() || !(0.0..=1.0).contains(&cosmetics.target_metallic) {
+        return Err(ConfigError(format!(
+            "invalid target metallic {}",
+            cosmetics.target_metallic
+        )));
+    }
+    if !cosmetics.target_smoothness.is_finite()
+        || !(0.0..=1.0).contains(&cosmetics.target_smoothness)
+    {
+        return Err(ConfigError(format!(
+            "invalid target smoothness {}",
+            cosmetics.target_smoothness
+        )));
+    }
+    if !cosmetics.healthbar_scale.is_finite() || cosmetics.healthbar_scale < 0.0 {
+        return Err(ConfigError(format!(
+            "invalid healthbar scale {}",
+            cosmetics.healthbar_scale
+        )));
+    }
+    if !cosmetics.healthbar_opacity.is_finite()
+        || !(0.0..=1.0).contains(&cosmetics.healthbar_opacity)
+    {
+        return Err(ConfigError(format!(
+            "invalid healthbar opacity {}",
+            cosmetics.healthbar_opacity
+        )));
+    }
+
+    let max_queued_frames = cli
+        .max_queued_frames
+        .or(file.max_queued_frames)
+        .unwrap_or(default_ro.max_queued_frames);
+    if !(1..=3).contains(&max_queued_frames) {
+        return Err(ConfigError(format!(
+            "invalid max_queued_frames {max_queued_frames}: expected 1..=3"
+        )));
+    }
+    let render_options = LowLatencyRenderOptions {
+        max_queued_frames,
+        fps_limit: cli
+            .fps_limit
+            .or(file.fps_limit)
+            .unwrap_or(default_ro.fps_limit),
+        post_processing_fx: cli
+            .post_processing_fx
+            .or(file.post_processing_fx)
+            .unwrap_or(default_ro.post_processing_fx),
+    };
+
+    let audio = AudioConfig {
+        enabled: cli
+            .audio_enabled
+            .or(file.audio_enabled)
+            .unwrap_or(default_audio.enabled),
+        hit_sound_cooldown_secs: cli
+            .hit_sound_cooldown_secs
+            .or(file.hit_sound_cooldown_secs)
+            .unwrap_or(default_audio.hit_sound_cooldown_secs),
+        pitch_scaling: cli
+            .audio_pitch_scaling
+            .or(file.audio_pitch_scaling)
+            .unwrap_or(default_audio.pitch_scaling),
+    };
+    if !audio.hit_sound_cooldown_secs.is_finite() || audio.hit_sound_cooldown_secs < 0.0 {
+        return Err(ConfigError(format!(
+            "invalid hit_sound_cooldown_secs {}",
+            audio.hit_sound_cooldown_secs
+        )));
+    }
+
     let renderer = RendererConfig {
         backend: cli.backend.unwrap_or(BackendPreference::Auto),
         present_mode,
-        max_frame_latency: 1,
+        max_frame_latency: max_queued_frames,
         force_fallback_adapter: cli.force_warp,
     };
 
@@ -520,12 +1160,17 @@ fn parse_and_load_with_loader(
         mode: cli.mode,
         sensitivity,
         r6_multiplier,
+        ads_active: cli.ads_active,
         scenario: ScenarioConfig {
             kind: scenario_kind,
             duration_secs,
             seed,
         },
         renderer,
+        crosshair,
+        cosmetics,
+        render_options,
+        audio,
         window_width,
         window_height,
         scripted_run: cli.scripted_run,
@@ -553,6 +1198,10 @@ mod tests {
         assert_eq!(def.sensitivity.dpi, 800.0);
         assert_eq!(def.sensitivity.fov_deg, 103.0);
         assert!(!def.sensitivity.invert_y);
+        assert!(!def.ads_active);
+        assert!(!def.sensitivity.randomizer.enabled);
+        assert!(!def.render_options.post_processing_fx);
+        assert_eq!(def.render_options.max_queued_frames, 1);
         assert_eq!(def.scenario.kind, ScenarioKind::Gridshot);
         assert_eq!(def.scenario.duration_secs, 30.0);
         assert_eq!(def.scenario.seed, 42);
@@ -613,7 +1262,9 @@ mod tests {
 
         assert_eq!(
             cfg.sensitivity.game,
-            GameId::RainbowSixSiege { multiplier: 0.00223 }
+            GameId::RainbowSixSiege {
+                multiplier: 0.00223
+            }
         );
         assert_eq!(cfg.sensitivity.in_game_sens, 36.0);
         assert_eq!(cfg.sensitivity.dpi, 400.0);
@@ -626,10 +1277,44 @@ mod tests {
     }
 
     #[test]
+    fn bom_prefixed_json_and_f13_flags_parsed_and_validated() {
+        let bom_json = "\u{feff}{\"game\":\"aimlab\",\"in_game_sens\":0.42,\"sens_y\":0.38,\"zoom_fov_deg\":65.0,\"crosshair_color\":\"#00FF80\",\"sens_randomizer\":true}";
+        let cfg = parse_and_load_with_loader(
+            &args(&[
+                "--config",
+                "bom_cfg.json",
+                "--ads",
+                "--crosshair-circle-radius",
+                "12.0",
+                "--max-queued-frames",
+                "2",
+                "--no-audio",
+            ]),
+            |p| parse_file_config_str(bom_json, &p.display().to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(cfg.sensitivity.game, GameId::AimLab);
+        assert_eq!(cfg.sensitivity.in_game_sens, 0.42);
+        assert_eq!(cfg.sensitivity.sens_y, Some(0.38));
+        assert_eq!(cfg.sensitivity.ads.zoom_fov_deg, 65.0);
+        assert!(cfg.ads_active);
+        assert!(cfg.sensitivity.randomizer.enabled);
+        assert_eq!(cfg.crosshair.circle_radius_px, 12.0);
+        assert!((cfg.crosshair.color[1] - 1.0).abs() < 1e-5);
+        assert_eq!(cfg.render_options.max_queued_frames, 2);
+        assert_eq!(cfg.renderer.max_frame_latency, 2);
+        assert!(!cfg.audio.enabled);
+    }
+
+    #[test]
     fn rejects_invalid_inputs_and_bad_configs_loudly() {
         // Missing / empty / {} / malformed / non-object config files
-        assert!(parse_and_load(&args(&["--config", "Z:\\nonexistent_aim_cfg_12345.json"])).is_err());
+        assert!(
+            parse_and_load(&args(&["--config", "Z:\\nonexistent_aim_cfg_12345.json"])).is_err()
+        );
         assert!(parse_file_config_str("   \n\t ", "empty.json").is_err());
+        assert!(parse_file_config_str("\u{feff}   \n", "bom_empty.json").is_err());
         assert!(parse_file_config_str("{}", "empty_obj.json").is_err());
         assert!(parse_file_config_str("[]", "array.json").is_err());
         assert!(parse_file_config_str("{game: valorant", "bad.json").is_err());
@@ -647,6 +1332,8 @@ mod tests {
         assert!(parse_and_load(&args(&["--sens", "-1"])).is_err());
         assert!(parse_and_load(&args(&["--sens", "0"])).is_err());
         assert!(parse_and_load(&args(&["--sens", "NaN"])).is_err());
+        assert!(parse_and_load(&args(&["--sens-y", "-0.5"])).is_err());
+        assert!(parse_and_load(&args(&["--zoom-fov", "180"])).is_err());
         assert!(parse_and_load(&args(&["--dpi", "-800"])).is_err());
         assert!(parse_and_load(&args(&["--r6-multiplier", "0"])).is_err());
         assert!(parse_and_load(&args(&["--r6-multiplier", "-0.02"])).is_err());
@@ -655,5 +1342,10 @@ mod tests {
         assert!(parse_and_load(&args(&["--duration", "0"])).is_err());
         assert!(parse_and_load(&args(&["--duration", "-5"])).is_err());
         assert!(parse_and_load(&args(&["--dx", "inf"])).is_err());
+        assert!(parse_and_load(&args(&["--max-queued-frames", "4"])).is_err());
+        assert!(parse_and_load(&args(&["--crosshair-color", "notacolor"])).is_err());
+        assert!(
+            parse_and_load(&args(&["--rand-min-mult", "2.0", "--rand-max-mult", "1.0"])).is_err()
+        );
     }
 }

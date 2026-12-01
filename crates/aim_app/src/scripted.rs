@@ -1,7 +1,6 @@
 use crate::config::ScriptedProfile;
 use aim_core::camera::{Camera, MAX_PITCH_RAD};
-use aim_core::hit::Collider;
-use aim_core::scenario::{ScenarioEngine, ScenarioKind};
+use aim_core::scenario::ScenarioEngine;
 use aim_core::sensitivity::SensitivityConfig;
 use glam::DVec3;
 use std::f64::consts::{PI, TAU};
@@ -36,6 +35,7 @@ impl ScriptedDriver {
         }
     }
 
+    #[cfg(test)]
     pub fn step(
         &mut self,
         dt_secs: f64,
@@ -43,38 +43,48 @@ impl ScriptedDriver {
         sens: &SensitivityConfig,
         engine: &ScenarioEngine,
     ) -> ScriptedStep {
+        self.step_with_xy(dt_secs, camera, sens, engine, false, 1.0)
+    }
+
+    pub fn step_with_xy(
+        &mut self,
+        dt_secs: f64,
+        camera: &Camera,
+        sens: &SensitivityConfig,
+        engine: &ScenarioEngine,
+        ads_active: bool,
+        rand_mult: f64,
+    ) -> ScriptedStep {
         let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
             dt_secs
         } else {
             0.0
         };
-        let rad_per_count = sens.rad_per_count();
-        let is_tracking = engine.config().kind == ScenarioKind::Tracking;
-        let first_target_center = engine.targets().first().map(|t| match t.collider {
-            Collider::Sphere { center, .. } => center,
-            Collider::Aabb { min, max } => (min + max) * 0.5,
-        });
+        let (rad_x, rad_y) = sens.rad_per_count_xy(ads_active, rand_mult);
+        let is_tracking = engine.config().kind.is_tracking();
+        let first_target_aim = engine.targets().first().map(|t| t.aim_point());
+        let first_target_body = engine.targets().first().map(|t| t.center());
 
         let (dx, dy, mouse_button) = if is_tracking {
             self.tracking_timer_secs += dt;
             let (dx, dy) = match self.profile {
-                ScriptedProfile::AimHits => match first_target_center {
-                    Some(c) => aim_deltas_to_point(camera, c, rad_per_count),
+                ScriptedProfile::AimHits => match first_target_aim {
+                    Some(c) => aim_deltas_to_point_xy(camera, c, rad_x, rad_y),
                     None => (0.0, 0.0),
                 },
                 ScriptedProfile::Mixed => {
                     let phase = self.tracking_timer_secs % 0.50;
                     if phase < 0.30 {
-                        match first_target_center {
-                            Some(c) => aim_deltas_to_point(camera, c, rad_per_count),
+                        match first_target_body {
+                            Some(c) => aim_deltas_to_point_xy(camera, c, rad_x, rad_y),
                             None => (0.0, 0.0),
                         }
                     } else {
-                        aim_deltas_to_yaw_pitch(camera, 0.0, 45.0_f64.to_radians(), rad_per_count)
+                        aim_deltas_to_yaw_pitch_xy(camera, 0.0, 45.0_f64.to_radians(), rad_x, rad_y)
                     }
                 }
                 ScriptedProfile::MissOnly => {
-                    aim_deltas_to_yaw_pitch(camera, 0.0, 55.0_f64.to_radians(), rad_per_count)
+                    aim_deltas_to_yaw_pitch_xy(camera, 0.0, 55.0_f64.to_radians(), rad_x, rad_y)
                 }
                 ScriptedProfile::SensSweep => {
                     let a = self.frame_idx as f64 * 0.2;
@@ -100,27 +110,27 @@ impl ScriptedDriver {
         } else {
             self.shot_cooldown_secs -= dt;
             let ready_to_fire = self.shot_cooldown_secs <= 0.0;
-            let fire_allowed = ready_to_fire
-                && (self.profile != ScriptedProfile::MissOnly || self.frame_idx >= 1);
+            let fire_allowed =
+                ready_to_fire && (self.profile != ScriptedProfile::MissOnly || self.frame_idx >= 1);
 
             let (dx, dy) = match self.profile {
-                ScriptedProfile::AimHits => match first_target_center {
-                    Some(c) => aim_deltas_to_point(camera, c, rad_per_count),
+                ScriptedProfile::AimHits => match first_target_aim {
+                    Some(c) => aim_deltas_to_point_xy(camera, c, rad_x, rad_y),
                     None => (0.0, 0.0),
                 },
                 ScriptedProfile::Mixed => {
                     let intentional_miss = self.shot_count % 3 == 1;
                     if intentional_miss {
-                        aim_deltas_to_yaw_pitch(camera, 0.0, 45.0_f64.to_radians(), rad_per_count)
+                        aim_deltas_to_yaw_pitch_xy(camera, 0.0, 45.0_f64.to_radians(), rad_x, rad_y)
                     } else {
-                        match first_target_center {
-                            Some(c) => aim_deltas_to_point(camera, c, rad_per_count),
+                        match first_target_body {
+                            Some(c) => aim_deltas_to_point_xy(camera, c, rad_x, rad_y),
                             None => (0.0, 0.0),
                         }
                     }
                 }
                 ScriptedProfile::MissOnly => {
-                    aim_deltas_to_yaw_pitch(camera, 0.0, 55.0_f64.to_radians(), rad_per_count)
+                    aim_deltas_to_yaw_pitch_xy(camera, 0.0, 55.0_f64.to_radians(), rad_x, rad_y)
                 }
                 ScriptedProfile::SensSweep => {
                     let a = self.frame_idx as f64 * 0.2;
@@ -163,7 +173,17 @@ fn rapid_turn_deltas(frame_idx: u64) -> (f64, f64) {
     (dx, dy)
 }
 
+#[cfg(test)]
 pub fn aim_deltas_to_point(camera: &Camera, target: DVec3, rad_per_count: f64) -> (f64, f64) {
+    aim_deltas_to_point_xy(camera, target, rad_per_count, rad_per_count)
+}
+
+pub fn aim_deltas_to_point_xy(
+    camera: &Camera,
+    target: DVec3,
+    rad_per_count_x: f64,
+    rad_per_count_y: f64,
+) -> (f64, f64) {
     let delta = target - camera.position;
     let len = delta.length();
     if !len.is_finite() || len <= 1e-9 {
@@ -172,25 +192,52 @@ pub fn aim_deltas_to_point(camera: &Camera, target: DVec3, rad_per_count: f64) -
     let dir = delta / len;
     let target_yaw = dir.x.atan2(-dir.z).rem_euclid(TAU);
     let target_pitch = dir.y.clamp(-1.0, 1.0).asin();
-    aim_deltas_to_yaw_pitch(camera, target_yaw, target_pitch, rad_per_count)
+    aim_deltas_to_yaw_pitch_xy(
+        camera,
+        target_yaw,
+        target_pitch,
+        rad_per_count_x,
+        rad_per_count_y,
+    )
 }
 
+#[allow(dead_code)]
 pub fn aim_deltas_to_yaw_pitch(
     camera: &Camera,
     target_yaw_rad: f64,
     target_pitch_rad: f64,
     rad_per_count: f64,
 ) -> (f64, f64) {
-    if !rad_per_count.is_finite() || rad_per_count <= 0.0 {
+    aim_deltas_to_yaw_pitch_xy(
+        camera,
+        target_yaw_rad,
+        target_pitch_rad,
+        rad_per_count,
+        rad_per_count,
+    )
+}
+
+pub fn aim_deltas_to_yaw_pitch_xy(
+    camera: &Camera,
+    target_yaw_rad: f64,
+    target_pitch_rad: f64,
+    rad_per_count_x: f64,
+    rad_per_count_y: f64,
+) -> (f64, f64) {
+    if !rad_per_count_x.is_finite()
+        || rad_per_count_x <= 0.0
+        || !rad_per_count_y.is_finite()
+        || rad_per_count_y <= 0.0
+    {
         return (0.0, 0.0);
     }
     let clamped_pitch = target_pitch_rad.clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
     let delta_yaw = shortest_signed_angle_diff(target_yaw_rad, camera.yaw_rad);
     let delta_pitch = clamped_pitch - camera.pitch_rad;
 
-    let dx = delta_yaw / rad_per_count;
+    let dx = delta_yaw / rad_per_count_x;
     let y_sign = if camera.invert_y { -1.0 } else { 1.0 };
-    let dy = -y_sign * (delta_pitch / rad_per_count);
+    let dy = -y_sign * (delta_pitch / rad_per_count_y);
     (dx, dy)
 }
 
@@ -205,7 +252,8 @@ fn shortest_signed_angle_diff(target: f64, current: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aim_core::scenario::{ScenarioConfig, ShotOutcome};
+    use aim_core::hit::Collider;
+    use aim_core::scenario::{ScenarioConfig, ScenarioKind, ShotOutcome};
     use aim_core::sensitivity::GameId;
 
     fn run_headless_profile(
@@ -234,7 +282,7 @@ mod tests {
                 match state {
                     ElementState::Pressed => {
                         holding = true;
-                        if kind != ScenarioKind::Tracking {
+                        if !kind.is_tracking() {
                             let _ = engine.handle_shot(&cam.ray(), elapsed_ns);
                         }
                     }
@@ -242,7 +290,7 @@ mod tests {
                 }
             }
             engine.tick(dt);
-            if kind == ScenarioKind::Tracking {
+            if kind.is_tracking() {
                 engine.handle_tracking_sample(&cam.ray(), dt, holding);
             }
             elapsed_ns += (dt * 1_000_000_000.0) as u64;
@@ -272,7 +320,11 @@ mod tests {
 
     #[test]
     fn mixed_profile_produces_both_hits_and_misses() {
-        for kind in [ScenarioKind::Gridshot, ScenarioKind::Flick, ScenarioKind::Tracking] {
+        for kind in [
+            ScenarioKind::Gridshot,
+            ScenarioKind::Flick,
+            ScenarioKind::Tracking,
+        ] {
             let (_cam, eng) = run_headless_profile(ScriptedProfile::Mixed, kind, false, 1.5);
             let stats = eng.stats();
             assert!(stats.hits > 0, "mixed should have hits on {kind}");
@@ -299,15 +351,23 @@ mod tests {
 
     #[test]
     fn sens_sweep_and_rapid_turn_keep_camera_finite_and_bounded() {
-        let (cam_sweep, eng_sweep) =
-            run_headless_profile(ScriptedProfile::SensSweep, ScenarioKind::Gridshot, false, 1.0);
+        let (cam_sweep, eng_sweep) = run_headless_profile(
+            ScriptedProfile::SensSweep,
+            ScenarioKind::Gridshot,
+            false,
+            1.0,
+        );
         assert!(eng_sweep.stats().shots > 0);
         assert!(cam_sweep.yaw_rad.is_finite());
         assert!(cam_sweep.pitch_rad.is_finite());
         assert!((cam_sweep.forward().length() - 1.0).abs() < 1e-9);
 
-        let (cam_rapid, eng_rapid) =
-            run_headless_profile(ScriptedProfile::RapidTurn, ScenarioKind::Tracking, true, 1.0);
+        let (cam_rapid, eng_rapid) = run_headless_profile(
+            ScriptedProfile::RapidTurn,
+            ScenarioKind::Tracking,
+            true,
+            1.0,
+        );
         assert!(eng_rapid.stats().shots > 0);
         assert!(cam_rapid.yaw_rad.is_finite());
         assert!(cam_rapid.yaw_rad >= 0.0 && cam_rapid.yaw_rad < TAU);
@@ -327,5 +387,27 @@ mod tests {
             eng.handle_shot(&cam.ray(), 1_000_000),
             ShotOutcome::Hit { .. }
         ));
+    }
+
+    #[test]
+    fn aim_hits_exercises_headshots_and_scorecard_on_f13_scenarios() {
+        let (_cam, ctrl) = run_headless_profile(
+            ScriptedProfile::AimHits,
+            ScenarioKind::Controlstrafes,
+            false,
+            1.0,
+        );
+        assert!(ctrl.stats().headshots > 0);
+        let sc_ctrl = ctrl.scorecard();
+        assert!(sc_ctrl.tracking.otr > 0.9);
+
+        let (_cam, multi) = run_headless_profile(
+            ScriptedProfile::AimHits,
+            ScenarioKind::Multiclick,
+            false,
+            1.0,
+        );
+        assert!(multi.stats().headshots > 0);
+        assert!(multi.stats().kill_total > 0);
     }
 }

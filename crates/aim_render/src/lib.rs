@@ -1,3 +1,8 @@
+//! Low-latency `wgpu` 3D arena/target renderer, compute particle system, and `egui` overlay.
+//!
+//! All mesh expansion, procedural grid shading, healthbars, particles, and optional post-FX
+//! execute on GPU VRAM with zero hot-path GPU-to-CPU readbacks.
+
 pub mod arena;
 pub mod config;
 pub mod memory;
@@ -5,10 +10,10 @@ pub mod renderer;
 pub mod ui;
 
 pub use config::{
-    BackendPreference, CrosshairStyle, FrameEffects, HitEffectEvent, HitEffectKind,
-    OffscreenEffectStep, OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot,
-    RenderTimings, RendererConfig, TargetComputeMeta, TargetMeshKind, TargetRenderInstance,
-    VramStats,
+    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, CrosshairStyle, FrameEffects,
+    HitEffectEvent, HitEffectKind, LowLatencyRenderOptions, OffscreenEffectStep,
+    OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot, RenderTimings,
+    RendererConfig, TargetComputeMeta, TargetMeshKind, TargetRenderInstance, VramStats,
 };
 pub use memory::{ProcessMemoryStats, query_process_memory_stats};
 pub use renderer::Renderer;

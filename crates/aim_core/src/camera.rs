@@ -21,6 +21,10 @@ pub fn horizontal_fov_deg_to_vertical_rad(hfov_deg: f64, reference_aspect: f64) 
     2.0 * ((safe_hfov.to_radians() * 0.5).tan() / aspect).atan()
 }
 
+pub fn horizontal_fov_deg_to_vertical_deg(hfov_deg: f64, reference_aspect: f64) -> f64 {
+    horizontal_fov_deg_to_vertical_rad(hfov_deg, reference_aspect).to_degrees()
+}
+
 pub fn vertical_fov_rad_to_horizontal_deg(vfov_rad: f64, aspect: f64) -> f64 {
     let safe_vfov = if vfov_rad.is_finite() && vfov_rad > 0.0 && vfov_rad < std::f64::consts::PI {
         vfov_rad
@@ -33,6 +37,39 @@ pub fn vertical_fov_rad_to_horizontal_deg(vfov_rad: f64, aspect: f64) -> f64 {
         REFERENCE_ASPECT_16_9
     };
     (2.0 * ((safe_vfov * 0.5).tan() * safe_aspect).atan()).to_degrees()
+}
+
+pub fn vertical_fov_deg_to_horizontal_deg(vfov_deg: f64, aspect: f64) -> f64 {
+    let vfov_rad = if vfov_deg.is_finite() && vfov_deg > 0.0 && vfov_deg < 180.0 {
+        vfov_deg.to_radians()
+    } else {
+        horizontal_fov_deg_to_vertical_rad(103.0, REFERENCE_ASPECT_16_9)
+    };
+    vertical_fov_rad_to_horizontal_deg(vfov_rad, aspect)
+}
+
+/// Focal-length zoom sensitivity scale factor (`tan(zoom_fov/2) / tan(hip_fov/2)`).
+/// Equivalent for horizontal and vertical FOVs at fixed aspect because `1 / aspect` cancels.
+pub fn focal_length_zoom_scale(hip_fov_deg: f64, zoom_fov_deg: f64) -> f64 {
+    if !hip_fov_deg.is_finite()
+        || !zoom_fov_deg.is_finite()
+        || hip_fov_deg <= 0.0
+        || hip_fov_deg >= 180.0
+        || zoom_fov_deg <= 0.0
+        || zoom_fov_deg >= 180.0
+    {
+        return 1.0;
+    }
+    let hip_tan = (hip_fov_deg.to_radians() * 0.5).tan();
+    if !hip_tan.is_finite() || hip_tan <= 1e-12 {
+        return 1.0;
+    }
+    let scale = (zoom_fov_deg.to_radians() * 0.5).tan() / hip_tan;
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -100,15 +137,35 @@ impl Camera {
     }
 
     pub fn apply_raw_mouse_delta(&mut self, dx: f64, dy: f64, app_sens: f64) {
-        if !dx.is_finite() || !dy.is_finite() || !app_sens.is_finite() || app_sens <= 0.0 {
+        self.apply_raw_mouse_delta_xy(dx, dy, app_sens, app_sens);
+    }
+
+    pub fn apply_raw_mouse_delta_xy(&mut self, dx: f64, dy: f64, app_sens_x: f64, app_sens_y: f64) {
+        if !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        let rad_per_count = app_sens * APP_YAW_DEG_PER_COUNT.to_radians();
-        let y_sign = if self.invert_y { -1.0 } else { 1.0 };
-        let delta_yaw = dx * rad_per_count;
-        let delta_pitch = y_sign * (-dy) * rad_per_count;
-        self.yaw_rad = (self.yaw_rad + delta_yaw).rem_euclid(std::f64::consts::TAU);
-        self.pitch_rad = (self.pitch_rad + delta_pitch).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        let rad_per_count_unit = APP_YAW_DEG_PER_COUNT.to_radians();
+        if app_sens_x.is_finite() && app_sens_x > 0.0 {
+            let delta_yaw = dx * app_sens_x * rad_per_count_unit;
+            self.yaw_rad = (self.yaw_rad + delta_yaw).rem_euclid(std::f64::consts::TAU);
+        }
+        if app_sens_y.is_finite() && app_sens_y > 0.0 {
+            let y_sign = if self.invert_y { -1.0 } else { 1.0 };
+            let delta_pitch = y_sign * (-dy) * app_sens_y * rad_per_count_unit;
+            self.pitch_rad = (self.pitch_rad + delta_pitch).clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
+        }
+    }
+
+    pub fn set_fov_deg(&mut self, hfov_deg: f64) {
+        if hfov_deg.is_finite() && hfov_deg > 0.0 && hfov_deg < 180.0 {
+            self.fov_y_rad = horizontal_fov_deg_to_vertical_rad(hfov_deg, REFERENCE_ASPECT_16_9);
+        }
+    }
+
+    pub fn sync_from_sensitivity_config(&mut self, cfg: &SensitivityConfig, ads_active: bool) {
+        self.set_fov_deg(cfg.active_fov_deg(ads_active));
+        self.invert_y = cfg.invert_y;
+        self.pitch_rad = self.pitch_rad.clamp(-MAX_PITCH_RAD, MAX_PITCH_RAD);
     }
 
     pub fn forward(&self) -> DVec3 {
@@ -254,7 +311,16 @@ mod tests {
     fn fov_conversion_roundtrip() {
         let vfov = horizontal_fov_deg_to_vertical_rad(103.0, REFERENCE_ASPECT_16_9);
         assert!((vfov.to_degrees() - 70.5328).abs() < 1e-3);
+        let vfov_deg = horizontal_fov_deg_to_vertical_deg(103.0, REFERENCE_ASPECT_16_9);
+        assert!((vfov_deg - 70.5328).abs() < 1e-3);
         let hfov = vertical_fov_rad_to_horizontal_deg(vfov, REFERENCE_ASPECT_16_9);
         assert!((hfov - 103.0).abs() < 1e-9);
+        let hfov2 = vertical_fov_deg_to_horizontal_deg(vfov_deg, REFERENCE_ASPECT_16_9);
+        assert!((hfov2 - 103.0).abs() < 1e-9);
+
+        let zoom_scale = focal_length_zoom_scale(103.0, 60.0);
+        let expected_scale = 30.0_f64.to_radians().tan() / 51.5_f64.to_radians().tan();
+        assert!((zoom_scale - expected_scale).abs() < 1e-12);
+        assert_eq!(focal_length_zoom_scale(f64::NAN, 60.0), 1.0);
     }
 }
