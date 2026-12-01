@@ -1160,7 +1160,7 @@ fn parse_and_load_with_loader(
         mode: cli.mode,
         sensitivity,
         r6_multiplier,
-        ads_active: cli.ads_active,
+        ads_active: cli.ads_active && sensitivity.ads.enabled,
         scenario: ScenarioConfig {
             kind: scenario_kind,
             duration_secs,

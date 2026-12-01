@@ -1653,25 +1653,41 @@ impl ScenarioEngine {
             self.stats.score += rules.score_kill + streak_bonus;
             self.record_kill_timing(hit_target_id, now_ns);
             self.stats.kill_total += 1;
-            self.respawn_slot_with_flash(idx, zone, now_ns, rules);
+            self.respawn_slot_with_flash(idx, Some(zone), Some(now_ns), rules);
         }
     }
 
     fn record_kill_timing(&mut self, target_id: u64, now_ns: u64) {
-        let spawn_ns = self
+        let motion_state = self
             .targets
             .iter()
             .position(|t| t.id == target_id)
-            .and_then(|idx| self.motion_states[idx].spawn_ns);
-        let kill_dur_ns = match spawn_ns {
-            Some(s_ns) if now_ns >= s_ns => Some((now_ns - s_ns) as u128),
-            _ => match self.last_hit_ns {
-                Some(prev) if now_ns >= prev => Some((now_ns - prev) as u128),
-                _ if self.stats.elapsed_secs > 0.0 => {
-                    Some((self.stats.elapsed_secs * 1_000_000_000.0) as u128)
+            .map(|idx| self.motion_states[idx]);
+        let kill_dur_ns = match motion_state {
+            Some(st) => match st.spawn_ns {
+                Some(s_ns) if now_ns >= s_ns => Some((now_ns - s_ns) as u128),
+                None => {
+                    if self.stats.elapsed_secs > st.spawn_elapsed_secs
+                        || st.spawn_elapsed_secs > 0.0
+                    {
+                        let secs = (self.stats.elapsed_secs - st.spawn_elapsed_secs).max(0.0);
+                        Some((secs * 1_000_000_000.0).round() as u128)
+                    } else {
+                        None
+                    }
                 }
-                _ => None,
+                Some(_) => {
+                    if self.stats.elapsed_secs > st.spawn_elapsed_secs
+                        || st.spawn_elapsed_secs > 0.0
+                    {
+                        let secs = (self.stats.elapsed_secs - st.spawn_elapsed_secs).max(0.0);
+                        Some((secs * 1_000_000_000.0).round() as u128)
+                    } else {
+                        None
+                    }
+                }
             },
+            None => None,
         };
         if let Some(dur) = kill_dur_ns {
             self.total_kill_ns += dur;
@@ -1777,8 +1793,8 @@ impl ScenarioEngine {
     fn respawn_slot_with_flash(
         &mut self,
         idx: usize,
-        zone: HitZone,
-        now_ns: u64,
+        flash_zone: Option<HitZone>,
+        spawn_ns: Option<u64>,
         rules: ScenarioRules,
     ) {
         let prev_center = self.targets[idx].center();
@@ -1820,13 +1836,13 @@ impl ScenarioEngine {
                 radius: rules.target_radius,
             },
             is_anchor: new_anchor,
-            hit_flash_secs: if zone == HitZone::Body {
+            hit_flash_secs: if flash_zone == Some(HitZone::Body) {
                 HIT_FLASH_DURATION_SECS
             } else {
                 0.0
             },
             archetype: rules.archetype,
-            head_flash_secs: if zone == HitZone::Head {
+            head_flash_secs: if flash_zone == Some(HitZone::Head) {
                 HIT_FLASH_DURATION_SECS
             } else {
                 0.0
@@ -1837,7 +1853,7 @@ impl ScenarioEngine {
             remaining_lifetime_secs: rules.lifetime.lifetime_secs,
         };
         self.init_motion_slot(idx, rules.motion, &mut new_target);
-        self.motion_states[idx].spawn_ns = Some(now_ns);
+        self.motion_states[idx].spawn_ns = spawn_ns;
         self.targets[idx] = new_target;
     }
 
@@ -2056,6 +2072,10 @@ impl ScenarioEngine {
 
     fn advance_motion_and_lifetimes(&mut self, effective_dt: f64) {
         let rules = self.config.kind.rules();
+        self.advance_motion_and_lifetimes_with_rules(effective_dt, rules);
+    }
+
+    fn advance_motion_and_lifetimes_with_rules(&mut self, effective_dt: f64, rules: ScenarioRules) {
         let target_len = self.targets.len().min(MAX_SCENARIO_TARGETS);
 
         for idx in 0..target_len {
@@ -2216,7 +2236,7 @@ impl ScenarioEngine {
                     self.stats.despawns += 1;
                     self.stats.score -= rules.lifetime.despawn_penalty;
                     self.stats.streak = 0;
-                    self.respawn_slot_with_flash(idx, HitZone::Body, 0, rules);
+                    self.respawn_slot_with_flash(idx, None, None, rules);
                 }
             }
         }
@@ -2756,5 +2776,186 @@ mod tests {
         assert_eq!(sc.flick_error.sample_count, 3);
         assert!(sc.miss_sectors.right >= 1);
         assert!(sc.miss_sectors.left >= 1);
+    }
+
+    #[test]
+    fn one_wall_one_target_lifetime_despawn_clears_flash_and_preserves_ttk() {
+        let origin = DVec3::new(0.0, 1.6, 0.0);
+        let mut eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::OneWallOneTarget,
+            duration_secs: 15.0,
+            seed: 42,
+        });
+
+        // Tick 45 * 0.05 = 2.25s to trigger 1w1t LifeTimeDespawn (lifetime = 2.2s)
+        for _ in 0..45 {
+            eng.tick(0.05);
+        }
+        assert_eq!(eng.stats().despawns, 1);
+        assert_eq!(eng.targets()[0].hit_flash_secs, 0.0);
+        assert_eq!(eng.targets()[0].head_flash_secs, 0.0);
+
+        // Tick 5 * 0.05 = 0.25s more, then kill replacement target at t = 2.5s
+        for _ in 0..5 {
+            eng.tick(0.05);
+        }
+        let ray = ray_at_target(origin, &eng.targets()[0]);
+        assert!(matches!(
+            eng.handle_shot(&ray, 2_500_000_000),
+            ShotOutcome::Hit { .. }
+        ));
+        assert_eq!(eng.stats().kill_total, 1);
+        assert!(
+            (eng.stats().time_per_kill_ms - 250.0).abs() <= 1e-6,
+            "expected ~250.0 ms after despawn, got {}",
+            eng.stats().time_per_kill_ms
+        );
+
+        // Now verify prior last_hit_ns does not corrupt TTK after a subsequent despawn:
+        // Replacement target spawned at 2.5s; let it despawn after 2.25s (at t = 4.75s)
+        for _ in 0..45 {
+            eng.tick(0.05);
+        }
+        assert_eq!(eng.stats().despawns, 2);
+        assert_eq!(eng.targets()[0].hit_flash_secs, 0.0);
+        for _ in 0..5 {
+            eng.tick(0.05);
+        }
+        let ray2 = ray_at_target(origin, &eng.targets()[0]);
+        assert!(matches!(
+            eng.handle_shot(&ray2, 5_000_000_000),
+            ShotOutcome::Hit { .. }
+        ));
+        assert_eq!(eng.stats().kill_total, 2);
+        assert!(
+            (eng.stats().time_per_kill_ms - 250.0).abs() <= 1e-6,
+            "expected mean time_per_kill_ms ~250.0 ms, got {}",
+            eng.stats().time_per_kill_ms
+        );
+    }
+
+    #[test]
+    fn motion_profiles_vertical_forward_back_jumper_chasing_bounded_and_finite() {
+        let base_rules = ScenarioKind::OneWallOneTarget.rules();
+        let profiles = [
+            (
+                "Vertical",
+                MotionProfile::Vertical {
+                    speed_range: [1.5, 3.0],
+                    interval_range: [0.3, 0.8],
+                    bounds_y: [0.8, 2.8],
+                },
+            ),
+            (
+                "ForwardBack",
+                MotionProfile::ForwardBack {
+                    speed_range: [1.5, 3.0],
+                    interval_range: [0.3, 0.8],
+                    bounds_z: [-14.0, -7.0],
+                },
+            ),
+            (
+                "Jumper",
+                MotionProfile::Jumper {
+                    jump_vel_range: [4.0, 6.5],
+                    gravity: 9.8,
+                    interval_range: [0.2, 0.6],
+                    floor_y: 0.7,
+                    max_y: 3.2,
+                },
+            ),
+            (
+                "Chasing",
+                MotionProfile::Chasing {
+                    orbit_speed: 1.8,
+                    dist_range: [2.0, 4.0],
+                    anchor: DVec3::new(0.0, 1.6, -10.0),
+                },
+            ),
+        ];
+
+        for (label, motion) in profiles {
+            let mut eng = ScenarioEngine::new(ScenarioConfig {
+                kind: ScenarioKind::OneWallOneTarget,
+                duration_secs: 20.0,
+                seed: 101,
+            });
+            let mut rules = base_rules;
+            rules.motion = motion;
+            rules.lifetime.lifetime_secs = None;
+            eng.targets[0].remaining_lifetime_secs = None;
+            eng.targets[0].collider = Collider::Sphere {
+                center: DVec3::new(0.0, 1.6, -10.0),
+                radius: 0.3,
+            };
+            let mut target_copy = eng.targets[0];
+            eng.init_motion_slot(0, motion, &mut target_copy);
+            eng.targets[0] = target_copy;
+
+            let mut moved = false;
+            let initial_pos = eng.targets[0].center();
+            let mut jumper_airborne = false;
+
+            for _ in 0..400 {
+                eng.advance_motion_and_lifetimes_with_rules(0.016, rules);
+                let (c, _) = sphere_center_and_radius(eng.targets[0].collider);
+                let v = eng.motion_states[0].vel;
+                assert!(
+                    c.is_finite() && v.is_finite(),
+                    "{label}: non-finite state c={c:?}, v={v:?}"
+                );
+                if (c - initial_pos).length() > 1e-3 {
+                    moved = true;
+                }
+                match motion {
+                    MotionProfile::Vertical { bounds_y, .. } => {
+                        assert!(
+                            c.y >= bounds_y[0] - 1e-9 && c.y <= bounds_y[1] + 1e-9,
+                            "Vertical y out of bounds: {}",
+                            c.y
+                        );
+                    }
+                    MotionProfile::ForwardBack { bounds_z, .. } => {
+                        assert!(
+                            c.z >= bounds_z[0] - 1e-9 && c.z <= bounds_z[1] + 1e-9,
+                            "ForwardBack z out of bounds: {}",
+                            c.z
+                        );
+                    }
+                    MotionProfile::Jumper { floor_y, max_y, .. } => {
+                        assert!(
+                            c.y >= floor_y - 1e-9 && c.y <= max_y + 1e-9,
+                            "Jumper y out of bounds: {}",
+                            c.y
+                        );
+                        if c.y > floor_y + 0.1 {
+                            jumper_airborne = true;
+                        }
+                    }
+                    MotionProfile::Chasing {
+                        dist_range, anchor, ..
+                    } => {
+                        let expected_r = (dist_range[0] + dist_range[1]) * 0.5;
+                        let offset = c - anchor;
+                        assert!(
+                            (offset.length() - expected_r).abs() <= 1e-6,
+                            "Chasing orbit radius mismatch: {}",
+                            offset.length()
+                        );
+                        assert!(v.length() > 0.1, "Chasing velocity should be non-zero");
+                        assert!(
+                            v.dot(offset).abs() <= 1e-6,
+                            "Chasing velocity should be tangential: {}",
+                            v.dot(offset)
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(moved, "{label}: target did not move");
+            if matches!(motion, MotionProfile::Jumper { .. }) {
+                assert!(jumper_airborne, "Jumper never jumped above floor_y");
+            }
+        }
     }
 }

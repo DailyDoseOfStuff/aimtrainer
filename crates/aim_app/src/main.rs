@@ -79,6 +79,7 @@ fn build_eval_sens_json(
     ads_active: bool,
 ) -> Result<String, String> {
     sens.validate().map_err(|e| e.to_string())?;
+    let ads_active = ads_active && sens.ads.enabled;
     let mut camera = Camera::from_sensitivity_config(DVec3::new(0.0, 1.6, 0.0), sens);
     camera.sync_from_sensitivity_config(sens, ads_active);
     let (active_ax, active_ay) = sens.app_sensitivity_xy(ads_active, 1.0);
@@ -226,6 +227,36 @@ mod tests {
             (ads_val["delta_pitch_deg"].as_f64().unwrap() - 100.0 * 0.2 * 0.07 * expected_scale)
                 .abs()
                 < 1e-9
+        );
+
+        // When --ads is paired with --ads-enabled=false, ads_active in JSON must be false
+        let cfg_disabled = parse_and_load(&[
+            "--eval-sens-json".to_string(),
+            "--game".to_string(),
+            "valorant".to_string(),
+            "--sens".to_string(),
+            "0.3".to_string(),
+            "--ads".to_string(),
+            "--ads-enabled=false".to_string(),
+            "--zoom-fov".to_string(),
+            "60".to_string(),
+            "--dx".to_string(),
+            "100".to_string(),
+        ])
+        .unwrap();
+        assert!(!cfg_disabled.ads_active);
+        let disabled_json = build_eval_sens_json(
+            &cfg_disabled.sensitivity,
+            cfg_disabled.dx,
+            cfg_disabled.dy,
+            true,
+        )
+        .unwrap();
+        let disabled_val: serde_json::Value = serde_json::from_str(&disabled_json).unwrap();
+        assert!(!disabled_val["ads_active"].as_bool().unwrap());
+        assert_eq!(disabled_val["active_fov_deg"].as_f64().unwrap(), 103.0);
+        assert!(
+            (disabled_val["app_sens_x"].as_f64().unwrap() - sens.app_sensitivity()).abs() < 1e-12
         );
     }
 }

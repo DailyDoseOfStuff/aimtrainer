@@ -299,9 +299,13 @@ impl SensitivityRandomizer {
         } else if enabled_now || seed_changed {
             self.sample_next();
         } else {
-            self.current_multiplier = self
-                .current_multiplier
-                .clamp(self.config.min_multiplier, self.config.max_multiplier);
+            let (lo, hi) = self.sanitized_bounds();
+            let base = if self.current_multiplier.is_finite() {
+                self.current_multiplier
+            } else {
+                1.0
+            };
+            self.current_multiplier = base.clamp(lo, hi);
         }
     }
 
@@ -343,10 +347,7 @@ impl SensitivityRandomizer {
         self.current_multiplier
     }
 
-    fn sample_next(&mut self) {
-        let u1 = self.rng.random_range(1e-12_f64..1.0_f64);
-        let u2 = self.rng.random_range(0.0_f64..std::f64::consts::TAU);
-        let z = (-2.0 * u1.ln()).sqrt() * u2.cos();
+    fn sanitized_bounds(&self) -> (f64, f64) {
         let lo = if self.config.min_multiplier.is_finite() && self.config.min_multiplier > 0.0 {
             self.config.min_multiplier
         } else {
@@ -357,6 +358,14 @@ impl SensitivityRandomizer {
         } else {
             lo.max(default_rand_max())
         };
+        (lo, hi)
+    }
+
+    fn sample_next(&mut self) {
+        let u1 = self.rng.random_range(1e-12_f64..1.0_f64);
+        let u2 = self.rng.random_range(0.0_f64..std::f64::consts::TAU);
+        let z = (-2.0 * u1.ln()).sqrt() * u2.cos();
+        let (lo, hi) = self.sanitized_bounds();
         let std_dev = if self.config.std_dev.is_finite() && self.config.std_dev >= 0.0 {
             self.config.std_dev
         } else {
@@ -1003,6 +1012,49 @@ mod tests {
             let m2 = r2.tick(0.25);
             assert_eq!(m1, m2);
             assert!((0.6..=1.4).contains(&m1), "multiplier out of bounds: {m1}");
+        }
+    }
+
+    #[test]
+    fn randomizer_set_config_handles_inverted_and_nan_bounds_without_panic() {
+        let base_cfg = SensitivityRandomizerConfig {
+            enabled: true,
+            std_dev: 0.25,
+            min_multiplier: 0.6,
+            max_multiplier: 1.4,
+            interval_secs: 0.5,
+            seed: 12345,
+        };
+        let mut r = SensitivityRandomizer::new(base_cfg);
+
+        // Inverted bounds while enabled and seed unchanged must not panic
+        r.set_config(SensitivityRandomizerConfig {
+            min_multiplier: 2.0,
+            max_multiplier: 1.0,
+            ..base_cfg
+        });
+        let m_inv = r.current_multiplier();
+        assert!(m_inv.is_finite() && m_inv > 0.0);
+
+        // NaN / Inf bounds while enabled and seed unchanged must not panic or yield NaN
+        for (min_m, max_m) in [
+            (f64::NAN, 1.2),
+            (0.7, f64::NAN),
+            (f64::NAN, f64::NAN),
+            (f64::INFINITY, f64::NEG_INFINITY),
+        ] {
+            r.set_config(SensitivityRandomizerConfig {
+                min_multiplier: min_m,
+                max_multiplier: max_m,
+                ..base_cfg
+            });
+            let m = r.current_multiplier();
+            assert!(m.is_finite() && m > 0.0, "non-finite/non-pos mult: {m}");
+            let ticked = r.tick(1.0);
+            assert!(
+                ticked.is_finite() && ticked > 0.0,
+                "tick yielded invalid mult: {ticked}"
+            );
         }
     }
 }
