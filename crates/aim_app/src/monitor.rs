@@ -352,6 +352,31 @@ pub fn resolve_target_monitor(
     })
 }
 
+pub fn validate_pre_show_window_rect(
+    actual_rect: MonitorBounds,
+    plan: &PlacementPlan,
+    check_dell_intersection: bool,
+    all_monitors: &[MonitorDescriptor],
+) -> Result<(), String> {
+    if !plan.target.monitor_bounds.contains_rect(actual_rect) {
+        return Err(format!(
+            "refusing to show window: outer rect {:?} is not strictly contained inside target monitor '{}' ({:?})",
+            actual_rect, plan.target.gdi_name, plan.target.monitor_bounds
+        ));
+    }
+    if check_dell_intersection && plan.background && !plan.target.is_dell {
+        for m in all_monitors.iter().filter(|m| m.is_dell) {
+            if actual_rect.intersects(m.monitor_bounds) {
+                return Err(format!(
+                    "refusing to show window: outer rect {:?} intersects Dell monitor '{}' ({:?})",
+                    actual_rect, m.gdi_name, m.monitor_bounds
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::*;
@@ -846,6 +871,18 @@ mod win32 {
             }
         }
 
+        let mut post_clamp_rect = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut post_clamp_rect) } == 0 {
+            return Err("GetWindowRect failed after clamping window position".to_string());
+        }
+        let actual_rect: MonitorBounds = post_clamp_rect.into();
+        let monitors_for_dell_check = if show_unfocused && plan.background && !plan.target.is_dell {
+            enumerate_monitors_win32()?
+        } else {
+            Vec::new()
+        };
+        validate_pre_show_window_rect(actual_rect, plan, show_unfocused, &monitors_for_dell_check)?;
+
         if show_unfocused {
             let info = monitor_info_for_hwnd(hwnd)?;
             let actual_dev = utf16_to_string(&info.sz_device);
@@ -1198,6 +1235,68 @@ mod tests {
         // Non-Dell fallback when DisplayConfig is unavailable
         assert!(classify_is_internal(0, false, false, false));
         assert!(!classify_is_internal(0, false, true, false));
+    }
+
+    #[test]
+    fn pre_show_window_rect_rejects_oversized_overhang_and_dell_intersection() {
+        let dell = synthetic_dell_primary();
+        let laptop = synthetic_cmn_laptop_internal();
+        let monitors = vec![dell.clone(), laptop.clone()];
+
+        // Simulates --width 1920 --height 1080 on a 1920x1080 laptop panel:
+        // Win32 non-client frame (+16x+39) expands the outer rect to 1936x1119,
+        // overhanging (-1920, 360, 0, 1440) and touching Dell (0, 0, 3440, 1440).
+        let plan = resolve_target_monitor(&monitors, &MonitorPreference::Laptop, true, 1920, 1080)
+            .unwrap();
+        let oversized_outer_rect = MonitorBounds {
+            left: -1920,
+            top: 360,
+            right: 16,
+            bottom: 1479,
+        };
+        assert_eq!(oversized_outer_rect.width(), 1936);
+        assert_eq!(oversized_outer_rect.height(), 1119);
+        assert!(!laptop.monitor_bounds.contains_rect(oversized_outer_rect));
+        assert!(dell.monitor_bounds.intersects(oversized_outer_rect));
+
+        let err = validate_pre_show_window_rect(oversized_outer_rect, &plan, true, &monitors)
+            .expect_err("oversized overhanging rect must be rejected before ShowWindow");
+        assert!(err.contains("not strictly contained"));
+
+        // Even when show_unfocused=false, non-contained rect is rejected before ShowWindow.
+        assert!(validate_pre_show_window_rect(oversized_outer_rect, &plan, false, &[]).is_err());
+
+        // Also test direct Dell-intersection rejection when target monitor bounds overlap Dell.
+        let mut overlapping_target_plan = plan.clone();
+        overlapping_target_plan.target.monitor_bounds = MonitorBounds {
+            left: -1920,
+            top: 360,
+            right: 64,
+            bottom: 1440,
+        };
+        let dell_touching_rect = MonitorBounds {
+            left: -1920,
+            top: 360,
+            right: 16,
+            bottom: 1440,
+        };
+        let dell_err = validate_pre_show_window_rect(
+            dell_touching_rect,
+            &overlapping_target_plan,
+            true,
+            &monitors,
+        )
+        .expect_err("rect intersecting Dell monitor must be rejected before ShowWindow");
+        assert!(dell_err.contains("intersects Dell monitor"));
+
+        // Valid decorated 1280x720 outer rect strictly inside laptop monitor passes cleanly.
+        let valid_outer_rect = MonitorBounds {
+            left: -1888,
+            top: 392,
+            right: -592,
+            bottom: 1151,
+        };
+        assert!(validate_pre_show_window_rect(valid_outer_rect, &plan, true, &monitors).is_ok());
     }
 
     #[cfg(all(test, windows))]
