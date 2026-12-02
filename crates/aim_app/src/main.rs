@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod config;
+mod monitor;
 mod scripted;
 
 use crate::config::{CliMode, help_text, parse_and_load};

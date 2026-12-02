@@ -1,4 +1,5 @@
 use crate::audio::AudioConfig;
+use crate::monitor::MonitorPreference;
 use aim_core::scenario::{ScenarioConfig, ScenarioKind};
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
@@ -143,6 +144,8 @@ pub struct FileConfig {
     pub audio_enabled: Option<bool>,
     pub hit_sound_cooldown_secs: Option<f32>,
     pub audio_pitch_scaling: Option<bool>,
+    pub monitor: Option<String>,
+    pub background_test: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -204,9 +207,11 @@ struct CliOverrides {
     max_queued_frames: Option<u32>,
     fps_limit: Option<u32>,
     post_processing_fx: Option<bool>,
-    audio_enabled: Option<bool>,
-    hit_sound_cooldown_secs: Option<f32>,
-    audio_pitch_scaling: Option<bool>,
+    pub audio_enabled: Option<bool>,
+    pub hit_sound_cooldown_secs: Option<f32>,
+    pub audio_pitch_scaling: Option<bool>,
+    pub monitor: Option<MonitorPreference>,
+    pub background_test: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +233,22 @@ pub struct AppConfig {
     pub telemetry_json: Option<PathBuf>,
     pub dx: f64,
     pub dy: f64,
+    pub monitor: MonitorPreference,
+    pub background_test: bool,
+}
+
+impl AppConfig {
+    pub fn effective_monitor(&self) -> MonitorPreference {
+        if self.scripted_run && self.monitor == MonitorPreference::Auto {
+            MonitorPreference::Laptop
+        } else {
+            self.monitor.clone()
+        }
+    }
+
+    pub fn effective_background_mode(&self) -> bool {
+        self.background_test || (self.scripted_run && self.monitor != MonitorPreference::Primary)
+    }
 }
 
 impl Default for AppConfig {
@@ -250,6 +271,8 @@ impl Default for AppConfig {
             telemetry_json: None,
             dx: 0.0,
             dy: 0.0,
+            monitor: MonitorPreference::Auto,
+            background_test: false,
         }
     }
 }
@@ -366,6 +389,9 @@ pub fn help_text() -> &'static str {
        --audio-pitch-scaling[=<bool>] Enable streak pitch scaling (default: true)\n\
        --width <u32>                 Window width (default: 1280)\n\
        --height <u32>                Window height (default: 720)\n\
+       --monitor <auto|primary|laptop|non-dell|<name>>\n\
+                                     Target display (env: AIMTRAINER_TEST_MONITOR; --scripted-run defaults to laptop)\n\
+       --background-test[=<bool>]    Run unfocused/non-interrupting (env: AIMTRAINER_BACKGROUND_TEST)\n\
        --config <path>               Optional JSON configuration file\n\
        --telemetry-json <path>       Write run stats and latency/memory telemetry JSON on exit\n\
        --scripted-run                Run real GPU window with deterministic scripted input\n\
@@ -579,6 +605,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
             }
             "--audio-pitch-scaling" => {
                 out.audio_pitch_scaling = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--background-test" => {
+                out.background_test = Some(parse_bool_flag(flag, inline_val)?);
+            }
+            "--monitor" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                let pref = MonitorPreference::from_str(v).map_err(ConfigError)?;
+                out.monitor = Some(pref);
             }
             "--game" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
@@ -811,11 +845,37 @@ pub fn load_file_config(path: &Path) -> Result<FileConfig, ConfigError> {
 }
 
 pub fn parse_and_load(args: &[String]) -> Result<AppConfig, ConfigError> {
-    parse_and_load_with_loader(args, load_file_config)
+    parse_and_load_with_env_and_loader(args, |k| std::env::var(k).ok(), load_file_config)
 }
 
+#[cfg(test)]
 fn parse_and_load_with_loader(
     args: &[String],
+    load_cfg: impl FnOnce(&Path) -> Result<FileConfig, ConfigError>,
+) -> Result<AppConfig, ConfigError> {
+    parse_and_load_with_env_and_loader(args, |_| None, load_cfg)
+}
+
+#[cfg(test)]
+fn parse_and_load_with_env(
+    args: &[String],
+    test_monitor: Option<&str>,
+    background_test: Option<&str>,
+) -> Result<AppConfig, ConfigError> {
+    parse_and_load_with_env_and_loader(
+        args,
+        |key| match key {
+            "AIMTRAINER_TEST_MONITOR" => test_monitor.map(ToString::to_string),
+            "AIMTRAINER_BACKGROUND_TEST" => background_test.map(ToString::to_string),
+            _ => None,
+        },
+        load_file_config,
+    )
+}
+
+fn parse_and_load_with_env_and_loader(
+    args: &[String],
+    get_env: impl Fn(&str) -> Option<String>,
     load_cfg: impl FnOnce(&Path) -> Result<FileConfig, ConfigError>,
 ) -> Result<AppConfig, ConfigError> {
     let cli = parse_cli_args(args)?;
@@ -1156,6 +1216,42 @@ fn parse_and_load_with_loader(
         force_fallback_adapter: cli.force_warp,
     };
 
+    let env_monitor = match get_env("AIMTRAINER_TEST_MONITOR") {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(MonitorPreference::from_str(&raw).map_err(ConfigError)?)
+        }
+        _ => None,
+    };
+    let file_monitor = match file.monitor {
+        Some(raw) => Some(MonitorPreference::from_str(&raw).map_err(ConfigError)?),
+        None => None,
+    };
+    let explicit_monitor = cli.monitor.or(env_monitor).or(file_monitor);
+
+    let env_background = match get_env("AIMTRAINER_BACKGROUND_TEST") {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(parse_bool_flag("AIMTRAINER_BACKGROUND_TEST", Some(&raw))?)
+        }
+        _ => None,
+    };
+    let explicit_background = cli
+        .background_test
+        .or(env_background)
+        .or(file.background_test);
+
+    // Hard default for --scripted-run: target laptop internal panel & run in background mode
+    // unless explicitly overridden with --monitor primary.
+    let monitor = match explicit_monitor {
+        Some(MonitorPreference::Auto) if cli.scripted_run => MonitorPreference::Laptop,
+        Some(m) => m,
+        None if cli.scripted_run => MonitorPreference::Laptop,
+        None => MonitorPreference::Auto,
+    };
+    let background_test = match explicit_background {
+        Some(b) => b,
+        None => cli.scripted_run && monitor != MonitorPreference::Primary,
+    };
+
     Ok(AppConfig {
         mode: cli.mode,
         sensitivity,
@@ -1178,6 +1274,8 @@ fn parse_and_load_with_loader(
         telemetry_json: cli.telemetry_json,
         dx,
         dy,
+        monitor,
+        background_test,
     })
 }
 
@@ -1347,5 +1445,58 @@ mod tests {
         assert!(
             parse_and_load(&args(&["--rand-min-mult", "2.0", "--rand-max-mult", "1.0"])).is_err()
         );
+    }
+
+    #[test]
+    fn monitor_and_background_flags_env_and_scripted_defaults() {
+        // Normal interactive launch stays Auto + foreground
+        let normal = parse_and_load_with_env(&[], None, None).unwrap();
+        assert_eq!(normal.monitor, MonitorPreference::Auto);
+        assert!(!normal.background_test);
+        assert_eq!(normal.effective_monitor(), MonitorPreference::Auto);
+        assert!(!normal.effective_background_mode());
+
+        // --scripted-run hard-defaults to laptop + background mode
+        let scripted = parse_and_load_with_env(&args(&["--scripted-run"]), None, None).unwrap();
+        assert!(scripted.scripted_run);
+        assert_eq!(scripted.monitor, MonitorPreference::Laptop);
+        assert!(scripted.background_test);
+        assert_eq!(scripted.effective_monitor(), MonitorPreference::Laptop);
+        assert!(scripted.effective_background_mode());
+
+        // --scripted-run with explicit --monitor primary overrides both monitor & default background
+        let scripted_primary = parse_and_load_with_env(
+            &args(&["--scripted-run", "--monitor", "primary"]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(scripted_primary.monitor, MonitorPreference::Primary);
+        assert!(!scripted_primary.background_test);
+        assert!(!scripted_primary.effective_background_mode());
+
+        // Env vars apply when CLI flags are omitted
+        let env_cfg = parse_and_load_with_env(&[], Some("non-dell"), Some("1")).unwrap();
+        assert_eq!(env_cfg.monitor, MonitorPreference::NonDell);
+        assert!(env_cfg.background_test);
+        assert!(env_cfg.effective_background_mode());
+
+        // CLI flags override env vars
+        let cli_over_env = parse_and_load_with_env(
+            &args(&["--monitor", "CMN153C", "--background-test=false"]),
+            Some("primary"),
+            Some("true"),
+        )
+        .unwrap();
+        assert_eq!(
+            cli_over_env.monitor,
+            MonitorPreference::Named("CMN153C".to_string())
+        );
+        assert!(!cli_over_env.background_test);
+        assert!(!cli_over_env.effective_background_mode());
+
+        // Invalid AIMTRAINER_BACKGROUND_TEST or empty --monitor fails loudly
+        assert!(parse_and_load_with_env(&[], None, Some("maybe")).is_err());
+        assert!(parse_and_load_with_env(&args(&["--monitor", "   "]), None, None).is_err());
     }
 }

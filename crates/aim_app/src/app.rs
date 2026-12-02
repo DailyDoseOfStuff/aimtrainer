@@ -1,5 +1,8 @@
 use crate::audio::{AudioConfig, AudioCueKind, AudioFeedback};
 use crate::config::{AppConfig, present_mode_str};
+use crate::monitor::{
+    self, MonitorDescriptor, MonitorPreference, PlacementPlan, WindowPlacementReport,
+};
 use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
 use aim_core::scenario::{
@@ -21,10 +24,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
+#[cfg(windows)]
+use winit::platform::windows::WindowAttributesExtWindows;
+#[cfg(windows)]
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,6 +70,8 @@ pub struct TelemetryReport {
     pub ads_enabled: bool,
     pub randomizer_enabled: bool,
     pub scorecard: ScorecardMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_placement: Option<WindowPlacementReport>,
 }
 
 #[allow(dead_code)]
@@ -87,6 +96,22 @@ pub(crate) fn build_miss_hit_effect_with_color(
 
 fn default_camera_pos() -> DVec3 {
     DVec3::new(0.0, 1.6, 0.0)
+}
+
+#[cfg(windows)]
+fn extract_hwnd(window: &Window) -> isize {
+    match window.window_handle() {
+        Ok(handle) => match handle.as_raw() {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            _ => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+#[cfg(not(windows))]
+fn extract_hwnd(_window: &Window) -> isize {
+    0
 }
 
 pub fn run(cfg: AppConfig) -> Result<(), String> {
@@ -140,6 +165,12 @@ struct AimApp {
     focused: bool,
     was_finished: bool,
     is_scripted: bool,
+    background_mode: bool,
+    window_hidden: bool,
+    placement_plan: Option<PlacementPlan>,
+    placement_verified: bool,
+    monitors_snapshot: Vec<MonitorDescriptor>,
+    occluded_scripted_frames: u32,
     scripted: ScriptedDriver,
     last_frame_start: Option<Instant>,
     last_frame_end: Option<Instant>,
@@ -158,13 +189,14 @@ impl AimApp {
         camera.sync_from_sensitivity_config(&sens_cfg, cfg.ads_active);
         let engine = ScenarioEngine::new(scenario_cfg);
         let is_scripted = cfg.scripted_run;
+        let background_mode = cfg.effective_background_mode();
         let scripted = ScriptedDriver::new(cfg.scripted_profile);
         let selected_game_idx = GameId::ALL_PRESETS
             .iter()
             .position(|g| g.cli_name() == sens_cfg.game.cli_name())
             .unwrap_or(0);
         let randomizer = SensitivityRandomizer::new(sens_cfg.randomizer);
-        let audio = AudioFeedback::new(cfg.audio, is_scripted);
+        let audio = AudioFeedback::new(cfg.audio, is_scripted || background_mode);
         let crosshair = CrosshairStyle {
             size_px: cfg.crosshair.length_px,
             thickness_px: cfg.crosshair.thickness_px,
@@ -206,9 +238,15 @@ impl AimApp {
             hitmarker_alpha: 0.0,
             left_mouse_held: false,
             paused: false,
-            focused: true,
+            focused: !background_mode,
             was_finished: false,
             is_scripted,
+            background_mode,
+            window_hidden: false,
+            placement_plan: None,
+            placement_verified: false,
+            monitors_snapshot: Vec::new(),
+            occluded_scripted_frames: 0,
             scripted,
             last_frame_start: None,
             last_frame_end: None,
@@ -225,8 +263,10 @@ impl AimApp {
     }
 
     fn sync_cursor(&self, window: &Window) {
-        let should_grab =
-            !self.is_scripted && self.focused && !self.paused && !self.engine.is_finished();
+        if self.is_scripted || self.background_mode {
+            return;
+        }
+        let should_grab = self.focused && !self.paused && !self.engine.is_finished();
         if should_grab {
             if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
                 let _ = window.set_cursor_grab(CursorGrabMode::Confined);
@@ -365,6 +405,29 @@ impl AimApp {
     }
 
     fn build_telemetry_report(&mut self) -> Option<TelemetryReport> {
+        let hwnd = self.window.as_deref().map(extract_hwnd).unwrap_or(0);
+        let window_placement = self.placement_plan.as_ref().map(|plan| {
+            let (actual_window_rect, foreground_untouched) =
+                monitor::current_window_rect_and_fg(hwnd);
+            WindowPlacementReport {
+                device_name: plan.target.gdi_name.clone(),
+                friendly_name: plan.target.friendly_name.clone(),
+                device_id: plan.target.device_id.clone(),
+                is_primary: plan.target.is_primary,
+                is_internal: plan.target.is_internal,
+                is_dell: plan.target.is_dell,
+                background_mode: self.background_mode,
+                hidden: self.window_hidden,
+                window_x: plan.x,
+                window_y: plan.y,
+                window_width: plan.width,
+                window_height: plan.height,
+                monitor_bounds: plan.target.monitor_bounds,
+                actual_window_rect,
+                verified_on_target: self.placement_verified,
+                foreground_untouched,
+            }
+        });
         let renderer = self.renderer.as_ref()?;
         let summary = self.telemetry.summarize_into(&mut self.telemetry_scratch);
         let info = renderer.adapter_info();
@@ -394,6 +457,7 @@ impl AimApp {
             ads_enabled: self.sens_cfg.ads.enabled,
             randomizer_enabled: self.sens_cfg.randomizer.enabled,
             scorecard,
+            window_placement,
         })
     }
 
@@ -1450,7 +1514,8 @@ impl AimApp {
             renderer.set_post_processing_fx(self.render_options.post_processing_fx);
         }
         if audio_changed {
-            self.audio.set_config(self.audio_cfg, self.is_scripted);
+            self.audio
+                .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
         }
         if let Some(kind) = new_scenario_kind {
             self.scenario_cfg.kind = kind;
@@ -1476,6 +1541,7 @@ impl AimApp {
 
         match render_result {
             Ok(timings) => {
+                self.occluded_scripted_frames = 0;
                 if !self.is_scripted && self.render_options.fps_limit > 0 {
                     let target_dur =
                         Duration::from_secs_f64(1.0 / self.render_options.fps_limit as f64);
@@ -1501,11 +1567,45 @@ impl AimApp {
                     event_loop.exit();
                 }
             }
-            Err(
-                RenderError::SurfaceOutdated
-                | RenderError::SurfaceOccluded
-                | RenderError::SurfaceTimeout,
-            ) => {
+            Err(RenderError::SurfaceOccluded) => {
+                if self.is_scripted {
+                    self.occluded_scripted_frames = self.occluded_scripted_frames.saturating_add(1);
+                    if self.background_mode
+                        && self.window_hidden
+                        && self.occluded_scripted_frames >= 3
+                        && let (Some(window), Some(plan)) =
+                            (self.window.as_ref(), self.placement_plan.as_ref())
+                    {
+                        let hwnd = extract_hwnd(window);
+                        if let Err(err) =
+                            monitor::apply_background_window_styles_and_pos(hwnd, plan, true)
+                                .and_then(|()| {
+                                    monitor::verify_window_placement(
+                                        hwnd,
+                                        plan,
+                                        self.background_mode,
+                                        &self.monitors_snapshot,
+                                    )
+                                    .map(|_| ())
+                                })
+                        {
+                            self.fatal_error = Some(err);
+                            self.exited = true;
+                            event_loop.exit();
+                            return;
+                        }
+                        self.window_hidden = false;
+                        self.placement_verified = true;
+                    } else if self.occluded_scripted_frames >= 120 {
+                        self.fatal_error = Some(
+                            "DX12 surface remained occluded during --scripted-run".to_string(),
+                        );
+                        self.exited = true;
+                        event_loop.exit();
+                    }
+                }
+            }
+            Err(RenderError::SurfaceOutdated | RenderError::SurfaceTimeout) => {
                 // Transient swapchain state; next redraw recovers.
             }
             Err(RenderError::SurfaceLost) => {
@@ -1528,12 +1628,58 @@ impl ApplicationHandler for AimApp {
             return;
         }
 
-        let attrs = Window::default_attributes()
-            .with_title("aimtrainer")
-            .with_inner_size(LogicalSize::new(
+        let target_pref = self.cfg.effective_monitor();
+        let needs_targeted_placement =
+            self.background_mode || target_pref != MonitorPreference::Auto;
+
+        let attrs = if needs_targeted_placement {
+            let monitors = match monitor::enumerate_monitors() {
+                Ok(m) => m,
+                Err(err) => {
+                    self.fatal_error = Some(err);
+                    self.exited = true;
+                    event_loop.exit();
+                    return;
+                }
+            };
+            let plan = match monitor::resolve_target_monitor(
+                &monitors,
+                &target_pref,
+                self.background_mode,
                 self.cfg.window_width,
                 self.cfg.window_height,
-            ));
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.fatal_error = Some(err);
+                    self.exited = true;
+                    event_loop.exit();
+                    return;
+                }
+            };
+
+            // Create hidden first so winit's on_create() never calls ShowWindow at CW_USEDEFAULT on Dell.
+            let mut attrs = Window::default_attributes()
+                .with_title("aimtrainer")
+                .with_position(PhysicalPosition::new(plan.x, plan.y))
+                .with_inner_size(PhysicalSize::new(plan.width, plan.height))
+                .with_visible(false)
+                .with_active(!self.background_mode);
+            #[cfg(windows)]
+            {
+                attrs = attrs.with_skip_taskbar(self.background_mode);
+            }
+            self.monitors_snapshot = monitors;
+            self.placement_plan = Some(plan);
+            attrs
+        } else {
+            Window::default_attributes()
+                .with_title("aimtrainer")
+                .with_inner_size(LogicalSize::new(
+                    self.cfg.window_width,
+                    self.cfg.window_height,
+                ))
+        };
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -1544,6 +1690,33 @@ impl ApplicationHandler for AimApp {
                 return;
             }
         };
+
+        if let Some(plan) = &self.placement_plan {
+            let hwnd = extract_hwnd(&window);
+            // Empirical DX12 verification on RTX 3050 Ti + AMD Radeon showed WS_VISIBLE == 0
+            // stalls WM_PAINT/DXGI presentation (>6s hang). Show strictly via SW_SHOWNOACTIVATE
+            // ONLY AFTER synchronous placement onto the verified non-Dell target monitor +
+            // WS_EX_NOACTIVATE + HWND_BOTTOM.
+            let show_unfocused = true;
+            if let Err(err) =
+                monitor::apply_background_window_styles_and_pos(hwnd, plan, show_unfocused)
+                    .and_then(|()| {
+                        monitor::verify_window_placement(
+                            hwnd,
+                            plan,
+                            self.background_mode,
+                            &self.monitors_snapshot,
+                        )
+                    })
+            {
+                self.fatal_error = Some(err);
+                self.exited = true;
+                event_loop.exit();
+                return;
+            }
+            self.placement_verified = true;
+            self.window_hidden = !show_unfocused;
+        }
 
         let size = window.inner_size();
         self.surface_size = (size.width.max(1), size.height.max(1));
@@ -1566,7 +1739,7 @@ impl ApplicationHandler for AimApp {
             }
         }
 
-        self.focused = window.has_focus();
+        self.focused = !self.background_mode && window.has_focus();
         self.sync_cursor(&window);
         // Initialize timers AFTER Renderer::new so one-time pipeline compile does not skew percentiles.
         self.last_frame_start = None;
@@ -1617,8 +1790,8 @@ impl ApplicationHandler for AimApp {
                 self.surface_size = (size.width, size.height);
             }
             WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                if !focused {
+                self.focused = !self.background_mode && focused;
+                if !self.focused {
                     self.left_mouse_held = false;
                 }
                 if let Some(renderer) = &mut self.renderer {
@@ -1765,6 +1938,7 @@ mod tests {
             ads_enabled: true,
             randomizer_enabled: false,
             scorecard: ScenarioEngine::new(ScenarioConfig::default()).scorecard(),
+            window_placement: None,
         };
         let json = serde_json::to_string_pretty(&report).unwrap();
         assert!(!json.contains("null"), "unexpected null in report: {json}");
@@ -1805,5 +1979,18 @@ mod tests {
         app.on_mouse_input(MouseButton::Right, ElementState::Pressed);
         assert!(!app.ads_active);
         assert!((app.camera.fov_y_rad - hip_fov).abs() < 1e-12);
+    }
+
+    #[test]
+    fn background_mode_initializes_unfocused_with_suppressed_audio() {
+        let cfg = AppConfig {
+            scripted_run: true,
+            ..Default::default()
+        };
+        let app = AimApp::new(cfg);
+        assert!(app.background_mode);
+        assert!(!app.window_hidden);
+        assert!(!app.focused);
+        assert!(!app.audio.is_device_active());
     }
 }
