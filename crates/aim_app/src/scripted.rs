@@ -140,7 +140,7 @@ impl ScriptedDriver {
             };
 
             let mouse_button = if fire_allowed {
-                self.shot_cooldown_secs = 0.05;
+                self.shot_cooldown_secs = (self.shot_cooldown_secs + 0.05).max(0.0);
                 self.shot_count += 1;
                 Some(ElementState::Pressed)
             } else {
@@ -409,5 +409,46 @@ mod tests {
         );
         assert!(multi.stats().headshots > 0);
         assert!(multi.stats().kill_total > 0);
+    }
+
+    #[test]
+    fn scripted_shot_cooldown_carryover_preserves_cadence_under_jitter() {
+        let run_with_dts = |dts: &[f64]| -> u64 {
+            let sens =
+                SensitivityConfig::try_new(GameId::Valorant, 0.35, 800.0, 103.0, false).unwrap();
+            let mut cam = Camera::from_sensitivity_config(DVec3::new(0.0, 1.6, 0.0), &sens);
+            let mut engine = ScenarioEngine::new(ScenarioConfig {
+                kind: ScenarioKind::Gridshot,
+                duration_secs: 1.5,
+                seed: 42,
+            });
+            let mut driver = ScriptedDriver::new(ScriptedProfile::AimHits);
+            let mut elapsed_ns = 0_u64;
+            let mut idx = 0_usize;
+            while !engine.is_finished() {
+                let dt = dts[idx % dts.len()];
+                idx += 1;
+                let step = driver.step(dt, &cam, &sens, &engine);
+                cam.apply_raw_mouse_delta(step.dx, step.dy, sens.app_sensitivity());
+                if let Some(ElementState::Pressed) = step.mouse_button {
+                    let _ = engine.handle_shot(&cam.ray(), elapsed_ns);
+                }
+                engine.tick(dt);
+                elapsed_ns += (dt * 1_000_000_000.0) as u64;
+            }
+            engine.stats().shots
+        };
+
+        let uniform_shots = run_with_dts(&[0.016]);
+        let jittered_shots =
+            run_with_dts(&[0.007, 0.025, 0.011, 0.021, 0.009, 0.027, 0.014, 0.014]);
+        assert!(
+            uniform_shots.abs_diff(jittered_shots) <= 1,
+            "shot cadence drifted under frame jitter: uniform={uniform_shots}, jittered={jittered_shots}"
+        );
+        assert!(
+            uniform_shots >= 29,
+            "expected ~30 shots over 1.5s at 50ms cooldown, got {uniform_shots}"
+        );
     }
 }

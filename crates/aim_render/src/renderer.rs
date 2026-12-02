@@ -9,10 +9,10 @@ use crate::arena::{
     SphereVertex, build_arena_mesh, build_humanoid_mesh_with_parts, build_uv_sphere,
 };
 use crate::config::{
-    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, FrameEffects, HitEffectEvent,
-    OffscreenEffectStep, OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot,
-    RenderTimings, RendererConfig, TargetComputeMeta, TargetMeshKind, TargetRenderInstance,
-    VramStats,
+    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, CrosshairStyle, FrameEffects,
+    HitEffectEvent, OffscreenEffectStep, OffscreenRenderReport, PresentModePreference, RenderError,
+    RenderSnapshot, RenderTimings, RendererConfig, TargetComputeMeta, TargetMeshKind,
+    TargetRenderInstance, VramStats,
 };
 use crate::memory::{ProcessMemoryStats, query_process_memory_stats};
 use crate::ui::UiOverlay;
@@ -1417,7 +1417,7 @@ impl Renderer {
         let core = SceneCore::new(&device, format);
         let ui = UiOverlay::new(&window, &device, format);
 
-        Ok(Self {
+        let mut renderer = Self {
             window,
             adapter_info,
             device,
@@ -1444,7 +1444,49 @@ impl Renderer {
             override_dt_secs: None,
             elapsed_secs: 0.0,
             frame_index: 0,
-        })
+        };
+        renderer.warmup_swapchain()?;
+        Ok(renderer)
+    }
+
+    fn warmup_swapchain(&mut self) -> Result<(), RenderError> {
+        if self.minimized {
+            return Ok(());
+        }
+        let snapshot = RenderSnapshot {
+            view_proj: Mat4::IDENTITY,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let effects = FrameEffects {
+            dt_secs: 1.0 / 60.0,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            match self.render_with_effects(&snapshot, &effects, |ctx| {
+                egui::Area::new(egui::Id::unique("aim_warmup")).show(ctx, |ui| {
+                    ui.label(" ");
+                });
+            }) {
+                Ok(_)
+                | Err(
+                    RenderError::SurfaceOccluded
+                    | RenderError::SurfaceOutdated
+                    | RenderError::SurfaceTimeout,
+                ) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|err| RenderError::Poll(err.to_string()))?;
+        self.frame_index = 0;
+        self.elapsed_secs = 0.0;
+        self.last_frame_instant = None;
+        self.pending_impulse_count = 0;
+        Ok(())
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
