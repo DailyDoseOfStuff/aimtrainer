@@ -242,10 +242,6 @@ pub fn resolve_target_monitor(
         return Err("cannot resolve target monitor: no active displays found".to_string());
     }
 
-    let has_non_dell_laptop_or_secondary = monitors
-        .iter()
-        .any(|m| !m.is_dell && (m.is_internal || !m.is_primary));
-
     let target: &MonitorDescriptor = match pref {
         MonitorPreference::Primary => monitors
             .iter()
@@ -319,7 +315,10 @@ pub fn resolve_target_monitor(
             describe_monitors(monitors)
         ));
     }
-    if forbid_dell && has_non_dell_laptop_or_secondary && target.is_primary {
+    let has_other_non_dell_laptop_or_secondary = monitors
+        .iter()
+        .any(|m| m.gdi_name != target.gdi_name && !m.is_dell && (m.is_internal || !m.is_primary));
+    if forbid_dell && has_other_non_dell_laptop_or_secondary && target.is_primary {
         return Err(format!(
             "hard-fail: resolved monitor '{}' is primary while a non-Dell internal/secondary monitor exists [{}]",
             target.gdi_name,
@@ -377,6 +376,33 @@ pub fn validate_pre_show_window_rect(
     Ok(())
 }
 
+pub fn validate_verified_window_rect(
+    actual_rect: MonitorBounds,
+    plan: &PlacementPlan,
+    background: bool,
+    all_monitors: &[MonitorDescriptor],
+) -> Result<(), String> {
+    if background && !plan.target.is_dell {
+        for m in all_monitors.iter().filter(|m| m.is_dell) {
+            if actual_rect.intersects(m.monitor_bounds) {
+                return Err(format!(
+                    "window rect {:?} intersects Dell monitor '{}' ({:?})",
+                    actual_rect, m.gdi_name, m.monitor_bounds
+                ));
+            }
+        }
+    }
+
+    if background && !plan.target.monitor_bounds.contains_rect(actual_rect) {
+        return Err(format!(
+            "window rect {:?} is not strictly contained inside target monitor '{}' ({:?})",
+            actual_rect, plan.target.gdi_name, plan.target.monitor_bounds
+        ));
+    }
+
+    Ok(())
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::*;
@@ -396,8 +422,10 @@ mod win32 {
     pub const HWND_BOTTOM: isize = 1;
     pub const SWP_NOSIZE: u32 = 0x0001;
     pub const SWP_NOMOVE: u32 = 0x0002;
+    pub const SWP_NOZORDER: u32 = 0x0004;
     pub const SWP_NOACTIVATE: u32 = 0x0010;
     pub const SWP_FRAMECHANGED: u32 = 0x0020;
+    pub const SW_SHOWNORMAL: i32 = 1;
     pub const SW_SHOWNOACTIVATE: i32 = 4;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
@@ -618,6 +646,7 @@ mod win32 {
             dw_flags: u32,
         ) -> i32;
         pub fn GetForegroundWindow() -> isize;
+        pub fn SetForegroundWindow(hwnd: isize) -> i32;
         pub fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         pub fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         pub fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
@@ -826,7 +855,7 @@ mod win32 {
     pub fn apply_background_window_styles_and_pos_win32(
         hwnd: isize,
         plan: &PlacementPlan,
-        show_unfocused: bool,
+        show_window: bool,
     ) -> Result<(), String> {
         if hwnd == 0 {
             return Err("invalid NULL HWND".to_string());
@@ -835,65 +864,66 @@ mod win32 {
             let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
             let new_ex = (ex_style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
             unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex) };
-        }
 
-        let insert_after = if plan.background { HWND_BOTTOM } else { 0 };
-        let mut flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-        if !plan.background {
-            flags |= 0x0004; // SWP_NOZORDER
-        }
-        let ok = unsafe { SetWindowPos(hwnd, insert_after, plan.x, plan.y, 0, 0, flags) };
-        if ok == 0 {
-            return Err("SetWindowPos failed while placing window on target monitor".to_string());
-        }
+            let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            let ok = unsafe { SetWindowPos(hwnd, HWND_BOTTOM, plan.x, plan.y, 0, 0, flags) };
+            if ok == 0 {
+                return Err(
+                    "SetWindowPos failed while placing window on target monitor".to_string()
+                );
+            }
 
-        // If the non-client frame pushes the outer rect slightly past the target monitor edge,
-        // clamp the outer position synchronously so no border pixel overlaps an adjacent monitor.
-        let mut rect = Rect::default();
-        if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
-            let bounds = plan.target.monitor_bounds;
-            let mut adj_x = plan.x;
-            let mut adj_y = plan.y;
-            if rect.right > bounds.right {
-                adj_x -= rect.right - bounds.right;
+            // If the non-client frame pushes the outer rect slightly past the target monitor edge,
+            // clamp the outer position synchronously so no border pixel overlaps an adjacent monitor.
+            let mut rect = Rect::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let bounds = plan.target.monitor_bounds;
+                let mut adj_x = plan.x;
+                let mut adj_y = plan.y;
+                if rect.right > bounds.right {
+                    adj_x -= rect.right - bounds.right;
+                }
+                if rect.left < bounds.left {
+                    adj_x += bounds.left - rect.left;
+                }
+                if rect.bottom > bounds.bottom {
+                    adj_y -= rect.bottom - bounds.bottom;
+                }
+                if rect.top < bounds.top {
+                    adj_y += bounds.top - rect.top;
+                }
+                if adj_x != plan.x || adj_y != plan.y {
+                    let _ = unsafe { SetWindowPos(hwnd, HWND_BOTTOM, adj_x, adj_y, 0, 0, flags) };
+                }
             }
-            if rect.left < bounds.left {
-                adj_x += bounds.left - rect.left;
-            }
-            if rect.bottom > bounds.bottom {
-                adj_y -= rect.bottom - bounds.bottom;
-            }
-            if rect.top < bounds.top {
-                adj_y += bounds.top - rect.top;
-            }
-            if adj_x != plan.x || adj_y != plan.y {
-                let _ = unsafe { SetWindowPos(hwnd, insert_after, adj_x, adj_y, 0, 0, flags) };
-            }
-        }
 
-        let mut post_clamp_rect = Rect::default();
-        if unsafe { GetWindowRect(hwnd, &mut post_clamp_rect) } == 0 {
-            return Err("GetWindowRect failed after clamping window position".to_string());
-        }
-        let actual_rect: MonitorBounds = post_clamp_rect.into();
-        let monitors_for_dell_check = if show_unfocused && plan.background && !plan.target.is_dell {
-            enumerate_monitors_win32()?
-        } else {
-            Vec::new()
-        };
-        validate_pre_show_window_rect(actual_rect, plan, show_unfocused, &monitors_for_dell_check)?;
-
-        if show_unfocused {
-            let info = monitor_info_for_hwnd(hwnd)?;
-            let actual_dev = utf16_to_string(&info.sz_device);
-            if actual_dev != plan.target.gdi_name {
-                return Err(format!(
-                    "refusing to show window: MonitorFromWindow resolved to '{}' instead of '{}'",
-                    actual_dev, plan.target.gdi_name
-                ));
+            let mut post_clamp_rect = Rect::default();
+            if unsafe { GetWindowRect(hwnd, &mut post_clamp_rect) } == 0 {
+                return Err("GetWindowRect failed after clamping window position".to_string());
             }
-            unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-            if plan.background {
+            let actual_rect: MonitorBounds = post_clamp_rect.into();
+            let monitors_for_dell_check = if show_window && !plan.target.is_dell {
+                enumerate_monitors_win32()?
+            } else {
+                Vec::new()
+            };
+            validate_pre_show_window_rect(
+                actual_rect,
+                plan,
+                show_window,
+                &monitors_for_dell_check,
+            )?;
+
+            if show_window {
+                let info = monitor_info_for_hwnd(hwnd)?;
+                let actual_dev = utf16_to_string(&info.sz_device);
+                if actual_dev != plan.target.gdi_name {
+                    return Err(format!(
+                        "refusing to show window: MonitorFromWindow resolved to '{}' instead of '{}'",
+                        actual_dev, plan.target.gdi_name
+                    ));
+                }
+                unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                 unsafe {
                     SetWindowPos(
                         hwnd,
@@ -905,6 +935,38 @@ mod win32 {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
+            }
+        } else {
+            let ok = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    plan.x,
+                    plan.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            if ok == 0 {
+                return Err(
+                    "SetWindowPos failed while placing window on target monitor".to_string()
+                );
+            }
+
+            let info = monitor_info_for_hwnd(hwnd)?;
+            let actual_dev = utf16_to_string(&info.sz_device);
+            if actual_dev != plan.target.gdi_name {
+                return Err(format!(
+                    "refusing to show window: MonitorFromWindow resolved to '{}' instead of '{}'",
+                    actual_dev, plan.target.gdi_name
+                ));
+            }
+
+            if show_window {
+                unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
+                // Best-effort foreground activation (0 return e.g. under Windows Foreground Lock Timeout is non-fatal).
+                let _ = unsafe { SetForegroundWindow(hwnd) };
             }
         }
         Ok(())
@@ -934,23 +996,7 @@ mod win32 {
         }
         let actual_rect: MonitorBounds = raw_rect.into();
 
-        if background && !plan.target.is_dell {
-            for m in all_monitors.iter().filter(|m| m.is_dell) {
-                if actual_rect.intersects(m.monitor_bounds) {
-                    return Err(format!(
-                        "window rect {:?} intersects Dell monitor '{}' ({:?})",
-                        actual_rect, m.gdi_name, m.monitor_bounds
-                    ));
-                }
-            }
-        }
-
-        if !plan.target.monitor_bounds.contains_rect(actual_rect) {
-            return Err(format!(
-                "window rect {:?} is not strictly contained inside target monitor '{}' ({:?})",
-                actual_rect, plan.target.gdi_name, plan.target.monitor_bounds
-            ));
-        }
+        validate_verified_window_rect(actual_rect, plan, background, all_monitors)?;
 
         let fg = unsafe { GetForegroundWindow() };
         let foreground_untouched = fg != hwnd;
@@ -961,6 +1007,10 @@ mod win32 {
         }
 
         Ok((actual_rect, foreground_untouched))
+    }
+
+    pub fn is_window_foreground_win32(hwnd: isize) -> bool {
+        hwnd != 0 && unsafe { GetForegroundWindow() } == hwnd
     }
 
     pub fn current_window_rect_and_fg_win32(hwnd: isize) -> (MonitorBounds, bool) {
@@ -989,16 +1039,28 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorDescriptor>, String> {
 pub fn apply_background_window_styles_and_pos(
     hwnd: isize,
     plan: &PlacementPlan,
-    show_unfocused: bool,
+    show_window: bool,
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        win32::apply_background_window_styles_and_pos_win32(hwnd, plan, show_unfocused)
+        win32::apply_background_window_styles_and_pos_win32(hwnd, plan, show_window)
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, plan, show_unfocused);
+        let _ = (hwnd, plan, show_window);
         Ok(())
+    }
+}
+
+pub fn is_window_foreground(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        win32::is_window_foreground_win32(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
     }
 }
 
@@ -1297,6 +1359,115 @@ mod tests {
             bottom: 1151,
         };
         assert!(validate_pre_show_window_rect(valid_outer_rect, &plan, true, &monitors).is_ok());
+    }
+
+    #[test]
+    fn interactive_non_background_allows_native_border_overhang_while_background_stays_strict() {
+        assert!(!is_window_foreground(0));
+
+        let dell = synthetic_dell_primary();
+        let laptop = synthetic_cmn_laptop_internal();
+        let monitors = vec![dell.clone(), laptop.clone()];
+
+        // Native-res interactive launch on primary Dell display: outer rect has +16x+39 border overhang.
+        let primary_fg_plan =
+            resolve_target_monitor(&monitors, &MonitorPreference::Primary, false, 3440, 1440)
+                .unwrap();
+        assert!(!primary_fg_plan.background);
+        assert_eq!(primary_fg_plan.target.gdi_name, r"\\.\DISPLAY6");
+        let primary_native_outer_rect = MonitorBounds {
+            left: 0,
+            top: 0,
+            right: 3456,
+            bottom: 1479,
+        };
+        assert!(!dell.monitor_bounds.contains_rect(primary_native_outer_rect));
+        assert!(
+            validate_verified_window_rect(
+                primary_native_outer_rect,
+                &primary_fg_plan,
+                false,
+                &monitors
+            )
+            .is_ok()
+        );
+        // validate_pre_show_window_rect itself stays strict regardless of plan.background.
+        assert!(
+            validate_pre_show_window_rect(
+                primary_native_outer_rect,
+                &primary_fg_plan,
+                false,
+                &monitors
+            )
+            .is_err()
+        );
+
+        // Native-res interactive launch on laptop display also passes verification when !background.
+        let laptop_fg_plan =
+            resolve_target_monitor(&monitors, &MonitorPreference::Laptop, false, 1920, 1080)
+                .unwrap();
+        assert!(!laptop_fg_plan.background);
+        let laptop_native_outer_rect = MonitorBounds {
+            left: -1920,
+            top: 360,
+            right: 16,
+            bottom: 1479,
+        };
+        assert!(
+            validate_verified_window_rect(
+                laptop_native_outer_rect,
+                &laptop_fg_plan,
+                false,
+                &monitors
+            )
+            .is_ok()
+        );
+
+        // Background mode remains strictly contained and non-intersecting with Dell.
+        let laptop_bg_plan =
+            resolve_target_monitor(&monitors, &MonitorPreference::Laptop, true, 1920, 1080)
+                .unwrap();
+        assert!(laptop_bg_plan.background);
+        assert!(
+            validate_verified_window_rect(
+                laptop_native_outer_rect,
+                &laptop_bg_plan,
+                true,
+                &monitors
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn single_display_non_dell_laptop_resolves_when_internal_panel_is_primary() {
+        let mut solo_laptop = synthetic_cmn_laptop_internal();
+        solo_laptop.is_primary = true;
+        solo_laptop.monitor_bounds = MonitorBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        solo_laptop.work_area = solo_laptop.monitor_bounds;
+
+        let monitors = vec![solo_laptop];
+        for (pref, bg) in [
+            (MonitorPreference::Laptop, true),
+            (MonitorPreference::NonDell, true),
+            (MonitorPreference::Auto, true),
+            (MonitorPreference::Named("CMN153C".to_string()), true),
+        ] {
+            let plan = resolve_target_monitor(&monitors, &pref, bg, 1280, 720)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "single-display non-Dell internal laptop should resolve for {pref:?}: {err}"
+                    )
+                });
+            assert_eq!(plan.target.gdi_name, r"\\.\DISPLAY1");
+            assert!(!plan.target.is_dell);
+            assert!(plan.target.is_internal);
+        }
     }
 
     #[cfg(all(test, windows))]

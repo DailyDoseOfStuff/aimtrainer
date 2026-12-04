@@ -1691,15 +1691,17 @@ impl ApplicationHandler for AimApp {
             }
         };
 
+        let hwnd = extract_hwnd(&window);
+
         if let Some(plan) = &self.placement_plan {
-            let hwnd = extract_hwnd(&window);
             // Empirical DX12 verification on RTX 3050 Ti + AMD Radeon showed WS_VISIBLE == 0
-            // stalls WM_PAINT/DXGI presentation (>6s hang). Show strictly via SW_SHOWNOACTIVATE
-            // ONLY AFTER synchronous placement onto the verified non-Dell target monitor +
-            // WS_EX_NOACTIVATE + HWND_BOTTOM.
-            let show_unfocused = true;
+            // stalls WM_PAINT/DXGI presentation (>6s hang). In background mode, show strictly via
+            // SW_SHOWNOACTIVATE ONLY AFTER synchronous placement onto the verified non-Dell target
+            // monitor + WS_EX_NOACTIVATE + HWND_BOTTOM; interactive targeted launches show normally
+            // and activate via SW_SHOWNORMAL + SetForegroundWindow.
+            let show_window = true;
             if let Err(err) =
-                monitor::apply_background_window_styles_and_pos(hwnd, plan, show_unfocused)
+                monitor::apply_background_window_styles_and_pos(hwnd, plan, show_window)
                     .and_then(|()| {
                         monitor::verify_window_placement(
                             hwnd,
@@ -1715,7 +1717,7 @@ impl ApplicationHandler for AimApp {
                 return;
             }
             self.placement_verified = true;
-            self.window_hidden = !show_unfocused;
+            self.window_hidden = !show_window;
         }
 
         let size = window.inner_size();
@@ -1739,7 +1741,8 @@ impl ApplicationHandler for AimApp {
             }
         }
 
-        self.focused = !self.background_mode && window.has_focus();
+        self.focused =
+            !self.background_mode && (window.has_focus() || monitor::is_window_foreground(hwnd));
         self.sync_cursor(&window);
         // Initialize timers AFTER Renderer::new so one-time pipeline compile does not skew percentiles.
         self.last_frame_start = None;
