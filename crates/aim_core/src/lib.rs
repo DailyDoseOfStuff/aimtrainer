@@ -8,5 +8,6 @@
 pub mod camera;
 pub mod hit;
 pub mod scenario;
+pub mod sens_finder;
 pub mod sensitivity;
 pub mod telemetry;

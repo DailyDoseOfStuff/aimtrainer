@@ -43,8 +43,14 @@ pub struct SphereVertex {
 /// Builds an enclosed 3D training room (`X in [-8, 8], Y in [0, 7], Z in [-13, 6]`)
 /// with all quads wound CCW looking from inside (normals pointing inward).
 pub fn build_arena_mesh() -> (Vec<ArenaVertex>, Vec<u16>) {
-    let [x0, y0, z0] = ARENA_BOUNDS_MIN;
-    let [x1, y1, z1] = ARENA_BOUNDS_MAX;
+    build_arena_mesh_with_bounds(ARENA_BOUNDS_MIN, ARENA_BOUNDS_MAX)
+}
+
+/// Builds an enclosed 3D training room for arbitrary `[min, max]` box bounds
+/// with all quads wound CCW looking from inside (normals pointing inward).
+pub fn build_arena_mesh_with_bounds(min: [f32; 3], max: [f32; 3]) -> (Vec<ArenaVertex>, Vec<u16>) {
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
 
     let mut vertices = Vec::with_capacity(24);
     let mut indices = Vec::with_capacity(36);
@@ -445,5 +451,34 @@ mod tests {
         let (plain_v, plain_i) = build_humanoid_mesh();
         assert_eq!(plain_v, verts);
         assert_eq!(plain_i, idx);
+    }
+
+    #[test]
+    fn custom_deep_arena_mesh_has_inward_ccw_normals() {
+        let min = [-14.0, 0.0, -36.0];
+        let max = [14.0, 10.0, 6.0];
+        let (verts, idx) = build_arena_mesh_with_bounds(min, max);
+        assert_eq!(verts.len(), 24);
+        assert_eq!(idx.len(), 36);
+
+        let room_center = Vec3::new(0.0, 5.0, -15.0);
+        let (tris, rem) = idx.as_chunks::<3>();
+        assert!(rem.is_empty());
+        for tri in tris {
+            let v0 = verts[tri[0] as usize];
+            let p0 = Vec3::from(v0.position);
+            let p1 = Vec3::from(verts[tri[1] as usize].position);
+            let p2 = Vec3::from(verts[tri[2] as usize].position);
+            let geom_normal = (p1 - p0).cross(p2 - p0);
+            assert!(geom_normal.length() > 1e-4);
+            assert!(geom_normal.dot(Vec3::from(v0.normal)) > 0.0);
+            let centroid = (p0 + p1 + p2) / 3.0;
+            assert!(geom_normal.dot(room_center - centroid) > 0.0);
+            for p in [p0, p1, p2] {
+                assert!(p.x >= min[0] && p.x <= max[0]);
+                assert!(p.y >= min[1] && p.y <= max[1]);
+                assert!(p.z >= min[2] && p.z <= max[2]);
+            }
+        }
     }
 }

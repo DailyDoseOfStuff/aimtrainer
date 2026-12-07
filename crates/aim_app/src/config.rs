@@ -356,7 +356,8 @@ pub fn help_text() -> &'static str {
        --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
        --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
        --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
-       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch>\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot>\n\
+                                     Training scenario (default: gridshot)\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
        --present-mode <immediate|mailbox|fifo>         Swapchain present mode (default: immediate)\n\
@@ -1498,5 +1499,20 @@ mod tests {
         // Invalid AIMTRAINER_BACKGROUND_TEST or empty --monitor fails loudly
         assert!(parse_and_load_with_env(&[], None, Some("maybe")).is_err());
         assert!(parse_and_load_with_env(&args(&["--monitor", "   "]), None, None).is_err());
+    }
+
+    #[test]
+    fn cli_scenario_flag_and_help_cover_all_18_scenarios() {
+        let help = help_text();
+        assert_eq!(ScenarioKind::ALL.len(), 18);
+        for kind in ScenarioKind::ALL {
+            let slug = kind.as_str();
+            assert!(
+                help.contains(slug),
+                "help_text missing scenario slug '{slug}'"
+            );
+            let parsed = parse_and_load(&args(&["--scenario", slug])).unwrap();
+            assert_eq!(parsed.scenario.kind, kind);
+        }
     }
 }

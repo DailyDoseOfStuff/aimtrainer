@@ -1,14 +1,19 @@
 use crate::audio::{AudioConfig, AudioCueKind, AudioFeedback};
 use crate::config::{AppConfig, present_mode_str};
+use crate::menu::{
+    AppPhase, ModeRunRecord, RecentSessionEntry, UiAction, UiDrawContext, UiState, draw_ui,
+    reset_customizations_to_default,
+};
 use crate::monitor::{
     self, MonitorDescriptor, MonitorPreference, PlacementPlan, WindowPlacementReport,
 };
 use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
 use aim_core::scenario::{
-    BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScenarioKind,
-    ScorecardMetrics, SessionStats, ShotOutcome,
+    BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScorecardMetrics,
+    SessionStats, ShotOutcome,
 };
+use aim_core::sens_finder::{FINDER_MODE_CYCLE, SensFinderSession};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
 use aim_render::arena::MAX_TARGET_INSTANCES;
@@ -33,14 +38,6 @@ use winit::platform::windows::WindowAttributesExtWindows;
 #[cfg(windows)]
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorGrabMode, Window, WindowId};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PauseTab {
-    #[default]
-    GameplaySens,
-    CrosshairVisuals,
-    AudioLatency,
-}
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct MemoryReport {
@@ -158,10 +155,9 @@ struct AimApp {
     render_options: LowLatencyRenderOptions,
     audio_cfg: AudioConfig,
     audio: AudioFeedback,
-    pause_tab: PauseTab,
+    ui_state: UiState,
     hitmarker_alpha: f32,
     left_mouse_held: bool,
-    paused: bool,
     focused: bool,
     was_finished: bool,
     is_scripted: bool,
@@ -215,7 +211,7 @@ impl AimApp {
             render_options: cfg.render_options,
             audio_cfg: cfg.audio,
             audio,
-            pause_tab: PauseTab::GameplaySens,
+            ui_state: UiState::new(scenario_cfg.kind, is_scripted),
             cfg,
             window: None,
             renderer: None,
@@ -237,7 +233,6 @@ impl AimApp {
             crosshair,
             hitmarker_alpha: 0.0,
             left_mouse_held: false,
-            paused: false,
             focused: !background_mode,
             was_finished: false,
             is_scripted,
@@ -258,15 +253,86 @@ impl AimApp {
         }
     }
 
+    fn pause_active(&mut self) {
+        if matches!(
+            self.ui_state.phase,
+            AppPhase::Playing | AppPhase::Countdown { .. }
+        ) {
+            self.ui_state.pre_pause_phase = Some(self.ui_state.phase);
+            self.ui_state.phase = AppPhase::Paused;
+            self.left_mouse_held = false;
+        }
+    }
+
+    fn on_focus_changed(&mut self, focused: bool) {
+        self.focused = !self.background_mode && focused;
+        if !self.focused {
+            self.left_mouse_held = false;
+            if !self.is_scripted && !self.background_mode {
+                self.pause_active();
+            }
+        }
+    }
+
+    fn handle_play_or_countdown_mouse_input(&mut self, button: MouseButton, state: ElementState) {
+        if !self.is_scripted && self.is_active_play() {
+            self.on_mouse_input(button, state);
+        } else if !self.is_scripted
+            && self.focused
+            && matches!(self.ui_state.phase, AppPhase::Countdown { .. })
+            && button == MouseButton::Left
+        {
+            self.left_mouse_held = state == ElementState::Pressed;
+        }
+    }
+
+    fn handle_escape_key(&mut self) -> bool {
+        match self.ui_state.phase {
+            AppPhase::Playing | AppPhase::Countdown { .. } => {
+                self.pause_active();
+                if let Some(w) = &self.window {
+                    self.sync_cursor(w);
+                }
+                true
+            }
+            AppPhase::Paused => {
+                self.apply_ui_action(UiAction::Resume);
+                true
+            }
+            AppPhase::Settings { .. } => {
+                self.apply_ui_action(UiAction::BackFromSettings);
+                true
+            }
+            AppPhase::SensFinderSetup => {
+                self.ui_state.phase = AppPhase::MainMenu;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn is_active_play(&self) -> bool {
-        self.focused && !self.paused && !self.engine.is_finished()
+        self.focused && self.ui_state.phase == AppPhase::Playing && !self.engine.is_finished()
+    }
+
+    fn is_look_allowed(&self) -> bool {
+        self.focused
+            && !self.engine.is_finished()
+            && matches!(
+                self.ui_state.phase,
+                AppPhase::Playing | AppPhase::Countdown { .. }
+            )
     }
 
     fn sync_cursor(&self, window: &Window) {
         if self.is_scripted || self.background_mode {
             return;
         }
-        let should_grab = self.focused && !self.paused && !self.engine.is_finished();
+        let should_grab = self.ui_state.allows_cursor_lock(
+            self.is_scripted,
+            self.focused,
+            self.engine.is_finished(),
+        );
         if should_grab {
             if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
                 let _ = window.set_cursor_grab(CursorGrabMode::Confined);
@@ -383,7 +449,7 @@ impl AimApp {
         }
     }
 
-    fn reset_session(&mut self, window: Option<&Window>) {
+    fn reset_session(&mut self, window: Option<&Window>, enter_playing: bool) {
         self.engine = ScenarioEngine::new(self.scenario_cfg);
         self.ads_active = self.cfg.ads_active;
         self.randomizer.reset();
@@ -394,13 +460,285 @@ impl AimApp {
         self.hud_summary = LatencySummary::default();
         self.hitmarker_alpha = 0.0;
         self.left_mouse_held = false;
-        self.paused = false;
         self.was_finished = false;
+        self.ui_state.pre_pause_phase = None;
+        if enter_playing {
+            self.ui_state.phase = AppPhase::Playing;
+        }
         self.last_frame_start = Some(Instant::now());
         self.last_frame_end = None;
         self.run_start_instant = Instant::now();
         if let Some(w) = window {
             self.sync_cursor(w);
+        }
+    }
+
+    fn start_round_with_countdown(&mut self) {
+        let win = self.window.clone();
+        self.reset_session(win.as_deref(), false);
+        let started_immediately = self.ui_state.begin_countdown_or_play();
+        if started_immediately {
+            self.audio.emit_cue(AudioCueKind::CountdownGo, 0);
+        }
+        if let Some(w) = &self.window {
+            self.sync_cursor(w);
+        }
+    }
+
+    fn restore_finder_baseline_if_needed(&mut self) {
+        if let Some(finder) = self.ui_state.finder_session.take()
+            && !self.ui_state.finder_applied
+        {
+            self.sens_cfg = finder.base_sens_cfg;
+        }
+        if let Some(dur) = self.ui_state.saved_normal_duration_secs.take() {
+            self.scenario_cfg.duration_secs = dur;
+        }
+        if let Some(kind) = self.ui_state.current_playlist_mode() {
+            self.scenario_cfg.kind = kind;
+        }
+        self.randomizer.set_config(self.sens_cfg.randomizer);
+        if !self.sens_cfg.ads.enabled {
+            self.ads_active = false;
+        }
+        self.camera
+            .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+    }
+
+    fn apply_finder_recommendation(&mut self) {
+        let Some(finder) = &mut self.ui_state.finder_session else {
+            return;
+        };
+        let rec = finder.recommend();
+        let rec_cfg = finder.sens_config_for_multiplier(rec.recommended_multiplier);
+        finder.base_sens_cfg.in_game_sens = rec_cfg.in_game_sens;
+        finder.base_sens_cfg.sens_x = rec_cfg.sens_x;
+        finder.base_sens_cfg.sens_y = rec_cfg.sens_y;
+        self.sens_cfg = finder.base_sens_cfg;
+        self.ui_state.finder_applied = true;
+        self.randomizer.set_config(self.sens_cfg.randomizer);
+        self.camera
+            .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+    }
+
+    fn on_interactive_round_finished(&mut self) {
+        let stats = *self.engine.stats();
+        let scorecard = self.engine.scorecard();
+        if let Some(finder) = &mut self.ui_state.finder_session {
+            finder.record_trial(&stats, &scorecard);
+            if finder.is_awaiting_phase1_decision() {
+                self.ui_state.phase = AppPhase::SensFinderPhase1Prompt;
+            } else if finder.is_complete() {
+                self.sens_cfg = finder.base_sens_cfg;
+                self.randomizer.set_config(self.sens_cfg.randomizer);
+                self.camera
+                    .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+                self.ui_state.phase = AppPhase::SensFinderSummary;
+            } else {
+                self.ui_state.phase = AppPhase::SensFinderRoundReview;
+            }
+        } else {
+            self.ui_state.push_recent_session(RecentSessionEntry {
+                kind: self.scenario_cfg.kind,
+                score: stats.score,
+                accuracy_pct: stats.accuracy_pct,
+                time_per_kill_ms: scorecard.time_per_kill_ms,
+            });
+            self.ui_state.playlist_results.push(ModeRunRecord {
+                kind: self.scenario_cfg.kind,
+                stats,
+                scorecard,
+                mean_fps: self.hud_summary.fps,
+                cm_per_360: self.sens_cfg.cm_per_360(),
+            });
+            if self.ui_state.playlist_index + 1 < self.ui_state.selected_modes.len() {
+                self.ui_state.phase = AppPhase::RoundComplete;
+            } else {
+                self.ui_state.phase = AppPhase::PlaylistComplete;
+            }
+        }
+        if let Some(window) = &self.window {
+            self.sync_cursor(window);
+        }
+    }
+
+    fn handle_ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
+        if action == UiAction::Quit {
+            self.write_telemetry_if_needed();
+            self.exited = true;
+            event_loop.exit();
+            return;
+        }
+        self.apply_ui_action(action);
+    }
+
+    fn apply_ui_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::StartPlaylist => {
+                if self.ui_state.selected_modes.is_empty() {
+                    return;
+                }
+                self.restore_finder_baseline_if_needed();
+                self.ui_state.playlist_index = 0;
+                self.ui_state.playlist_results.clear();
+                if let Some(kind) = self.ui_state.current_playlist_mode() {
+                    self.scenario_cfg.kind = kind;
+                    self.start_round_with_countdown();
+                }
+            }
+            UiAction::OpenSettings { from_pause } => {
+                self.ui_state.phase = AppPhase::Settings { from_pause };
+                if let Some(w) = &self.window {
+                    self.sync_cursor(w);
+                }
+            }
+            UiAction::BackFromSettings => {
+                let from_pause =
+                    matches!(self.ui_state.phase, AppPhase::Settings { from_pause: true });
+                self.ui_state.phase = if from_pause {
+                    AppPhase::Paused
+                } else {
+                    AppPhase::MainMenu
+                };
+            }
+            UiAction::ResetDefaults => {
+                if self.ui_state.finder_session.is_some() {
+                    return;
+                }
+                reset_customizations_to_default(
+                    &mut self.sens_cfg,
+                    &mut self.r6_multiplier,
+                    &mut self.selected_game_idx,
+                    &mut self.scenario_cfg,
+                    &mut self.crosshair_builder,
+                    &mut self.cosmetics,
+                    &mut self.render_options,
+                    &mut self.audio_cfg,
+                    &mut self.ui_state,
+                );
+                if !self.sens_cfg.ads.enabled {
+                    self.ads_active = false;
+                }
+                self.camera
+                    .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+                self.randomizer.set_config(self.sens_cfg.randomizer);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_max_queued_frames(self.render_options.max_queued_frames);
+                    renderer.set_post_processing_fx(self.render_options.post_processing_fx);
+                }
+                self.audio
+                    .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
+            }
+            UiAction::Resume => {
+                let target_phase = self
+                    .ui_state
+                    .pre_pause_phase
+                    .take()
+                    .unwrap_or(AppPhase::Playing);
+                self.ui_state.phase = target_phase;
+                self.last_frame_start = Some(Instant::now());
+                if let Some(w) = &self.window {
+                    self.sync_cursor(w);
+                }
+            }
+            UiAction::RestartRound => {
+                self.start_round_with_countdown();
+            }
+            UiAction::NextPlaylistMode => {
+                if self.ui_state.playlist_index + 1 < self.ui_state.selected_modes.len() {
+                    self.ui_state.playlist_index += 1;
+                    if let Some(kind) = self.ui_state.current_playlist_mode() {
+                        self.scenario_cfg.kind = kind;
+                        self.start_round_with_countdown();
+                    }
+                }
+            }
+            UiAction::ReplayPlaylistMode => {
+                if self.ui_state.playlist_results.len() > self.ui_state.playlist_index {
+                    self.ui_state.playlist_results.pop();
+                }
+                self.start_round_with_countdown();
+            }
+            UiAction::BackToMainMenu => {
+                self.ui_state.playlist_index = 0;
+                self.ui_state.playlist_results.clear();
+                self.restore_finder_baseline_if_needed();
+                self.ui_state.phase = AppPhase::MainMenu;
+                let win = self.window.clone();
+                self.reset_session(win.as_deref(), false);
+            }
+            UiAction::OpenSensFinderSetup => {
+                self.ui_state.phase = AppPhase::SensFinderSetup;
+            }
+            UiAction::StartSensFinder => {
+                if self.ui_state.saved_normal_duration_secs.is_none() {
+                    self.ui_state.saved_normal_duration_secs =
+                        Some(self.scenario_cfg.duration_secs);
+                }
+                if let Some(prev) = self.ui_state.finder_session.take()
+                    && !self.ui_state.finder_applied
+                {
+                    self.sens_cfg = prev.base_sens_cfg;
+                }
+                self.ui_state.finder_applied = false;
+                let finder = SensFinderSession::new(self.ui_state.finder_cfg, self.sens_cfg);
+                self.sens_cfg = finder.current_sens_config();
+                self.randomizer.set_config(self.sens_cfg.randomizer);
+                self.scenario_cfg.kind = finder.current_scenario_kind();
+                self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
+                self.ui_state.finder_session = Some(finder);
+                self.start_round_with_countdown();
+            }
+            UiAction::NextSensFinderTrial => {
+                if let Some(finder) = &self.ui_state.finder_session {
+                    self.sens_cfg = finder.current_sens_config();
+                    self.randomizer.set_config(self.sens_cfg.randomizer);
+                    self.scenario_cfg.kind = finder.current_scenario_kind();
+                    self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
+                    self.start_round_with_countdown();
+                }
+            }
+            UiAction::ContinueSensFinderPhase2 => {
+                if let Some(finder) = &mut self.ui_state.finder_session {
+                    finder.continue_phase2();
+                    self.sens_cfg = finder.current_sens_config();
+                    self.randomizer.set_config(self.sens_cfg.randomizer);
+                    self.scenario_cfg.kind = finder.current_scenario_kind();
+                    self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
+                    self.start_round_with_countdown();
+                }
+            }
+            UiAction::FinishSensFinderPhase1AndApply => {
+                if let Some(finder) = &mut self.ui_state.finder_session {
+                    finder.finish_at_phase1();
+                }
+                self.apply_finder_recommendation();
+                self.ui_state.phase = AppPhase::SensFinderSummary;
+            }
+            UiAction::ApplyRecommendedSens => {
+                self.apply_finder_recommendation();
+            }
+            UiAction::TestRecommendedSens => {
+                if !self.ui_state.finder_applied {
+                    self.apply_finder_recommendation();
+                }
+                let drill_kind = self
+                    .ui_state
+                    .finder_session
+                    .as_ref()
+                    .and_then(|f| f.trials.last().map(|t| t.scenario_kind))
+                    .unwrap_or(FINDER_MODE_CYCLE[0]);
+                self.ui_state.finder_session = None;
+                if let Some(dur) = self.ui_state.saved_normal_duration_secs.take() {
+                    self.scenario_cfg.duration_secs = dur;
+                }
+                self.ui_state.selected_modes = vec![drill_kind];
+                self.ui_state.playlist_index = 0;
+                self.ui_state.playlist_results.clear();
+                self.scenario_cfg.kind = drill_kind;
+                self.start_round_with_countdown();
+            }
+            UiAction::Quit => {}
         }
     }
 
@@ -506,7 +844,33 @@ impl AimApp {
             }
         }
 
-        if !self.paused && !self.engine.is_finished() {
+        if let AppPhase::Countdown {
+            mut remaining_secs,
+            total_secs,
+            mut last_beep_sec,
+        } = self.ui_state.phase
+        {
+            remaining_secs -= dt_secs;
+            let ceil_sec = remaining_secs.ceil().max(0.0) as u32;
+            if ceil_sec > 0 && Some(ceil_sec) != last_beep_sec {
+                last_beep_sec = Some(ceil_sec);
+                self.audio.emit_cue(AudioCueKind::CountdownTick, 0);
+            }
+            if remaining_secs <= 0.0 {
+                self.ui_state.phase = AppPhase::Playing;
+                self.audio.emit_cue(AudioCueKind::CountdownGo, 0);
+                self.run_start_instant = Instant::now();
+                self.last_frame_start = Some(Instant::now());
+            } else {
+                self.ui_state.phase = AppPhase::Countdown {
+                    remaining_secs,
+                    total_secs,
+                    last_beep_sec,
+                };
+            }
+        }
+
+        if self.ui_state.phase == AppPhase::Playing && !self.engine.is_finished() {
             self.randomizer.tick(dt_secs);
             let prev_despawns = self.engine.stats().despawns;
             self.engine.tick(dt_secs);
@@ -537,10 +901,8 @@ impl AimApp {
         if just_finished {
             self.was_finished = true;
             self.left_mouse_held = false;
-            if !self.is_scripted
-                && let Some(window) = &self.window
-            {
-                self.sync_cursor(window);
+            if !self.is_scripted {
+                self.on_interactive_round_finished();
             }
         }
 
@@ -598,8 +960,10 @@ impl AimApp {
             targets: &self.target_instances,
             crosshair: self.crosshair,
             hitmarker_alpha: self.hitmarker_alpha,
-            show_crosshair: !self.paused && (self.is_scripted || !self.engine.is_finished()),
+            show_crosshair: !self.ui_state.is_ui_interactive(self.is_scripted)
+                && (self.is_scripted || !self.engine.is_finished()),
         };
+        let depth = self.engine.config().kind.arena_depth();
         let effects = FrameEffects {
             dt_secs: dt_secs as f32,
             target_kinds: &self.target_kinds,
@@ -610,23 +974,13 @@ impl AimApp {
             crosshair_override: Some(self.crosshair_builder),
             cosmetics_override: Some(self.cosmetics),
             post_processing_fx: Some(self.render_options.post_processing_fx),
+            arena_bounds: Some((depth.arena_bounds_min, depth.arena_bounds_max)),
         };
-
-        let mut want_resume = false;
-        let mut want_restart = false;
-        let mut want_quit = false;
-        let mut sens_changed = false;
-        let mut rand_changed = false;
-        let mut render_opts_changed = false;
-        let mut audio_changed = false;
-        let mut new_scenario_kind: Option<ScenarioKind> = None;
 
         let stats = *self.engine.stats();
         let scorecard = self.engine.scorecard();
-        let finished = self.engine.is_finished();
-        let paused = self.paused;
-        let is_scripted = self.is_scripted;
         let ads_active = self.ads_active;
+        let left_mouse_held = self.left_mouse_held;
         let rand_mult = self.randomizer.current_multiplier();
         let hud_summary = self.hud_summary;
         let hud_vram = self.hud_vram_stats;
@@ -637,6 +991,8 @@ impl AimApp {
             .map(|r| present_mode_str(r.active_present_mode()))
             .unwrap_or("immediate");
 
+        let mut ui_res = crate::menu::UiFrameResult::default();
+        let ui_state = &mut self.ui_state;
         let sens_cfg = &mut self.sens_cfg;
         let r6_mult = &mut self.r6_multiplier;
         let selected_game_idx = &mut self.selected_game_idx;
@@ -645,898 +1001,60 @@ impl AimApp {
         let cosmetics = &mut self.cosmetics;
         let render_options = &mut self.render_options;
         let audio_cfg = &mut self.audio_cfg;
-        let pause_tab = &mut self.pause_tab;
 
         let render_result = {
             let renderer = self.renderer.as_mut().expect("renderer initialized");
             renderer.set_frame_dt(dt_secs as f32);
             renderer.render_with_effects(&snapshot, &effects, |ctx| {
-                if !paused && (is_scripted || !finished) {
-                    let remaining = (stats.duration_secs - stats.elapsed_secs).max(0.0);
-                    let vram_mb = hud_vram.total_bytes as f64 / (1024.0 * 1024.0);
-                    let ram_mb = hud_mem.working_set_bytes as f64 / (1024.0 * 1024.0);
-                    let sx = sens_cfg.effective_sens_x();
-                    let sy = sens_cfg.effective_sens_y();
-                    let sens_str = if (sx - sy).abs() < 1e-6 {
-                        format!("{:.3}", sx)
-                    } else {
-                        format!("{:.3}/{:.3}", sx, sy)
-                    };
-                    let ads_badge = if ads_active && sens_cfg.ads.enabled {
-                        format!("  |  [ADS {:.0}°]", sens_cfg.ads.zoom_fov_deg)
-                    } else {
-                        String::new()
-                    };
-                    let rand_badge = if sens_cfg.randomizer.enabled {
-                        format!("  |  [RAND x{:.2}]", rand_mult)
-                    } else {
-                        String::new()
-                    };
-                    let audio_badge = if audio_cfg.enabled { "Audio ON" } else { "Audio OFF" };
-
-                    egui::Area::new(egui::Id::unique("aim_active_hud"))
-                        .interactable(false)
-                        .fixed_pos(egui::pos2(14.0, 14.0))
-                        .show(ctx, |ui| {
-                            egui::Frame::new()
-                                .fill(egui::Color32::from_rgba_unmultiplied(12, 16, 22, 185))
-                                .inner_margin(egui::Margin::same(10))
-                                .corner_radius(6.0)
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}  |  sens {} (x{:.3})  |  {:.0} DPI  |  {:.2} cm/360{}{}",
-                                            sens_cfg.game.display_name(),
-                                            sens_str,
-                                            sens_cfg.conversion_factor(),
-                                            sens_cfg.dpi,
-                                            sens_cfg.cm_per_360(),
-                                            ads_badge,
-                                            rand_badge,
-                                        ))
-                                        .color(egui::Color32::from_rgb(210, 225, 245))
-                                        .size(13.0),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{}  |  {}  |  {:.0} FPS ({:.2} ms)  |  VRAM {:.1} MB  |  RAM {:.1} MB  |  {}",
-                                            scenario_cfg.kind,
-                                            present_label,
-                                            hud_summary.fps,
-                                            hud_summary.mean_frame_ms,
-                                            vram_mb,
-                                            ram_mb,
-                                            audio_badge,
-                                        ))
-                                        .color(egui::Color32::from_rgb(160, 205, 185))
-                                        .size(12.5),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Score {}  |  Acc {:.1}%  |  {}/{} hits  |  Kills {} (HS {})  |  Streak {}  |  Time {:.1}s",
-                                            stats.score,
-                                            stats.accuracy_pct,
-                                            stats.hits,
-                                            stats.shots,
-                                            stats.kill_total,
-                                            stats.headshots,
-                                            stats.streak,
-                                            remaining,
-                                        ))
-                                        .color(egui::Color32::WHITE)
-                                        .size(14.0)
-                                        .strong(),
-                                    );
-                                });
-                        });
-                } else if paused && !is_scripted && !finished {
-                    egui::Window::new("Paused — Settings (ESC to Resume)")
-                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                        .collapsible(false)
-                        .resizable(false)
-                        .default_width(600.0)
-                        .show(ctx, |ui| {
-                            ui.horizontal(|ui| {
-                                if ui.button("Resume").clicked() {
-                                    want_resume = true;
-                                }
-                                if ui.button("Restart").clicked() {
-                                    want_restart = true;
-                                }
-                                if ui.button("Quit").clicked() {
-                                    want_quit = true;
-                                }
-                                ui.separator();
-                                ui.selectable_value(
-                                    pause_tab,
-                                    PauseTab::GameplaySens,
-                                    "Gameplay & Sens",
-                                );
-                                ui.selectable_value(
-                                    pause_tab,
-                                    PauseTab::CrosshairVisuals,
-                                    "Crosshair & Visuals",
-                                );
-                                ui.selectable_value(
-                                    pause_tab,
-                                    PauseTab::AudioLatency,
-                                    "Audio & Latency",
-                                );
-                            });
-                            ui.separator();
-
-                            egui::ScrollArea::vertical()
-                                .max_height(460.0)
-                                .show(ui, |ui| match *pause_tab {
-                                    PauseTab::GameplaySens => {
-                                        egui::Grid::new("settings_gameplay_grid")
-                                            .num_columns(2)
-                                            .spacing([14.0, 5.0])
-                                            .show(ui, |ui| {
-                                                ui.label("Game Preset");
-                                                let current_name =
-                                                    GameId::ALL_PRESETS[*selected_game_idx]
-                                                        .display_name();
-                                                egui::ComboBox::from_id_salt("pause_game_preset")
-                                                    .selected_text(current_name)
-                                                    .show_ui(ui, |ui| {
-                                                        for (idx, preset) in
-                                                            GameId::ALL_PRESETS.iter().enumerate()
-                                                        {
-                                                            if ui
-                                                                .selectable_value(
-                                                                    selected_game_idx,
-                                                                    idx,
-                                                                    preset.display_name(),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                sens_cfg.game = match preset {
-                                                                    GameId::RainbowSixSiege {
-                                                                        ..
-                                                                    } => GameId::RainbowSixSiege {
-                                                                        multiplier: *r6_mult,
-                                                                    },
-                                                                    other => *other,
-                                                                };
-                                                                sens_changed = true;
-                                                            }
-                                                        }
-                                                    });
-                                                ui.end_row();
-
-                                                ui.label("Base Sens");
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(
-                                                            &mut sens_cfg.in_game_sens,
-                                                        )
-                                                        .range(0.001..=100.0)
-                                                        .speed(0.01),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    sens_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("Sens X / Y");
-                                                ui.horizontal(|ui| {
-                                                    let mut sx = sens_cfg.effective_sens_x();
-                                                    let mut sy = sens_cfg.effective_sens_y();
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut sx)
-                                                                .prefix("X: ")
-                                                                .range(0.001..=100.0)
-                                                                .speed(0.01),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_cfg.sens_x = Some(sx);
-                                                        sens_changed = true;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut sy)
-                                                                .prefix("Y: ")
-                                                                .range(0.001..=100.0)
-                                                                .speed(0.01),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_cfg.sens_y = Some(sy);
-                                                        sens_changed = true;
-                                                    }
-                                                    if ui.button("Sync").clicked() {
-                                                        sens_cfg.sens_x = None;
-                                                        sens_cfg.sens_y = None;
-                                                        sens_changed = true;
-                                                    }
-                                                });
-                                                ui.end_row();
-
-                                                if matches!(
-                                                    sens_cfg.game,
-                                                    GameId::RainbowSixSiege { .. }
-                                                ) {
-                                                    ui.label("R6S Multiplier");
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(r6_mult)
-                                                                .range(0.0001..=1.0)
-                                                                .speed(0.0001),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_cfg.game = GameId::RainbowSixSiege {
-                                                            multiplier: *r6_mult,
-                                                        };
-                                                        sens_changed = true;
-                                                    }
-                                                    ui.end_row();
-                                                }
-
-                                                ui.label("Mouse DPI");
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut sens_cfg.dpi)
-                                                            .range(100.0..=16000.0)
-                                                            .speed(10.0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    sens_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("FOV (16:9 Horiz / Vert)");
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg.fov_deg,
-                                                            )
-                                                            .range(40.0..=150.0)
-                                                            .speed(0.5),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_changed = true;
-                                                    }
-                                                    ui.label(format!(
-                                                        "V-FOV: {:.2}°",
-                                                        sens_cfg.vertical_fov_deg()
-                                                    ));
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Invert Y");
-                                                if ui.checkbox(&mut sens_cfg.invert_y, "").changed()
-                                                {
-                                                    sens_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("ADS (RMB Toggle)");
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .checkbox(
-                                                            &mut sens_cfg.ads.enabled,
-                                                            "Enabled",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_changed = true;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg.ads.zoom_fov_deg,
-                                                            )
-                                                            .prefix("Zoom FOV: ")
-                                                            .range(20.0..=140.0)
-                                                            .speed(0.5),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_changed = true;
-                                                    }
-                                                    if ui
-                                                        .checkbox(
-                                                            &mut sens_cfg.ads.focal_length_scaling,
-                                                            "Focal Scale",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_changed = true;
-                                                    }
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("ADS Mult / X / Y");
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg.ads.ads_multiplier,
-                                                            )
-                                                            .prefix("Mult: ")
-                                                            .range(0.05..=5.0)
-                                                            .speed(0.01),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_changed = true;
-                                                    }
-                                                    let mut ax = sens_cfg
-                                                        .ads
-                                                        .ads_sens_x
-                                                        .unwrap_or_else(|| {
-                                                            sens_cfg.effective_sens_x()
-                                                        });
-                                                    let mut ay = sens_cfg
-                                                        .ads
-                                                        .ads_sens_y
-                                                        .unwrap_or_else(|| {
-                                                            sens_cfg.effective_sens_y()
-                                                        });
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut ax)
-                                                                .prefix("X: ")
-                                                                .range(0.001..=100.0)
-                                                                .speed(0.01),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_cfg.ads.ads_sens_x = Some(ax);
-                                                        sens_changed = true;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(&mut ay)
-                                                                .prefix("Y: ")
-                                                                .range(0.001..=100.0)
-                                                                .speed(0.01),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        sens_cfg.ads.ads_sens_y = Some(ay);
-                                                        sens_changed = true;
-                                                    }
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Sens Randomizer");
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .checkbox(
-                                                            &mut sens_cfg.randomizer.enabled,
-                                                            "Active",
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        rand_changed = true;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg.randomizer.std_dev,
-                                                            )
-                                                            .prefix("SD: ")
-                                                            .range(0.0..=1.0)
-                                                            .speed(0.01),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        rand_changed = true;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg
-                                                                    .randomizer
-                                                                    .interval_secs,
-                                                            )
-                                                            .prefix("Int(s): ")
-                                                            .range(0.1..=30.0)
-                                                            .speed(0.1),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        rand_changed = true;
-                                                    }
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Randomizer Bounds");
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg
-                                                                    .randomizer
-                                                                    .min_multiplier,
-                                                            )
-                                                            .prefix("Min: ")
-                                                            .range(0.1..=2.0)
-                                                            .speed(0.02),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        if sens_cfg.randomizer.max_multiplier
-                                                            < sens_cfg.randomizer.min_multiplier
-                                                        {
-                                                            sens_cfg.randomizer.max_multiplier =
-                                                                sens_cfg.randomizer.min_multiplier;
-                                                        }
-                                                        rand_changed = true;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            egui::DragValue::new(
-                                                                &mut sens_cfg
-                                                                    .randomizer
-                                                                    .max_multiplier,
-                                                            )
-                                                            .prefix("Max: ")
-                                                            .range(0.1..=5.0)
-                                                            .speed(0.02),
-                                                        )
-                                                        .changed()
-                                                    {
-                                                        if sens_cfg.randomizer.max_multiplier
-                                                            < sens_cfg.randomizer.min_multiplier
-                                                        {
-                                                            sens_cfg.randomizer.min_multiplier =
-                                                                sens_cfg.randomizer.max_multiplier;
-                                                        }
-                                                        rand_changed = true;
-                                                    }
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Scenario");
-                                                egui::ComboBox::from_id_salt("pause_scenario_kind")
-                                                    .selected_text(scenario_cfg.kind.as_str())
-                                                    .show_ui(ui, |ui| {
-                                                        for kind in ScenarioKind::ALL {
-                                                            if ui
-                                                                .selectable_value(
-                                                                    &mut scenario_cfg.kind,
-                                                                    kind,
-                                                                    kind.as_str(),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                new_scenario_kind = Some(kind);
-                                                            }
-                                                        }
-                                                    });
-                                                ui.end_row();
-
-                                                ui.label("Duration (applies on Restart)");
-                                                ui.add(
-                                                    egui::DragValue::new(
-                                                        &mut scenario_cfg.duration_secs,
-                                                    )
-                                                    .range(1.0..=300.0)
-                                                    .speed(0.5),
-                                                );
-                                                ui.end_row();
-                                            });
-                                    }
-                                    PauseTab::CrosshairVisuals => {
-                                        egui::Grid::new("settings_visuals_grid")
-                                            .num_columns(2)
-                                            .spacing([14.0, 5.0])
-                                            .show(ui, |ui| {
-                                                ui.label("Crosshair Dot / Size");
-                                                ui.horizontal(|ui| {
-                                                    ui.checkbox(&mut crosshair_builder.dot, "Dot");
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut crosshair_builder.dot_size_px,
-                                                        )
-                                                        .range(0.5..=24.0)
-                                                        .speed(0.25),
-                                                    );
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Crosshair Arms (Len/Thick/Gap)");
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut crosshair_builder.length_px,
-                                                        )
-                                                        .prefix("L: ")
-                                                        .range(0.0..=40.0)
-                                                        .speed(0.25),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut crosshair_builder.thickness_px,
-                                                        )
-                                                        .prefix("T: ")
-                                                        .range(1.0..=16.0)
-                                                        .speed(0.25),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut crosshair_builder.center_gap_px,
-                                                        )
-                                                        .prefix("G: ")
-                                                        .range(0.0..=32.0)
-                                                        .speed(0.25),
-                                                    );
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Circle Radius / Outline");
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut crosshair_builder.circle_radius_px,
-                                                        )
-                                                        .prefix("R: ")
-                                                        .range(0.0..=64.0)
-                                                        .speed(0.5),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut crosshair_builder.outline_opacity,
-                                                        )
-                                                        .prefix("Out: ")
-                                                        .range(0.0..=1.0)
-                                                        .speed(0.02),
-                                                    );
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Crosshair RGBA");
-                                                ui.color_edit_button_rgba_unmultiplied(
-                                                    &mut crosshair_builder.color,
-                                                );
-                                                ui.end_row();
-
-                                                ui.label("Target / Hit / Miss Colors");
-                                                ui.horizontal(|ui| {
-                                                    ui.color_edit_button_rgba_unmultiplied(
-                                                        &mut cosmetics.target_color,
-                                                    );
-                                                    ui.color_edit_button_rgba_unmultiplied(
-                                                        &mut cosmetics.hit_target_color,
-                                                    );
-                                                    ui.color_edit_button_rgba_unmultiplied(
-                                                        &mut cosmetics.miss_target_color,
-                                                    );
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Metallic / Smoothness");
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.target_metallic,
-                                                        )
-                                                        .prefix("Met: ")
-                                                        .range(0.0..=1.0)
-                                                        .speed(0.02),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.target_smoothness,
-                                                        )
-                                                        .prefix("Sm: ")
-                                                        .range(0.0..=1.0)
-                                                        .speed(0.02),
-                                                    );
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Healthbar Scale / Opacity");
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.healthbar_scale,
-                                                        )
-                                                        .prefix("Scale: ")
-                                                        .range(0.0..=3.0)
-                                                        .speed(0.05),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.healthbar_opacity,
-                                                        )
-                                                        .prefix("Op: ")
-                                                        .range(0.0..=1.0)
-                                                        .speed(0.02),
-                                                    );
-                                                });
-                                                ui.end_row();
-
-                                                ui.label("Arena Tile (Floor/Wall) & Fog");
-                                                ui.horizontal(|ui| {
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.floor_tint[3],
-                                                        )
-                                                        .prefix("Flr: ")
-                                                        .range(0.1..=2.0)
-                                                        .speed(0.05),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.wall_tint[3],
-                                                        )
-                                                        .prefix("Wall: ")
-                                                        .range(0.1..=2.0)
-                                                        .speed(0.05),
-                                                    );
-                                                    ui.add(
-                                                        egui::DragValue::new(
-                                                            &mut cosmetics.sky_tint[3],
-                                                        )
-                                                        .prefix("Fog: ")
-                                                        .range(0.0..=2.0)
-                                                        .speed(0.05),
-                                                    );
-                                                });
-                                                ui.end_row();
-                                            });
-                                    }
-                                    PauseTab::AudioLatency => {
-                                        egui::Grid::new("settings_latency_grid")
-                                            .num_columns(2)
-                                            .spacing([14.0, 5.0])
-                                            .show(ui, |ui| {
-                                                ui.label("Present Mode");
-                                                ui.label(present_label);
-                                                ui.end_row();
-
-                                                ui.label("Max Queued Frames (1..=3)");
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(
-                                                            &mut render_options.max_queued_frames,
-                                                        )
-                                                        .range(1..=3)
-                                                        .speed(1),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    render_opts_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("FPS Limit (0 = uncapped)");
-                                                ui.add(
-                                                    egui::DragValue::new(
-                                                        &mut render_options.fps_limit,
-                                                    )
-                                                    .range(0..=1000)
-                                                    .speed(5),
-                                                );
-                                                ui.end_row();
-
-                                                ui.label("Post-Processing FX");
-                                                if ui
-                                                    .checkbox(
-                                                        &mut render_options.post_processing_fx,
-                                                        "Enable subtle vignette/contrast",
-                                                    )
-                                                    .changed()
-                                                {
-                                                    render_opts_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("Audio Hit Feedback");
-                                                if ui
-                                                    .checkbox(&mut audio_cfg.enabled, "Enabled")
-                                                    .changed()
-                                                {
-                                                    audio_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("Hit Sound Cooldown (ms)");
-                                                let mut cd_ms =
-                                                    audio_cfg.hit_sound_cooldown_secs * 1000.0;
-                                                if ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut cd_ms)
-                                                            .range(0.0..=500.0)
-                                                            .speed(1.0),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    audio_cfg.hit_sound_cooldown_secs =
-                                                        cd_ms / 1000.0;
-                                                    audio_changed = true;
-                                                }
-                                                ui.end_row();
-
-                                                ui.label("Streak Pitch Scaling");
-                                                if ui
-                                                    .checkbox(
-                                                        &mut audio_cfg.pitch_scaling,
-                                                        "Scale pitch by streak",
-                                                    )
-                                                    .changed()
-                                                {
-                                                    audio_changed = true;
-                                                }
-                                                ui.end_row();
-                                            });
-                                    }
-                                });
-
-                            ui.separator();
-                            ui.label(format!(
-                                "Conv: {:.5}  |  App Sens X/Y: {:.4}/{:.4}  |  {:.2} cm/360°",
-                                sens_cfg.conversion_factor(),
-                                sens_cfg.app_sensitivity_x(),
-                                sens_cfg.app_sensitivity_y(),
-                                sens_cfg.cm_per_360(),
-                            ));
-                            ui.label(format!(
-                                "FPS: {:.1}  |  p99: {:.2} ms  |  Input p99: {:.1} us  |  VRAM: {:.1} MB  |  RAM: {:.1} MB",
-                                hud_summary.fps,
-                                hud_summary.p99_frame_ms,
-                                hud_summary.input_proc_p99_us,
-                                hud_vram.total_bytes as f64 / (1024.0 * 1024.0),
-                                hud_mem.working_set_bytes as f64 / (1024.0 * 1024.0),
-                            ));
-                        });
-                } else if finished && !is_scripted {
-                    egui::Window::new("Scenario Complete")
-                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                        .collapsible(false)
-                        .resizable(false)
-                        .default_width(620.0)
-                        .show(ctx, |ui| {
-                            ui.heading(format!(
-                                "{} — {} | {:.2} cm/360°",
-                                scenario_cfg.kind,
-                                sens_cfg.game.display_name(),
-                                sens_cfg.cm_per_360()
-                            ));
-                            ui.separator();
-                            egui::ScrollArea::vertical().max_height(500.0).show(ui, |ui| {
-                                ui.label(format!(
-                                    "Score: {}  |  Accuracy: {:.2}% ({} hits / {} misses / {} shots)",
-                                    stats.score,
-                                    stats.accuracy_pct,
-                                    stats.hits,
-                                    stats.misses,
-                                    stats.shots
-                                ));
-                                ui.label(format!(
-                                    "Kills: {} ({:.2} KPS, TTK {:.1} ms)  |  Headshots: {}  |  Bodyshots: {}  |  Best Streak: {}",
-                                    scorecard.kill_total,
-                                    scorecard.kills_per_sec,
-                                    scorecard.time_per_kill_ms,
-                                    scorecard.headshots,
-                                    scorecard.bodyshots,
-                                    stats.best_streak
-                                ));
-                                ui.label(format!(
-                                    "Flick Error: {} samples | Undershoot: {} | On-Target: {} | Overshoot: {} | Mean Err: {:.2}°",
-                                    scorecard.flick_error.sample_count,
-                                    scorecard.flick_error.undershoots,
-                                    scorecard.flick_error.on_targets,
-                                    scorecard.flick_error.overshoots,
-                                    scorecard.flick_error.mean_error_deg
-                                ));
-                                ui.label(format!(
-                                    "8-Sector Acc (%): R {:.0} UR {:.0} U {:.0} UL {:.0} L {:.0} DL {:.0} D {:.0} DR {:.0}",
-                                    scorecard.acc_sectors[0],
-                                    scorecard.acc_sectors[1],
-                                    scorecard.acc_sectors[2],
-                                    scorecard.acc_sectors[3],
-                                    scorecard.acc_sectors[4],
-                                    scorecard.acc_sectors[5],
-                                    scorecard.acc_sectors[6],
-                                    scorecard.acc_sectors[7],
-                                ));
-                                ui.label(format!(
-                                    "Miss Sectors: R {} UR {} U {} UL {} L {} DL {} D {} DR {}",
-                                    scorecard.miss_sectors.right,
-                                    scorecard.miss_sectors.up_right,
-                                    scorecard.miss_sectors.up,
-                                    scorecard.miss_sectors.up_left,
-                                    scorecard.miss_sectors.left,
-                                    scorecard.miss_sectors.down_left,
-                                    scorecard.miss_sectors.down,
-                                    scorecard.miss_sectors.down_right,
-                                ));
-                                if scenario_cfg.kind.is_tracking() {
-                                    ui.label(format!(
-                                        "Tracking: OTR {:.1}% | Avg On/Off {:.0}/{:.0} ms | Max On/Off {:.0}/{:.0} ms | Smoothness {:.2}",
-                                        scorecard.tracking.otr * 100.0,
-                                        scorecard.tracking.avg_time_on_ms,
-                                        scorecard.tracking.avg_time_off_ms,
-                                        scorecard.tracking.max_time_on_ms,
-                                        scorecard.tracking.max_time_off_ms,
-                                        scorecard.tracking.smoothness
-                                    ));
-                                }
-                                ui.separator();
-                                ui.label(format!(
-                                    "Frame Pacing: {:.1} FPS | mean {:.2} ms | p50 {:.2} | p95 {:.2} | p99 {:.2} | max {:.2}",
-                                    hud_summary.fps,
-                                    hud_summary.mean_frame_ms,
-                                    hud_summary.p50_frame_ms,
-                                    hud_summary.p95_frame_ms,
-                                    hud_summary.p99_frame_ms,
-                                    hud_summary.max_frame_ms,
-                                ));
-                                ui.label(format!(
-                                    "Input Latency: {} samples | mean {:.2} us | p99 {:.2} us | max {:.2} us",
-                                    hud_summary.input_proc_samples,
-                                    hud_summary.input_proc_mean_us,
-                                    hud_summary.input_proc_p99_us,
-                                    hud_summary.input_proc_max_us,
-                                ));
-                                ui.label(format!(
-                                    "Memory: VRAM {:.2} MB | Working Set {:.2} MB | Private {:.2} MB",
-                                    hud_vram.total_bytes as f64 / (1024.0 * 1024.0),
-                                    hud_mem.working_set_bytes as f64 / (1024.0 * 1024.0),
-                                    hud_mem.private_bytes as f64 / (1024.0 * 1024.0),
-                                ));
-                            });
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                if ui.button("Restart").clicked() {
-                                    want_restart = true;
-                                }
-                                if ui.button("Quit").clicked() {
-                                    want_quit = true;
-                                }
-                            });
-                        });
-                }
+                let mut draw_ctx = UiDrawContext {
+                    ui_state,
+                    sens_cfg,
+                    r6_mult,
+                    selected_game_idx,
+                    scenario_cfg,
+                    crosshair_builder,
+                    cosmetics,
+                    render_options,
+                    audio_cfg,
+                    stats,
+                    scorecard,
+                    hud_summary,
+                    hud_vram,
+                    hud_mem,
+                    present_label,
+                    ads_active,
+                    rand_mult,
+                    left_mouse_held,
+                };
+                ui_res = draw_ui(ctx, &mut draw_ctx);
             })
         };
 
-        if sens_changed {
+        if ui_res.sens_changed {
+            if !self.sens_cfg.ads.enabled {
+                self.ads_active = false;
+            }
             self.camera
                 .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         }
-        if rand_changed {
+        if ui_res.rand_changed {
             self.randomizer.set_config(self.sens_cfg.randomizer);
         }
-        if render_opts_changed && let Some(renderer) = &mut self.renderer {
+        if ui_res.render_opts_changed
+            && let Some(renderer) = &mut self.renderer
+        {
             renderer.set_max_queued_frames(self.render_options.max_queued_frames);
             renderer.set_post_processing_fx(self.render_options.post_processing_fx);
         }
-        if audio_changed {
+        if ui_res.audio_changed {
             self.audio
                 .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
         }
-        if let Some(kind) = new_scenario_kind {
-            self.scenario_cfg.kind = kind;
-            let win = self.window.clone();
-            self.reset_session(win.as_deref());
-        } else if want_restart {
-            let win = self.window.clone();
-            self.reset_session(win.as_deref());
-        } else if want_resume {
-            self.paused = false;
-            self.last_frame_start = Some(Instant::now());
-            if let Some(w) = &self.window {
-                self.sync_cursor(w);
+        if let Some(action) = ui_res.action {
+            self.handle_ui_action(action, event_loop);
+            if self.exited {
+                return;
             }
-        }
-
-        if want_quit {
-            self.write_telemetry_if_needed();
-            self.exited = true;
-            event_loop.exit();
-            return;
         }
 
         match render_result {
@@ -1701,15 +1219,16 @@ impl ApplicationHandler for AimApp {
             // and activate via SW_SHOWNORMAL + SetForegroundWindow.
             let show_window = true;
             if let Err(err) =
-                monitor::apply_background_window_styles_and_pos(hwnd, plan, show_window)
-                    .and_then(|()| {
+                monitor::apply_background_window_styles_and_pos(hwnd, plan, show_window).and_then(
+                    |()| {
                         monitor::verify_window_placement(
                             hwnd,
                             plan,
                             self.background_mode,
                             &self.monitors_snapshot,
                         )
-                    })
+                    },
+                )
             {
                 self.fatal_error = Some(err);
                 self.exited = true;
@@ -1759,7 +1278,7 @@ impl ApplicationHandler for AimApp {
         event: DeviceEvent,
     ) {
         if !self.is_scripted
-            && self.is_active_play()
+            && self.is_look_allowed()
             && let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
         {
             self.on_mouse_motion(dx, dy);
@@ -1793,10 +1312,7 @@ impl ApplicationHandler for AimApp {
                 self.surface_size = (size.width, size.height);
             }
             WindowEvent::Focused(focused) => {
-                self.focused = !self.background_mode && focused;
-                if !self.focused {
-                    self.left_mouse_held = false;
-                }
+                self.on_focus_changed(focused);
                 if let Some(renderer) = &mut self.renderer {
                     let _ = renderer.handle_window_event(&event);
                 }
@@ -1812,33 +1328,30 @@ impl ApplicationHandler for AimApp {
                     && !key_ev.repeat
                     && key_ev.logical_key == Key::Named(NamedKey::Escape)
                     && !self.is_scripted
-                    && !self.engine.is_finished()
+                    && self.handle_escape_key()
                 {
-                    self.paused = !self.paused;
-                    self.left_mouse_held = false;
-                    self.sync_cursor(&window);
                     return;
                 }
-                if (self.paused || (!self.is_scripted && self.engine.is_finished()))
+                if self.ui_state.is_ui_interactive(self.is_scripted)
                     && let Some(renderer) = &mut self.renderer
                 {
                     let _ = renderer.handle_window_event(&event);
                 }
             }
             WindowEvent::MouseInput { button, state, .. } => {
-                if self.paused || (!self.is_scripted && self.engine.is_finished()) {
+                if self.ui_state.is_ui_interactive(self.is_scripted) {
                     if let Some(renderer) = &mut self.renderer {
                         let _ = renderer.handle_window_event(&event);
                     }
-                } else if !self.is_scripted && self.is_active_play() {
-                    self.on_mouse_input(button, state);
+                } else {
+                    self.handle_play_or_countdown_mouse_input(button, state);
                 }
             }
             WindowEvent::RedrawRequested => {
                 self.handle_redraw(event_loop);
             }
             _ => {
-                if (self.paused || (!self.is_scripted && self.engine.is_finished()))
+                if self.ui_state.is_ui_interactive(self.is_scripted)
                     && let Some(renderer) = &mut self.renderer
                 {
                     let _ = renderer.handle_window_event(&event);
@@ -1995,5 +1508,401 @@ mod tests {
         assert!(!app.window_hidden);
         assert!(!app.focused);
         assert!(!app.audio.is_device_active());
+        assert_eq!(app.ui_state.phase, AppPhase::Playing);
+    }
+
+    #[test]
+    fn interactive_app_starts_in_main_menu_and_runs_playlist_and_finder_states() {
+        let cfg = AppConfig::default();
+        let mut app = AimApp::new(cfg);
+        assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        assert!(!app.is_active_play());
+
+        // Add a second mode to the playlist and start countdown
+        app.ui_state
+            .toggle_mode(aim_core::scenario::ScenarioKind::SmoothPill);
+        app.start_round_with_countdown();
+        assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
+        assert!(!app.is_active_play());
+
+        // Simulate Mode 1 completion -> RoundComplete (since Mode 2 remains)
+        app.ui_state.phase = AppPhase::Playing;
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.phase, AppPhase::RoundComplete);
+        assert_eq!(app.ui_state.playlist_results.len(), 1);
+
+        // Advance to Mode 2 -> finishes to PlaylistComplete
+        app.ui_state.playlist_index = 1;
+        app.scenario_cfg.kind = aim_core::scenario::ScenarioKind::SmoothPill;
+        app.ui_state.phase = AppPhase::Playing;
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.phase, AppPhase::PlaylistComplete);
+        assert_eq!(app.ui_state.playlist_results.len(), 2);
+    }
+
+    #[test]
+    fn countdown_pause_resume_and_settings_back_from_pause() {
+        let mut app = AimApp::new(AppConfig::default());
+        app.ui_state.phase = AppPhase::Countdown {
+            remaining_secs: 2.2,
+            total_secs: 3.0,
+            last_beep_sec: Some(3),
+        };
+        assert!(app.handle_escape_key());
+        assert_eq!(app.ui_state.phase, AppPhase::Paused);
+        assert!(matches!(
+            app.ui_state.pre_pause_phase,
+            Some(AppPhase::Countdown { remaining_secs, .. }) if (remaining_secs - 2.2).abs() < 1e-9
+        ));
+
+        app.apply_ui_action(UiAction::Resume);
+        assert!(matches!(
+            app.ui_state.phase,
+            AppPhase::Countdown { remaining_secs, .. } if (remaining_secs - 2.2).abs() < 1e-9
+        ));
+
+        app.ui_state.phase = AppPhase::Playing;
+        assert!(app.handle_escape_key());
+        assert_eq!(app.ui_state.phase, AppPhase::Paused);
+        assert_eq!(app.ui_state.pre_pause_phase, Some(AppPhase::Playing));
+
+        app.apply_ui_action(UiAction::OpenSettings { from_pause: true });
+        assert_eq!(app.ui_state.phase, AppPhase::Settings { from_pause: true });
+
+        app.apply_ui_action(UiAction::BackFromSettings);
+        assert_eq!(app.ui_state.phase, AppPhase::Paused);
+
+        app.apply_ui_action(UiAction::Resume);
+        assert_eq!(app.ui_state.phase, AppPhase::Playing);
+    }
+
+    #[test]
+    fn focus_loss_auto_pauses_interactive_and_ignores_background_or_scripted() {
+        let mut interactive = AimApp::new(AppConfig::default());
+        interactive.focused = true;
+        interactive.left_mouse_held = true;
+        interactive.ui_state.phase = AppPhase::Playing;
+        interactive.on_focus_changed(false);
+        assert!(!interactive.focused);
+        assert!(!interactive.left_mouse_held);
+        assert_eq!(interactive.ui_state.phase, AppPhase::Paused);
+        assert_eq!(
+            interactive.ui_state.pre_pause_phase,
+            Some(AppPhase::Playing)
+        );
+
+        interactive.focused = true;
+        interactive.ui_state.phase = AppPhase::Countdown {
+            remaining_secs: 1.5,
+            total_secs: 3.0,
+            last_beep_sec: Some(2),
+        };
+        interactive.on_focus_changed(false);
+        assert_eq!(interactive.ui_state.phase, AppPhase::Paused);
+        assert!(matches!(
+            interactive.ui_state.pre_pause_phase,
+            Some(AppPhase::Countdown { remaining_secs, .. }) if (remaining_secs - 1.5).abs() < 1e-9
+        ));
+
+        let bg_cfg = AppConfig {
+            background_test: true,
+            ..Default::default()
+        };
+        let mut bg = AimApp::new(bg_cfg);
+        bg.ui_state.phase = AppPhase::Playing;
+        bg.on_focus_changed(false);
+        assert_eq!(bg.ui_state.phase, AppPhase::Playing);
+
+        let scripted_cfg = AppConfig {
+            scripted_run: true,
+            ..Default::default()
+        };
+        let mut scripted = AimApp::new(scripted_cfg);
+        scripted.on_focus_changed(false);
+        assert_eq!(scripted.ui_state.phase, AppPhase::Playing);
+    }
+
+    #[test]
+    fn countdown_lmb_hold_updates_state_without_firing_click_shots() {
+        let mut app = AimApp::new(AppConfig::default());
+        app.focused = true;
+        app.ui_state.phase = AppPhase::Countdown {
+            remaining_secs: 2.0,
+            total_secs: 3.0,
+            last_beep_sec: Some(2),
+        };
+        app.handle_play_or_countdown_mouse_input(MouseButton::Left, ElementState::Pressed);
+        assert!(app.left_mouse_held);
+        assert_eq!(app.engine.stats().shots, 0);
+
+        app.handle_play_or_countdown_mouse_input(MouseButton::Left, ElementState::Released);
+        assert!(!app.left_mouse_held);
+        assert_eq!(app.engine.stats().shots, 0);
+    }
+
+    #[test]
+    fn replay_playlist_mode_pops_only_current_mode_record_and_restarts_countdown() {
+        let mut app = AimApp::new(AppConfig::default());
+        app.ui_state.set_mode_pack(&[
+            aim_core::scenario::ScenarioKind::Gridshot,
+            aim_core::scenario::ScenarioKind::Flick,
+            aim_core::scenario::ScenarioKind::SmoothPill,
+        ]);
+        app.apply_ui_action(UiAction::StartPlaylist);
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::Gridshot
+        );
+
+        app.ui_state.phase = AppPhase::Playing;
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.phase, AppPhase::RoundComplete);
+        assert_eq!(app.ui_state.playlist_results.len(), 1);
+
+        app.apply_ui_action(UiAction::NextPlaylistMode);
+        assert_eq!(app.ui_state.playlist_index, 1);
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::Flick
+        );
+
+        app.ui_state.phase = AppPhase::Playing;
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.phase, AppPhase::RoundComplete);
+        assert_eq!(app.ui_state.playlist_results.len(), 2);
+
+        app.apply_ui_action(UiAction::ReplayPlaylistMode);
+        assert_eq!(app.ui_state.playlist_index, 1);
+        assert_eq!(app.ui_state.playlist_results.len(), 1);
+        assert_eq!(
+            app.ui_state.playlist_results[0].kind,
+            aim_core::scenario::ScenarioKind::Gridshot
+        );
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::Flick
+        );
+        assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
+    }
+
+    fn simulate_engine_round(app: &mut AimApp) {
+        let origin = default_camera_pos();
+        let is_tracking = app.engine.config().kind.is_tracking();
+        for step in 0..30_u64 {
+            app.engine.tick(0.1);
+            if let Some(target) = app.engine.targets().first() {
+                let dir = (target.center() - origin).normalize_or_zero();
+                let ray = aim_core::hit::Ray { origin, dir };
+                if is_tracking {
+                    app.engine.handle_tracking_sample(&ray, 0.1, true);
+                } else {
+                    app.engine.handle_shot(&ray, (step + 1) * 100_000_000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sens_finder_full_flow_preserves_randomizer_on_apply_and_restores_on_cancel() {
+        let mut cfg = AppConfig::default();
+        cfg.sensitivity.game = GameId::Overwatch;
+        cfg.sensitivity.in_game_sens = 4.0;
+        cfg.sensitivity.sens_x = Some(4.2);
+        cfg.sensitivity.sens_y = Some(3.8);
+        cfg.sensitivity.dpi = 1600.0;
+        cfg.sensitivity.fov_deg = 110.0;
+        cfg.sensitivity.ads.enabled = true;
+        cfg.sensitivity.randomizer.enabled = true;
+        cfg.sensitivity.randomizer.std_dev = 0.15;
+        cfg.scenario.kind = aim_core::scenario::ScenarioKind::Gridshot;
+        cfg.scenario.duration_secs = 45.0;
+
+        let mut app = AimApp::new(cfg);
+        app.ui_state.finder_cfg.round_duration_secs = 10.0;
+
+        app.apply_ui_action(UiAction::OpenSensFinderSetup);
+        assert_eq!(app.ui_state.phase, AppPhase::SensFinderSetup);
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        assert!(app.ui_state.finder_session.is_some());
+        assert_eq!(app.ui_state.saved_normal_duration_secs, Some(45.0));
+        assert!(!app.sens_cfg.randomizer.enabled);
+        assert!(!app.randomizer.config().enabled);
+        assert!((app.randomizer.current_multiplier() - 1.0).abs() < 1e-12);
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::OneWallOneTarget
+        );
+        assert!((app.scenario_cfg.duration_secs - 10.0).abs() < 1e-9);
+
+        // ResetDefaults must be ignored while SensFinder is active
+        app.apply_ui_action(UiAction::ResetDefaults);
+        assert!(app.ui_state.finder_session.is_some());
+        assert!((app.scenario_cfg.duration_secs - 10.0).abs() < 1e-9);
+
+        // Round 1 -> RoundReview -> NextSensFinderTrial (cycles to Microshot)
+        app.ui_state.phase = AppPhase::Playing;
+        simulate_engine_round(&mut app);
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.phase, AppPhase::SensFinderRoundReview);
+
+        app.apply_ui_action(UiAction::NextSensFinderTrial);
+        assert!(!app.randomizer.config().enabled);
+        assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::Microshot
+        );
+
+        // Cancel via BackToMainMenu without applying -> restores baseline sens, randomizer, duration, and mode
+        app.apply_ui_action(UiAction::BackToMainMenu);
+        assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        assert!(app.ui_state.finder_session.is_none());
+        assert!((app.sens_cfg.in_game_sens - 4.0).abs() < 1e-9);
+        assert!(app.sens_cfg.randomizer.enabled);
+        assert!(app.randomizer.config().enabled);
+        assert!((app.scenario_cfg.duration_secs - 45.0).abs() < 1e-9);
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::Gridshot
+        );
+
+        // Second run: complete Phase 1 -> SensFinderPhase1Prompt -> ContinueSensFinderPhase2 -> Phase 2 -> Summary
+        app.apply_ui_action(UiAction::StartSensFinder);
+        for _ in 0..12 {
+            app.ui_state.phase = AppPhase::Playing;
+            simulate_engine_round(&mut app);
+            app.on_interactive_round_finished();
+            if app.ui_state.phase == AppPhase::SensFinderPhase1Prompt {
+                break;
+            }
+            if app.ui_state.phase == AppPhase::SensFinderRoundReview {
+                app.apply_ui_action(UiAction::NextSensFinderTrial);
+            }
+        }
+        assert_eq!(app.ui_state.phase, AppPhase::SensFinderPhase1Prompt);
+        assert!(
+            app.ui_state
+                .finder_session
+                .as_ref()
+                .unwrap()
+                .confidence_pct()
+                >= 90.0
+        );
+
+        app.apply_ui_action(UiAction::ContinueSensFinderPhase2);
+        assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
+        for _ in 0..12 {
+            app.ui_state.phase = AppPhase::Playing;
+            simulate_engine_round(&mut app);
+            app.on_interactive_round_finished();
+            if app.ui_state.phase == AppPhase::SensFinderSummary {
+                break;
+            }
+            if app.ui_state.phase == AppPhase::SensFinderRoundReview {
+                app.apply_ui_action(UiAction::NextSensFinderTrial);
+            }
+        }
+        assert_eq!(app.ui_state.phase, AppPhase::SensFinderSummary);
+        let expected_rec = app
+            .ui_state
+            .finder_session
+            .as_ref()
+            .unwrap()
+            .recommend()
+            .recommended_sens;
+
+        app.apply_ui_action(UiAction::ApplyRecommendedSens);
+        assert!(app.ui_state.finder_applied);
+        assert!((app.sens_cfg.in_game_sens - expected_rec).abs() < 1e-6);
+        assert!(app.sens_cfg.randomizer.enabled);
+        assert!((app.sens_cfg.randomizer.std_dev - 0.15).abs() < 1e-12);
+        assert!(app.randomizer.config().enabled);
+        assert_eq!(app.sens_cfg.game, GameId::Overwatch);
+        assert!((app.sens_cfg.dpi - 1600.0).abs() < 1e-9);
+        assert!((app.sens_cfg.fov_deg - 110.0).abs() < 1e-9);
+        assert!(app.sens_cfg.ads.enabled);
+        assert!(app.sens_cfg.sens_x.is_some());
+        assert!(app.sens_cfg.sens_y.is_some());
+
+        // TestRecommendedSens clears finder_session, restores duration, starts single-mode countdown
+        app.apply_ui_action(UiAction::TestRecommendedSens);
+        assert!(app.ui_state.finder_session.is_none());
+        assert!((app.scenario_cfg.duration_secs - 45.0).abs() < 1e-9);
+        assert!(!app.ui_state.selected_modes.is_empty());
+        assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
+        assert!((app.sens_cfg.in_game_sens - expected_rec).abs() < 1e-6);
+        assert!(app.randomizer.config().enabled);
+    }
+
+    #[test]
+    fn phase1_apply_and_stop_and_back_to_main_menu_preserve_sens_and_randomizer() {
+        let mut cfg = AppConfig::default();
+        cfg.sensitivity.in_game_sens = 1.0;
+        cfg.sensitivity.randomizer.enabled = true;
+        cfg.scenario.kind = aim_core::scenario::ScenarioKind::Flick;
+        cfg.scenario.duration_secs = 60.0;
+
+        let mut app = AimApp::new(cfg);
+        app.apply_ui_action(UiAction::StartSensFinder);
+        for _ in 0..12 {
+            app.ui_state.phase = AppPhase::Playing;
+            simulate_engine_round(&mut app);
+            app.on_interactive_round_finished();
+            if app.ui_state.phase == AppPhase::SensFinderPhase1Prompt {
+                break;
+            }
+            if app.ui_state.phase == AppPhase::SensFinderRoundReview {
+                app.apply_ui_action(UiAction::NextSensFinderTrial);
+            }
+        }
+        assert_eq!(app.ui_state.phase, AppPhase::SensFinderPhase1Prompt);
+        let rec_sens = app
+            .ui_state
+            .finder_session
+            .as_ref()
+            .unwrap()
+            .recommend()
+            .recommended_sens;
+
+        app.apply_ui_action(UiAction::FinishSensFinderPhase1AndApply);
+        assert_eq!(app.ui_state.phase, AppPhase::SensFinderSummary);
+        assert!(app.ui_state.finder_applied);
+        assert!((app.sens_cfg.in_game_sens - rec_sens).abs() < 1e-6);
+        assert!(app.sens_cfg.randomizer.enabled);
+        assert!(app.randomizer.config().enabled);
+
+        app.apply_ui_action(UiAction::BackToMainMenu);
+        assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        assert!(app.ui_state.finder_session.is_none());
+        assert!((app.sens_cfg.in_game_sens - rec_sens).abs() < 1e-6);
+        assert!(app.sens_cfg.randomizer.enabled);
+        assert!(app.randomizer.config().enabled);
+        assert_eq!(
+            app.scenario_cfg.kind,
+            aim_core::scenario::ScenarioKind::Flick
+        );
+        assert!((app.scenario_cfg.duration_secs - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn recent_sessions_populated_on_round_finish_and_arena_depth_varies_by_mode() {
+        let mut app = AimApp::new(AppConfig::default());
+        for i in 0..22 {
+            app.scenario_cfg.kind = if i % 2 == 0 {
+                aim_core::scenario::ScenarioKind::Gridshot
+            } else {
+                aim_core::scenario::ScenarioKind::SmoothPill
+            };
+            app.ui_state.selected_modes = vec![app.scenario_cfg.kind];
+            app.reset_session(None, true);
+            simulate_engine_round(&mut app);
+            app.on_interactive_round_finished();
+        }
+        assert_eq!(app.ui_state.recent_sessions.len(), 20);
+        assert_ne!(
+            aim_core::scenario::ScenarioKind::Gridshot.arena_depth(),
+            aim_core::scenario::ScenarioKind::SmoothPill.arena_depth()
+        );
     }
 }

@@ -393,6 +393,7 @@ pub struct FrameEffects<'a> {
     pub crosshair_override: Option<CrosshairBuilderConfig>,
     pub cosmetics_override: Option<ArenaTargetCosmetics>,
     pub post_processing_fx: Option<bool>,
+    pub arena_bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 #[derive(Debug, Clone, Copy)]

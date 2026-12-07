@@ -54,7 +54,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     let l = normalize(frame.light_dir.xyz);
     let dist = length(in.world_pos - frame.camera_pos.xyz);
-    let grid_fade = 1.0 - smoothstep(9.0, 27.0, dist);
+    let grid_fade = 1.0 - smoothstep(14.0, 56.0, dist);
 
     var albedo = vec3<f32>(0.05, 0.06, 0.08);
 
@@ -109,7 +109,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     // Gentle distance fog toward cool dark slate so room depth reads clearly
     let fog_scale = clamp(frame.arena_sky_tint.w, 0.0, 2.0);
-    let fog_factor = clamp((dist - 4.0) / 28.0, 0.0, 0.35) * fog_scale;
+    let fog_factor = clamp((dist - 6.0) / 48.0, 0.0, 0.35) * fog_scale;
     let fog_color = vec3<f32>(0.028, 0.036, 0.052) * clamp(frame.arena_sky_tint.xyz, vec3<f32>(0.0), vec3<f32>(2.0));
     let linear_rgb = mix(albedo * lighting, fog_color, fog_factor);
     let srgb = pow(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));

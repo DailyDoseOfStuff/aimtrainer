@@ -5,8 +5,9 @@ use std::time::Instant;
 use glam::{Mat4, Vec3, Vec4};
 
 use crate::arena::{
-    ArenaVertex, HumanoidMeshParts, MAX_IMPULSES_PER_FRAME, MAX_PARTICLES, MAX_TARGET_INSTANCES,
-    SphereVertex, build_arena_mesh, build_humanoid_mesh_with_parts, build_uv_sphere,
+    ARENA_BOUNDS_MAX, ARENA_BOUNDS_MIN, ArenaVertex, HumanoidMeshParts, MAX_IMPULSES_PER_FRAME,
+    MAX_PARTICLES, MAX_TARGET_INSTANCES, SphereVertex, build_arena_mesh,
+    build_arena_mesh_with_bounds, build_humanoid_mesh_with_parts, build_uv_sphere,
 };
 use crate::config::{
     ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, CrosshairStyle, FrameEffects,
@@ -169,6 +170,7 @@ struct SceneCore {
     arena_vb: wgpu::Buffer,
     arena_ib: wgpu::Buffer,
     arena_index_count: u32,
+    current_arena_bounds: ([f32; 3], [f32; 3]),
     sphere_vb: wgpu::Buffer,
     sphere_ib: wgpu::Buffer,
     sphere_index_count: u32,
@@ -210,7 +212,7 @@ impl SceneCore {
             let vb = create_buffer_init(
                 device,
                 "arena_vb",
-                wgpu::BufferUsages::VERTEX,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 bytemuck::cast_slice(&arena_verts),
             );
             let ib = create_buffer_init(
@@ -944,6 +946,7 @@ impl SceneCore {
             arena_vb,
             arena_ib,
             arena_index_count,
+            current_arena_bounds: (ARENA_BOUNDS_MIN, ARENA_BOUNDS_MAX),
             sphere_vb,
             sphere_ib,
             sphere_index_count,
@@ -1034,7 +1037,7 @@ impl SceneCore {
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_frame(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
@@ -1046,10 +1049,21 @@ impl SceneCore {
         impulses: &[HitEffectEvent],
         crosshair_override: Option<CrosshairBuilderConfig>,
         cosmetics: &ArenaTargetCosmetics,
+        arena_bounds: Option<([f32; 3], [f32; 3])>,
         dt_secs: f32,
         elapsed_secs: f32,
         frame_index: u32,
     ) -> (u32, u32, u32) {
+        if let Some((min, max)) = arena_bounds {
+            let valid = min.iter().all(|v| v.is_finite())
+                && max.iter().all(|v| v.is_finite())
+                && (0..3).all(|i| min[i] + 1.0 < max[i]);
+            if valid && (min, max) != self.current_arena_bounds {
+                let (arena_verts, _) = build_arena_mesh_with_bounds(min, max);
+                queue.write_buffer(&self.arena_vb, 0, bytemuck::cast_slice(&arena_verts));
+                self.current_arena_bounds = (min, max);
+            }
+        }
         let camera_pos = extract_camera_pos(snapshot.view_proj);
         let light_dir = Vec3::new(0.35, 0.85, 0.40).normalize();
         let sanitize_f = |v: f32, default: f32| if v.is_finite() { v } else { default };
@@ -1705,6 +1719,7 @@ impl Renderer {
             &merged_impulses[..total_impulses],
             active_crosshair,
             &active_cosmetics,
+            effects.arena_bounds,
             dt_secs,
             self.elapsed_secs,
             frame_index,
@@ -1838,7 +1853,7 @@ impl Renderer {
             })
             .await?;
 
-        let core = SceneCore::new(&device, OFFSCREEN_FORMAT);
+        let mut core = SceneCore::new(&device, OFFSCREEN_FORMAT);
 
         let color_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen_color"),
@@ -1907,6 +1922,7 @@ impl Renderer {
                 step.effects.impulses,
                 step.effects.crosshair_override,
                 &cosmetics,
+                step.effects.arena_bounds,
                 dt,
                 elapsed_secs,
                 frame_idx as u32,
@@ -3132,6 +3148,94 @@ mod tests {
             assert!(
                 max_hb_luma > 70,
                 "expected visible healthbar above humanoid at ({hb_x},{hb_y}), got {hb_px:?} (max_luma={max_hb_luma})"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_dynamic_arena_bounds_and_deep_targets_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let target_26 = [TargetRenderInstance {
+            center_radius: [0.0, 1.6, -26.0, 0.9],
+            color_flash: [0.95, 0.20, 0.20, 0.0],
+        }];
+        let target_32 = [TargetRenderInstance {
+            center_radius: [0.0, 1.6, -32.0, 1.0],
+            color_flash: [0.20, 0.85, 0.35, 0.0],
+        }];
+
+        let snap_26 = RenderSnapshot {
+            view_proj,
+            targets: &target_26,
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let snap_32 = RenderSnapshot {
+            view_proj,
+            targets: &target_32,
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+
+        let deep_bounds = ([-14.0, 0.0, -36.0], [14.0, 10.0, 6.0]);
+        let invalid_bounds = ([-14.0, 0.0, -10.0], [14.0, 0.5, 6.0]);
+
+        let steps = [
+            // Frame 0: default [-8,0,-13]->[8,7,6] occludes z=-26 target behind target wall at z=-13
+            OffscreenEffectStep {
+                snapshot: snap_26,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    ..Default::default()
+                },
+            },
+            // Frame 1: deep bounds [-14,0,-36]->[14,10,6] reveal target at z=-26.0
+            OffscreenEffectStep {
+                snapshot: snap_26,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    arena_bounds: Some(deep_bounds),
+                    ..Default::default()
+                },
+            },
+            // Frame 2: unchanged deep bounds + invalid bounds check ignored + target at z=-32.0
+            OffscreenEffectStep {
+                snapshot: snap_32,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    arena_bounds: Some(invalid_bounds),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &steps, force_warp)
+                    .expect("dynamic arena bounds offscreen render should succeed");
+            assert_eq!(report.frames.len(), 3);
+
+            let occluded_px = pixel_at(&report.frames[0], width, 160, 120);
+            let deep_26_px = pixel_at(&report.frames[1], width, 160, 120);
+            let deep_32_px = pixel_at(&report.frames[2], width, 160, 120);
+
+            assert!(
+                occluded_px[0] < 100,
+                "default -13m wall should occlude z=-26 target, got {occluded_px:?} (warp={force_warp})"
+            );
+            assert!(
+                deep_26_px[0] > 160 && deep_26_px[0] > deep_26_px[1] + 50,
+                "deep bounds should reveal red target at z=-26.0, got {deep_26_px:?} (warp={force_warp})"
+            );
+            assert!(
+                deep_32_px[1] > 140 && deep_32_px[1] > deep_32_px[0] + 40,
+                "deep bounds should reveal green target at z=-32.0, got {deep_32_px:?} (warp={force_warp})"
             );
         }
     }

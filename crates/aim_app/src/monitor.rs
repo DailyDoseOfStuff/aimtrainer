@@ -1458,8 +1458,8 @@ mod tests {
             (MonitorPreference::Auto, true),
             (MonitorPreference::Named("CMN153C".to_string()), true),
         ] {
-            let plan = resolve_target_monitor(&monitors, &pref, bg, 1280, 720)
-                .unwrap_or_else(|err| {
+            let plan =
+                resolve_target_monitor(&monitors, &pref, bg, 1280, 720).unwrap_or_else(|err| {
                     panic!(
                         "single-display non-Dell internal laptop should resolve for {pref:?}: {err}"
                     )

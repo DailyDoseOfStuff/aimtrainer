@@ -18,6 +18,8 @@ pub enum AudioCueKind {
     Kill = 3,
     Spawn = 4,
     Miss = 5,
+    CountdownTick = 6,
+    CountdownGo = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -259,7 +261,10 @@ fn spawn_voice_for_cue(voices: &mut [SynthVoice; 8], kind: u16, pitch: f32, samp
         2 => (1480.0 * pitch, 0.28, 0.9994), // Headshot: bright dink
         3 => (740.0 * pitch, 0.24, 0.9991),  // Kill: resonant chime
         4 => (520.0, 0.12, 0.9988),          // Spawn: soft low blip
-        _ => (260.0, 0.10, 0.9984),          // Miss: muted click
+        5 => (260.0, 0.10, 0.9984),          // Miss: muted click
+        6 => (620.0, 0.18, 0.9990),          // CountdownTick: crisp beat
+        7 => (1240.0, 0.26, 0.9994),         // CountdownGo: bright start chime
+        _ => (260.0, 0.10, 0.9984),
     };
     let slot = voices.iter().position(|v| v.amp < 0.002).unwrap_or(0);
     voices[slot] = SynthVoice {

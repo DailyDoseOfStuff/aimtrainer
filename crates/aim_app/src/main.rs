@@ -1,8 +1,10 @@
 mod app;
 mod audio;
 mod config;
+mod menu;
 mod monitor;
 mod scripted;
+mod theme;
 
 use crate::config::{CliMode, help_text, parse_and_load};
 use aim_core::camera::{Camera, focal_length_zoom_scale};

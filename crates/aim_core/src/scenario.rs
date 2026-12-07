@@ -51,11 +51,44 @@ const SIXSHOT_RADIUS: f64 = 0.12;
 const SPIDERSHOT_RADIUS: f64 = 0.28;
 const ONE_WALL_ONE_TARGET_RADIUS: f64 = 0.24;
 const CONTROLSTRAFES_RADIUS: f64 = 0.65;
-const SMOOTH_PILL_RADIUS: f64 = 0.34;
+const SMOOTH_PILL_RADIUS: f64 = 0.52;
 const MULTICLICK_RADIUS: f64 = 0.62;
 const TARGET_SWITCH_RADIUS: f64 = 0.28;
+const MOTIONSHOT_RADIUS: f64 = 0.30;
+const STRAFETRACK_RADIUS: f64 = 0.34;
+const SPHERETRACK_RADIUS: f64 = 0.30;
+const SPEEDTRACK_RADIUS: f64 = 0.32;
+const SWITCHTRACK_RADIUS: f64 = 0.24;
+const HEADSHOT_RADIUS: f64 = 0.55;
+const BLINKSHOT_RADIUS: f64 = 0.30;
 
 const DEFAULT_EYE_ORIGIN: DVec3 = DVec3::new(0.0, 1.6, 0.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScenarioCategory {
+    Flick,
+    Track,
+    Switch,
+}
+
+impl ScenarioCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flick => "Flick",
+            Self::Track => "Track",
+            Self::Switch => "Switch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArenaDepthConfig {
+    pub arena_bounds_min: [f32; 3],
+    pub arena_bounds_max: [f32; 3],
+    pub nominal_distance_m: f64,
+    pub depth_range_m: [f64; 2],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,13 +104,20 @@ pub enum ScenarioKind {
     SmoothPill,
     Multiclick,
     TargetSwitch,
+    Motionshot,
+    Strafetrack,
+    Spheretrack,
+    Speedtrack,
+    Switchtrack,
+    Headshot,
+    Blinkshot,
 }
 
 impl ScenarioKind {
     pub const BASELINE_ALL: [Self; 4] =
         [Self::Gridshot, Self::Flick, Self::Microshot, Self::Tracking];
 
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 18] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -89,6 +129,13 @@ impl ScenarioKind {
         Self::SmoothPill,
         Self::Multiclick,
         Self::TargetSwitch,
+        Self::Motionshot,
+        Self::Strafetrack,
+        Self::Spheretrack,
+        Self::Speedtrack,
+        Self::Switchtrack,
+        Self::Headshot,
+        Self::Blinkshot,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -104,13 +151,187 @@ impl ScenarioKind {
             Self::SmoothPill => "smooth_pill",
             Self::Multiclick => "multiclick",
             Self::TargetSwitch => "target_switch",
+            Self::Motionshot => "motionshot",
+            Self::Strafetrack => "strafetrack",
+            Self::Spheretrack => "spheretrack",
+            Self::Speedtrack => "speedtrack",
+            Self::Switchtrack => "switchtrack",
+            Self::Headshot => "headshot",
+            Self::Blinkshot => "blinkshot",
+        }
+    }
+
+    pub fn category(self) -> ScenarioCategory {
+        match self {
+            Self::Gridshot
+            | Self::Flick
+            | Self::Microshot
+            | Self::Sixshot
+            | Self::Spidershot
+            | Self::OneWallOneTarget
+            | Self::Motionshot
+            | Self::Headshot
+            | Self::Blinkshot => ScenarioCategory::Flick,
+            Self::Tracking
+            | Self::Controlstrafes
+            | Self::SmoothPill
+            | Self::Strafetrack
+            | Self::Spheretrack
+            | Self::Speedtrack => ScenarioCategory::Track,
+            Self::Multiclick | Self::TargetSwitch | Self::Switchtrack => ScenarioCategory::Switch,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Gridshot => "Gridshot",
+            Self::Flick => "Flick",
+            Self::Microshot => "Microshot",
+            Self::Tracking => "Tracking",
+            Self::Sixshot => "Sixshot",
+            Self::Spidershot => "Spidershot",
+            Self::OneWallOneTarget => "1w1t Moving",
+            Self::Controlstrafes => "Controlstrafes",
+            Self::SmoothPill => "Smooth Pill",
+            Self::Multiclick => "Multiclick",
+            Self::TargetSwitch => "Target Switch",
+            Self::Motionshot => "Motionshot",
+            Self::Strafetrack => "Strafetrack",
+            Self::Spheretrack => "Spheretrack",
+            Self::Speedtrack => "Speedtrack",
+            Self::Switchtrack => "Switchtrack",
+            Self::Headshot => "Headshot",
+            Self::Blinkshot => "Blinkshot",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Gridshot => "3x3 grid speed clicking with instant respawn",
+            Self::Flick => "Center anchor alternating with wide peripheral flicks",
+            Self::Microshot => "Tight cluster micro-flicks for fine adjustment",
+            Self::Tracking => "Continuous lateral strafe tracking with time-weighted scoring",
+            Self::Sixshot => "6 tiny precision targets across a far 20.5m wall",
+            Self::Spidershot => "Center reset at 12m alternating with fast radial flicks",
+            Self::OneWallOneTarget => "Single moving strafer at 12.5m with 2.2s lifetime",
+            Self::Controlstrafes => "Humanoid strafer with 2x headshot tracking bonus",
+            Self::SmoothPill => "Far 32m elliptical orbit for smooth continuous control",
+            Self::Multiclick => "4-HP strafing humanoid with multi-hit & 2x headshots",
+            Self::TargetSwitch => "4 multi-HP static targets across a deep 18m volume",
+            Self::Motionshot => "Single moving click-timing target in bounded 3D space",
+            Self::Strafetrack => "High-cadence reactive 3D strafe tracking at 14m",
+            Self::Spheretrack => "Organic 3D continuous path tracking at 16m",
+            Self::Speedtrack => "Close-range 8m high-velocity reactive tracking",
+            Self::Switchtrack => "3 moving 3-HP targets across a deep 22m volume",
+            Self::Headshot => "2 tactical humanoid targets at 15.8m with 2x headshots",
+            Self::Blinkshot => "Deep 26m 3D random-path chaining with 2.6s lifetime",
+        }
+    }
+
+    pub fn arena_depth(self) -> ArenaDepthConfig {
+        match self {
+            Self::Gridshot | Self::Flick => ArenaDepthConfig {
+                arena_bounds_min: [-8.0, 0.0, -13.0],
+                arena_bounds_max: [8.0, 7.0, 6.0],
+                nominal_distance_m: 10.0,
+                depth_range_m: [-10.0, -10.0],
+            },
+            Self::Microshot => ArenaDepthConfig {
+                arena_bounds_min: [-8.0, 0.0, -14.0],
+                arena_bounds_max: [8.0, 7.0, 6.0],
+                nominal_distance_m: 11.0,
+                depth_range_m: [-11.0, -11.0],
+            },
+            Self::Tracking | Self::Controlstrafes => ArenaDepthConfig {
+                arena_bounds_min: [-8.0, 0.0, -14.0],
+                arena_bounds_max: [8.0, 7.0, 6.0],
+                nominal_distance_m: 10.5,
+                depth_range_m: [-10.5, -10.5],
+            },
+            Self::Sixshot => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -24.0],
+                arena_bounds_max: [10.0, 8.0, 6.0],
+                nominal_distance_m: 20.5,
+                depth_range_m: [-20.5, -20.5],
+            },
+            Self::Spidershot | Self::Multiclick => ArenaDepthConfig {
+                arena_bounds_min: [-9.0, 0.0, -16.0],
+                arena_bounds_max: [9.0, 7.0, 6.0],
+                nominal_distance_m: 12.0,
+                depth_range_m: [-12.0, -12.0],
+            },
+            Self::OneWallOneTarget => ArenaDepthConfig {
+                arena_bounds_min: [-9.0, 0.0, -16.0],
+                arena_bounds_max: [9.0, 7.0, 6.0],
+                nominal_distance_m: 12.5,
+                depth_range_m: [-12.5, -12.5],
+            },
+            Self::SmoothPill => ArenaDepthConfig {
+                arena_bounds_min: [-14.0, 0.0, -36.0],
+                arena_bounds_max: [14.0, 10.0, 6.0],
+                nominal_distance_m: 32.0,
+                depth_range_m: [-32.0, -32.0],
+            },
+            Self::TargetSwitch => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -23.0],
+                arena_bounds_max: [10.0, 8.0, 6.0],
+                nominal_distance_m: 18.0,
+                depth_range_m: [-20.0, -16.0],
+            },
+            Self::Motionshot => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -20.0],
+                arena_bounds_max: [10.0, 8.0, 6.0],
+                nominal_distance_m: 14.0,
+                depth_range_m: [-16.5, -11.5],
+            },
+            Self::Strafetrack => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -19.0],
+                arena_bounds_max: [10.0, 8.0, 6.0],
+                nominal_distance_m: 14.0,
+                depth_range_m: [-16.0, -12.0],
+            },
+            Self::Spheretrack => ArenaDepthConfig {
+                arena_bounds_min: [-11.0, 0.0, -23.0],
+                arena_bounds_max: [11.0, 9.0, 6.0],
+                nominal_distance_m: 16.0,
+                depth_range_m: [-19.5, -12.5],
+            },
+            Self::Speedtrack => ArenaDepthConfig {
+                arena_bounds_min: [-8.0, 0.0, -12.0],
+                arena_bounds_max: [8.0, 7.0, 6.0],
+                nominal_distance_m: 8.0,
+                depth_range_m: [-9.5, -6.5],
+            },
+            Self::Switchtrack => ArenaDepthConfig {
+                arena_bounds_min: [-12.0, 0.0, -28.0],
+                arena_bounds_max: [12.0, 9.0, 6.0],
+                nominal_distance_m: 22.0,
+                depth_range_m: [-25.0, -19.0],
+            },
+            Self::Headshot => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -20.0],
+                arena_bounds_max: [10.0, 8.0, 6.0],
+                nominal_distance_m: 15.8,
+                depth_range_m: [-17.0, -14.5],
+            },
+            Self::Blinkshot => ArenaDepthConfig {
+                arena_bounds_min: [-14.0, 0.0, -35.0],
+                arena_bounds_max: [14.0, 10.0, 6.0],
+                nominal_distance_m: 26.0,
+                depth_range_m: [-31.0, -21.0],
+            },
         }
     }
 
     pub fn is_tracking(self) -> bool {
         matches!(
             self,
-            Self::Tracking | Self::SmoothPill | Self::Controlstrafes
+            Self::Tracking
+                | Self::SmoothPill
+                | Self::Controlstrafes
+                | Self::Strafetrack
+                | Self::Spheretrack
+                | Self::Speedtrack
         )
     }
 
@@ -213,9 +434,9 @@ impl ScenarioKind {
             Self::Sixshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-2.8, 0.6, -11.0),
-                    max: DVec3::new(2.8, 3.0, -11.0),
-                    min_separation: 0.50,
+                    min: DVec3::new(-6.5, 0.9, -20.5),
+                    max: DVec3::new(6.5, 5.2, -20.5),
+                    min_separation: 0.70,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
                 lifetime: LifetimePolicy {
@@ -234,11 +455,11 @@ impl ScenarioKind {
             Self::Spidershot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::AlternatingAnchor {
-                    anchor: FLICK_ANCHOR,
-                    min_dist: 1.6,
-                    max_dist: 3.6,
-                    bounds_x: [-3.6, 3.6],
-                    bounds_y: [0.65, 3.3],
+                    anchor: DVec3::new(0.0, 1.6, -12.0),
+                    min_dist: 1.8,
+                    max_dist: 4.0,
+                    bounds_x: [-4.2, 4.2],
+                    bounds_y: [0.7, 3.6],
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
                 lifetime: LifetimePolicy {
@@ -257,8 +478,8 @@ impl ScenarioKind {
             Self::OneWallOneTarget => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-2.8, 0.9, -10.5),
-                    max: DVec3::new(2.8, 2.5, -10.5),
+                    min: DVec3::new(-2.8, 0.9, -12.5),
+                    max: DVec3::new(2.8, 2.5, -12.5),
                     min_separation: 0.60,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -271,8 +492,8 @@ impl ScenarioKind {
                     interval_range: [0.45, 1.1],
                     dampener: 0.85,
                     reverse_on_hit: false,
-                    bounds_min: DVec3::new(-3.2, 0.8, -10.5),
-                    bounds_max: DVec3::new(3.2, 2.6, -10.5),
+                    bounds_min: DVec3::new(-3.2, 0.8, -12.5),
+                    bounds_max: DVec3::new(3.2, 2.6, -12.5),
                 },
                 target_count: 1,
                 target_radius: ONE_WALL_ONE_TARGET_RADIUS,
@@ -312,7 +533,7 @@ impl ScenarioKind {
             Self::SmoothPill => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::FixedPoint {
-                    pos: DVec3::new(0.0, 1.6, -10.5),
+                    pos: DVec3::new(0.0, 2.4, -32.0),
                     radius: SMOOTH_PILL_RADIUS,
                 },
                 respawn: RespawnPolicy::Persistent,
@@ -321,9 +542,9 @@ impl ScenarioKind {
                     despawn_penalty: 0,
                 },
                 motion: MotionProfile::CircleTrack {
-                    center: DVec3::new(0.0, 1.6, -10.5),
-                    radius_x: 2.8,
-                    radius_y: 0.7,
+                    center: DVec3::new(0.0, 2.4, -32.0),
+                    radius_x: 5.5,
+                    radius_y: 1.4,
                     angular_speed: 1.6,
                 },
                 target_count: 1,
@@ -337,8 +558,8 @@ impl ScenarioKind {
             Self::Multiclick => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 1.0 },
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-2.2, 1.15, -10.5),
-                    max: DVec3::new(2.2, 1.75, -10.5),
+                    min: DVec3::new(-2.2, 1.15, -12.0),
+                    max: DVec3::new(2.2, 1.75, -12.0),
                     min_separation: 0.80,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -351,8 +572,8 @@ impl ScenarioKind {
                     interval_range: [0.4, 1.0],
                     dampener: 0.90,
                     reverse_on_hit: true,
-                    bounds_min: DVec3::new(-3.0, 1.1, -10.5),
-                    bounds_max: DVec3::new(3.0, 1.85, -10.5),
+                    bounds_min: DVec3::new(-3.0, 1.1, -12.0),
+                    bounds_max: DVec3::new(3.0, 1.85, -12.0),
                 },
                 target_count: 1,
                 target_radius: MULTICLICK_RADIUS,
@@ -365,9 +586,9 @@ impl ScenarioKind {
             Self::TargetSwitch => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-3.4, 0.75, -11.5),
-                    max: DVec3::new(3.4, 2.75, -9.5),
-                    min_separation: 0.65,
+                    min: DVec3::new(-4.8, 0.85, -20.0),
+                    max: DVec3::new(4.8, 3.6, -16.0),
+                    min_separation: 0.80,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
                 lifetime: LifetimePolicy {
@@ -381,6 +602,193 @@ impl ScenarioKind {
                 score_hit: 40,
                 score_kill: 150,
                 score_miss: 20,
+                headshot_multiplier: 1.0,
+            },
+            Self::Motionshot => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-4.2, 0.9, -16.5),
+                    max: DVec3::new(4.2, 3.2, -11.5),
+                    min_separation: 0.60,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::RandomPath {
+                    speed_range: [2.0, 3.8],
+                    turn_interval_range: [0.5, 1.2],
+                    steering_rate: 6.0,
+                    bounds_min: DVec3::new(-4.2, 0.9, -16.5),
+                    bounds_max: DVec3::new(4.2, 3.2, -11.5),
+                },
+                target_count: 1,
+                target_radius: MOTIONSHOT_RADIUS,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 150,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+            },
+            Self::Strafetrack => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.6, -14.0),
+                    radius: STRAFETRACK_RADIUS,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::RandomPath {
+                    speed_range: [3.2, 5.8],
+                    turn_interval_range: [0.35, 0.95],
+                    steering_rate: 8.5,
+                    bounds_min: DVec3::new(-4.4, 1.0, -16.0),
+                    bounds_max: DVec3::new(4.4, 2.8, -12.0),
+                },
+                target_count: 1,
+                target_radius: STRAFETRACK_RADIUS,
+                max_hp: 1,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
+            Self::Spheretrack => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.8, -16.0),
+                    radius: SPHERETRACK_RADIUS,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::RandomPath {
+                    speed_range: [2.4, 4.4],
+                    turn_interval_range: [0.55, 1.35],
+                    steering_rate: 6.5,
+                    bounds_min: DVec3::new(-4.6, 0.9, -19.5),
+                    bounds_max: DVec3::new(4.6, 3.5, -12.5),
+                },
+                target_count: 1,
+                target_radius: SPHERETRACK_RADIUS,
+                max_hp: 1,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
+            Self::Speedtrack => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.6, -8.0),
+                    radius: SPEEDTRACK_RADIUS,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::RandomPath {
+                    speed_range: [4.2, 7.2],
+                    turn_interval_range: [0.25, 0.75],
+                    steering_rate: 10.0,
+                    bounds_min: DVec3::new(-3.4, 0.85, -9.5),
+                    bounds_max: DVec3::new(3.4, 2.6, -6.5),
+                },
+                target_count: 1,
+                target_radius: SPEEDTRACK_RADIUS,
+                max_hp: 1,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
+            Self::Switchtrack => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-5.5, 1.0, -25.0),
+                    max: DVec3::new(5.5, 3.6, -19.0),
+                    min_separation: 0.85,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::RandomPath {
+                    speed_range: [2.2, 4.0],
+                    turn_interval_range: [0.5, 1.25],
+                    steering_rate: 6.5,
+                    bounds_min: DVec3::new(-5.5, 1.0, -25.0),
+                    bounds_max: DVec3::new(5.5, 3.6, -19.0),
+                },
+                target_count: 3,
+                target_radius: SWITCHTRACK_RADIUS,
+                max_hp: 3,
+                score_hit: 40,
+                score_kill: 150,
+                score_miss: 20,
+                headshot_multiplier: 1.0,
+            },
+            Self::Headshot => ScenarioRules {
+                archetype: BotArchetype::Headshot { head_scale: 0.85 },
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-4.0, 1.2, -17.0),
+                    max: DVec3::new(4.0, 2.6, -14.5),
+                    min_separation: 1.1,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [0.9, 1.8],
+                    interval_range: [0.35, 0.95],
+                    dampener: 0.85,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-4.2, 1.2, -17.0),
+                    bounds_max: DVec3::new(4.2, 2.6, -14.5),
+                },
+                target_count: 2,
+                target_radius: HEADSHOT_RADIUS,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 25,
+                headshot_multiplier: 2.0,
+            },
+            Self::Blinkshot => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-6.0, 1.0, -31.0),
+                    max: DVec3::new(6.0, 4.2, -21.0),
+                    min_separation: 0.90,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: Some(2.6),
+                    despawn_penalty: 50,
+                },
+                motion: MotionProfile::RandomPath {
+                    speed_range: [3.0, 5.2],
+                    turn_interval_range: [0.45, 1.1],
+                    steering_rate: 7.5,
+                    bounds_min: DVec3::new(-6.0, 1.0, -31.0),
+                    bounds_max: DVec3::new(6.0, 4.2, -21.0),
+                },
+                target_count: 1,
+                target_radius: BLINKSHOT_RADIUS,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 160,
+                score_miss: 25,
                 headshot_multiplier: 1.0,
             },
         }
@@ -409,6 +817,13 @@ impl FromStr for ScenarioKind {
             "smooth_pill" | "smooth-pill" | "circle_track" | "circle-track" => Ok(Self::SmoothPill),
             "multiclick" | "hs_strafe_multiclick" | "hs-strafe-multiclick" => Ok(Self::Multiclick),
             "target_switch" | "target-switch" | "dot_ts" | "static_ts" => Ok(Self::TargetSwitch),
+            "motionshot" => Ok(Self::Motionshot),
+            "strafetrack" | "strafe_track" | "strafe-track" => Ok(Self::Strafetrack),
+            "spheretrack" | "sphere_track" | "sphere-track" => Ok(Self::Spheretrack),
+            "speedtrack" | "speed_track" | "speed-track" => Ok(Self::Speedtrack),
+            "switchtrack" | "switch_track" | "switch-track" => Ok(Self::Switchtrack),
+            "headshot" | "headshot_precision" | "headshot-precision" => Ok(Self::Headshot),
+            "blinkshot" | "pulseshot" => Ok(Self::Blinkshot),
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -518,6 +933,13 @@ pub enum MotionProfile {
         radius_x: f64,
         radius_y: f64,
         angular_speed: f64,
+    },
+    RandomPath {
+        speed_range: [f64; 2],
+        turn_interval_range: [f64; 2],
+        steering_rate: f64,
+        bounds_min: DVec3,
+        bounds_max: DVec3,
     },
 }
 
@@ -766,6 +1188,7 @@ pub struct ScorecardMetrics {
 struct TargetMotionState {
     vel: DVec3,
     target_vel: DVec3,
+    waypoint: DVec3,
     reversal_timer: f64,
     phase_rad: f64,
     orbit_dir: f64,
@@ -778,6 +1201,7 @@ impl Default for TargetMotionState {
         Self {
             vel: DVec3::ZERO,
             target_vel: DVec3::ZERO,
+            waypoint: DVec3::ZERO,
             reversal_timer: 0.0,
             phase_rad: 0.0,
             orbit_dir: 1.0,
@@ -1454,12 +1878,16 @@ impl ScenarioEngine {
                 let rules = kind.rules();
                 let count = rules.target_count.min(MAX_SCENARIO_TARGETS);
                 for slot_idx in 0..count {
-                    let is_anchor = matches!(rules.spawner, SpawnerKind::AlternatingAnchor { .. })
-                        && slot_idx == 0;
-                    let pos = if is_anchor {
-                        FLICK_ANCHOR
+                    let (pos, is_anchor) = if let SpawnerKind::AlternatingAnchor { anchor, .. } =
+                        rules.spawner
+                        && slot_idx == 0
+                    {
+                        (anchor, true)
                     } else {
-                        self.sample_area_pos(rules.spawner, rules.target_radius, None, None)
+                        (
+                            self.sample_area_pos(rules.spawner, rules.target_radius, None, None),
+                            false,
+                        )
                     };
                     let id = self.alloc_target_id();
                     let yaw = face_origin_yaw(pos, DEFAULT_EYE_ORIGIN);
@@ -1564,6 +1992,22 @@ impl ScenarioEngine {
                         radius,
                     };
                 }
+            }
+            MotionProfile::RandomPath {
+                speed_range,
+                turn_interval_range,
+                bounds_min,
+                bounds_max,
+                ..
+            } => {
+                let center = target.center();
+                st.waypoint = sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
+                let spd = self.rng.random_range(speed_range[0]..=speed_range[1]);
+                st.target_vel = (st.waypoint - center).normalize_or_zero() * spd;
+                st.vel = st.target_vel * 0.5;
+                st.reversal_timer = self
+                    .rng
+                    .random_range(turn_interval_range[0]..=turn_interval_range[1]);
             }
         }
         if slot_idx < MAX_SCENARIO_TARGETS {
@@ -2224,6 +2668,53 @@ impl ScenarioEngine {
                         0.0,
                     );
                 }
+                MotionProfile::RandomPath {
+                    speed_range,
+                    turn_interval_range,
+                    steering_rate,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    st.reversal_timer -= effective_dt;
+                    let spd = if st.reversal_timer <= 0.0 || (st.waypoint - center).length() <= 0.35
+                    {
+                        st.waypoint =
+                            sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
+                        st.reversal_timer = self
+                            .rng
+                            .random_range(turn_interval_range[0]..=turn_interval_range[1]);
+                        self.rng.random_range(speed_range[0]..=speed_range[1])
+                    } else {
+                        let cur = st.target_vel.length();
+                        if cur > 1e-6 {
+                            cur.clamp(speed_range[0], speed_range[1])
+                        } else {
+                            self.rng.random_range(speed_range[0]..=speed_range[1])
+                        }
+                    };
+                    st.target_vel = (st.waypoint - center).normalize_or_zero() * spd;
+                    let alpha = (steering_rate * effective_dt).clamp(0.0, 1.0);
+                    st.vel = st.vel.lerp(st.target_vel, alpha);
+                    center += st.vel * effective_dt;
+
+                    for axis in 0..3 {
+                        if center[axis] <= bounds_min[axis] {
+                            center[axis] = bounds_min[axis];
+                            st.vel[axis] = st.vel[axis].abs();
+                            st.target_vel[axis] = st.target_vel[axis].abs();
+                            st.waypoint[axis] = (bounds_min[axis]
+                                + (st.waypoint[axis] - bounds_min[axis]).abs())
+                            .clamp(bounds_min[axis], bounds_max[axis]);
+                        } else if center[axis] >= bounds_max[axis] {
+                            center[axis] = bounds_max[axis];
+                            st.vel[axis] = -st.vel[axis].abs();
+                            st.target_vel[axis] = -st.target_vel[axis].abs();
+                            st.waypoint[axis] = (bounds_max[axis]
+                                - (bounds_max[axis] - st.waypoint[axis]).abs())
+                            .clamp(bounds_min[axis], bounds_max[axis]);
+                        }
+                    }
+                }
             }
 
             self.targets[idx].collider = Collider::Sphere { center, radius };
@@ -2324,6 +2815,45 @@ impl ScenarioEngine {
 
 fn sanitize_finite(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
+}
+
+fn sample_box_point(rng: &mut SmallRng, bounds_min: DVec3, bounds_max: DVec3) -> DVec3 {
+    let mut p = DVec3::ZERO;
+    for axis in 0..3 {
+        let lo = bounds_min[axis];
+        let hi = bounds_max[axis];
+        p[axis] = if hi - lo > 1e-6 {
+            rng.random_range(lo..=hi)
+        } else {
+            lo
+        };
+    }
+    p
+}
+
+fn sample_random_waypoint(
+    rng: &mut SmallRng,
+    center: DVec3,
+    bounds_min: DVec3,
+    bounds_max: DVec3,
+) -> DVec3 {
+    let mut best = sample_box_point(rng, bounds_min, bounds_max);
+    let mut best_dist = (best - center).length();
+    if best_dist >= 0.5 {
+        return best;
+    }
+    for _ in 0..7 {
+        let cand = sample_box_point(rng, bounds_min, bounds_max);
+        let dist = (cand - center).length();
+        if dist >= 0.5 {
+            return cand;
+        }
+        if dist > best_dist {
+            best = cand;
+            best_dist = dist;
+        }
+    }
+    best
 }
 
 fn face_origin_yaw(pos: DVec3, origin: DVec3) -> f32 {
@@ -2957,5 +3487,516 @@ mod tests {
                 assert!(jumper_airborne, "Jumper never jumped above floor_y");
             }
         }
+    }
+
+    #[test]
+    fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
+        assert_eq!(ScenarioKind::ALL.len(), 18);
+
+        struct ParityRow {
+            kind: ScenarioKind,
+            slug: &'static str,
+            cat: ScenarioCategory,
+            count: usize,
+            radius: f64,
+            dist: f64,
+            depth_range: [f64; 2],
+            amin: [f32; 3],
+            amax: [f32; 3],
+            hp: u32,
+            tracking: bool,
+        }
+        let r = |kind, slug, cat, count, radius, dist, depth_range, amin, amax, hp, tracking| {
+            ParityRow {
+                kind,
+                slug,
+                cat,
+                count,
+                radius,
+                dist,
+                depth_range,
+                amin,
+                amax,
+                hp,
+                tracking,
+            }
+        };
+        let expected = [
+            r(
+                ScenarioKind::Gridshot,
+                "gridshot",
+                ScenarioCategory::Flick,
+                3,
+                0.38,
+                10.0,
+                [-10.0, -10.0],
+                [-8.0, 0.0, -13.0],
+                [8.0, 7.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Flick,
+                "flick",
+                ScenarioCategory::Flick,
+                1,
+                0.35,
+                10.0,
+                [-10.0, -10.0],
+                [-8.0, 0.0, -13.0],
+                [8.0, 7.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Microshot,
+                "microshot",
+                ScenarioCategory::Flick,
+                1,
+                0.16,
+                11.0,
+                [-11.0, -11.0],
+                [-8.0, 0.0, -14.0],
+                [8.0, 7.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Tracking,
+                "tracking",
+                ScenarioCategory::Track,
+                1,
+                0.40,
+                10.5,
+                [-10.5, -10.5],
+                [-8.0, 0.0, -14.0],
+                [8.0, 7.0, 6.0],
+                1,
+                true,
+            ),
+            r(
+                ScenarioKind::Sixshot,
+                "sixshot",
+                ScenarioCategory::Flick,
+                6,
+                0.12,
+                20.5,
+                [-20.5, -20.5],
+                [-10.0, 0.0, -24.0],
+                [10.0, 8.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Spidershot,
+                "spidershot",
+                ScenarioCategory::Flick,
+                1,
+                0.28,
+                12.0,
+                [-12.0, -12.0],
+                [-9.0, 0.0, -16.0],
+                [9.0, 7.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::OneWallOneTarget,
+                "1w1t",
+                ScenarioCategory::Flick,
+                1,
+                0.24,
+                12.5,
+                [-12.5, -12.5],
+                [-9.0, 0.0, -16.0],
+                [9.0, 7.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Controlstrafes,
+                "controlstrafes",
+                ScenarioCategory::Track,
+                1,
+                0.65,
+                10.5,
+                [-10.5, -10.5],
+                [-8.0, 0.0, -14.0],
+                [8.0, 7.0, 6.0],
+                1,
+                true,
+            ),
+            r(
+                ScenarioKind::SmoothPill,
+                "smooth_pill",
+                ScenarioCategory::Track,
+                1,
+                0.52,
+                32.0,
+                [-32.0, -32.0],
+                [-14.0, 0.0, -36.0],
+                [14.0, 10.0, 6.0],
+                1,
+                true,
+            ),
+            r(
+                ScenarioKind::Multiclick,
+                "multiclick",
+                ScenarioCategory::Switch,
+                1,
+                0.62,
+                12.0,
+                [-12.0, -12.0],
+                [-9.0, 0.0, -16.0],
+                [9.0, 7.0, 6.0],
+                4,
+                false,
+            ),
+            r(
+                ScenarioKind::TargetSwitch,
+                "target_switch",
+                ScenarioCategory::Switch,
+                4,
+                0.28,
+                18.0,
+                [-20.0, -16.0],
+                [-10.0, 0.0, -23.0],
+                [10.0, 8.0, 6.0],
+                3,
+                false,
+            ),
+            r(
+                ScenarioKind::Motionshot,
+                "motionshot",
+                ScenarioCategory::Flick,
+                1,
+                0.30,
+                14.0,
+                [-16.5, -11.5],
+                [-10.0, 0.0, -20.0],
+                [10.0, 8.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Strafetrack,
+                "strafetrack",
+                ScenarioCategory::Track,
+                1,
+                0.34,
+                14.0,
+                [-16.0, -12.0],
+                [-10.0, 0.0, -19.0],
+                [10.0, 8.0, 6.0],
+                1,
+                true,
+            ),
+            r(
+                ScenarioKind::Spheretrack,
+                "spheretrack",
+                ScenarioCategory::Track,
+                1,
+                0.30,
+                16.0,
+                [-19.5, -12.5],
+                [-11.0, 0.0, -23.0],
+                [11.0, 9.0, 6.0],
+                1,
+                true,
+            ),
+            r(
+                ScenarioKind::Speedtrack,
+                "speedtrack",
+                ScenarioCategory::Track,
+                1,
+                0.32,
+                8.0,
+                [-9.5, -6.5],
+                [-8.0, 0.0, -12.0],
+                [8.0, 7.0, 6.0],
+                1,
+                true,
+            ),
+            r(
+                ScenarioKind::Switchtrack,
+                "switchtrack",
+                ScenarioCategory::Switch,
+                3,
+                0.24,
+                22.0,
+                [-25.0, -19.0],
+                [-12.0, 0.0, -28.0],
+                [12.0, 9.0, 6.0],
+                3,
+                false,
+            ),
+            r(
+                ScenarioKind::Headshot,
+                "headshot",
+                ScenarioCategory::Flick,
+                2,
+                0.55,
+                15.8,
+                [-17.0, -14.5],
+                [-10.0, 0.0, -20.0],
+                [10.0, 8.0, 6.0],
+                1,
+                false,
+            ),
+            r(
+                ScenarioKind::Blinkshot,
+                "blinkshot",
+                ScenarioCategory::Flick,
+                1,
+                0.30,
+                26.0,
+                [-31.0, -21.0],
+                [-14.0, 0.0, -35.0],
+                [14.0, 10.0, 6.0],
+                1,
+                false,
+            ),
+        ];
+
+        for ParityRow {
+            kind,
+            slug,
+            cat,
+            count,
+            radius,
+            dist,
+            depth_range,
+            amin,
+            amax,
+            hp,
+            tracking,
+        } in expected
+        {
+            assert!(ScenarioKind::ALL.contains(&kind));
+            assert_eq!(kind.as_str(), slug);
+            assert_eq!(ScenarioKind::from_str(slug).unwrap(), kind);
+            assert_eq!(kind.category(), cat);
+            assert!(!kind.display_name().is_empty());
+            assert!(!kind.summary().is_empty());
+            assert_eq!(kind.is_tracking(), tracking);
+
+            let depth = kind.arena_depth();
+            assert_eq!(depth.arena_bounds_min, amin);
+            assert_eq!(depth.arena_bounds_max, amax);
+            assert!((depth.nominal_distance_m - dist).abs() < 1e-9);
+            assert_eq!(depth.depth_range_m, depth_range);
+
+            let rules = kind.rules();
+            assert_eq!(rules.target_count, count);
+            assert!((rules.target_radius - radius).abs() < 1e-9);
+            assert_eq!(rules.max_hp, hp);
+
+            let min_allowed = DVec3::new(
+                amin[0] as f64 + radius,
+                amin[1] as f64 + radius,
+                amin[2] as f64 + radius,
+            );
+            let max_allowed = DVec3::new(
+                amax[0] as f64 - radius,
+                amax[1] as f64 - radius,
+                (amax[2] as f64 - radius).min(-2.0),
+            );
+
+            let eng = ScenarioEngine::new(ScenarioConfig {
+                kind,
+                duration_secs: 30.0,
+                seed: 42,
+            });
+            assert_eq!(eng.targets().len(), count);
+            for t in eng.targets() {
+                let (c, r) = sphere_center_and_radius(t.collider);
+                assert!((r - radius).abs() < 1e-9);
+                for axis in 0..3 {
+                    assert!(
+                        c[axis] >= min_allowed[axis] - 1e-9 && c[axis] <= max_allowed[axis] + 1e-9,
+                        "{kind} target axis {axis} out of arena bounds: {} not in [{}, {}]",
+                        c[axis],
+                        min_allowed[axis],
+                        max_allowed[axis]
+                    );
+                }
+                assert!(
+                    c.z >= depth.depth_range_m[0] - 1e-9 && c.z <= depth.depth_range_m[1] + 1e-9,
+                    "{kind} z={} outside depth_range {:?}",
+                    c.z,
+                    depth.depth_range_m
+                );
+            }
+        }
+
+        // Alias coverage
+        for (alias, expected_kind) in [
+            ("motionshot", ScenarioKind::Motionshot),
+            ("strafetrack", ScenarioKind::Strafetrack),
+            ("strafe_track", ScenarioKind::Strafetrack),
+            ("spheretrack", ScenarioKind::Spheretrack),
+            ("sphere_track", ScenarioKind::Spheretrack),
+            ("speedtrack", ScenarioKind::Speedtrack),
+            ("speed_track", ScenarioKind::Speedtrack),
+            ("switchtrack", ScenarioKind::Switchtrack),
+            ("switch_track", ScenarioKind::Switchtrack),
+            ("headshot", ScenarioKind::Headshot),
+            ("headshot_precision", ScenarioKind::Headshot),
+            ("blinkshot", ScenarioKind::Blinkshot),
+            ("pulseshot", ScenarioKind::Blinkshot),
+        ] {
+            assert_eq!(ScenarioKind::from_str(alias).unwrap(), expected_kind);
+        }
+    }
+
+    #[test]
+    fn random_path_stays_strictly_bounded_and_moves_across_seeds() {
+        let modes = [
+            ScenarioKind::Motionshot,
+            ScenarioKind::Strafetrack,
+            ScenarioKind::Spheretrack,
+            ScenarioKind::Speedtrack,
+            ScenarioKind::Switchtrack,
+            ScenarioKind::Blinkshot,
+        ];
+
+        for kind in modes {
+            let rules = kind.rules();
+            let depth = kind.arena_depth();
+            let MotionProfile::RandomPath {
+                bounds_min,
+                bounds_max,
+                ..
+            } = rules.motion
+            else {
+                panic!("{kind} expected RandomPath");
+            };
+
+            let arena_min = DVec3::from_array(depth.arena_bounds_min.map(f64::from))
+                + DVec3::splat(rules.target_radius);
+            let arena_max = DVec3::from_array(depth.arena_bounds_max.map(f64::from))
+                - DVec3::splat(rules.target_radius);
+
+            for seed in 1..=10_u64 {
+                let mut eng = ScenarioEngine::new(ScenarioConfig {
+                    kind,
+                    duration_secs: 60.0,
+                    seed,
+                });
+                let initial: Vec<DVec3> = eng.targets().iter().map(|t| t.center()).collect();
+                let mut max_disp = vec![0.0_f64; initial.len()];
+                let mut z_span_min = vec![f64::INFINITY; initial.len()];
+                let mut z_span_max = vec![f64::NEG_INFINITY; initial.len()];
+
+                for _ in 0..1200 {
+                    eng.tick(0.016);
+                    for (i, t) in eng.targets().iter().enumerate() {
+                        let c = t.center();
+                        assert!(c.is_finite(), "{kind} seed {seed}: non-finite center");
+                        for axis in 0..3 {
+                            assert!(
+                                c[axis] >= bounds_min[axis] - 1e-9
+                                    && c[axis] <= bounds_max[axis] + 1e-9,
+                                "{kind} seed {seed} axis {axis} out of RandomPath bounds: {} not in [{}, {}]",
+                                c[axis],
+                                bounds_min[axis],
+                                bounds_max[axis]
+                            );
+                            assert!(
+                                c[axis] >= arena_min[axis] - 1e-9
+                                    && c[axis] <= arena_max[axis] + 1e-9,
+                                "{kind} seed {seed} axis {axis} out of arena bounds"
+                            );
+                        }
+                        assert!(c.z <= -2.0 + 1e-9, "{kind} crossed camera plane z={}", c.z);
+                        max_disp[i] = max_disp[i].max((c - initial[i]).length());
+                        z_span_min[i] = z_span_min[i].min(c.z);
+                        z_span_max[i] = z_span_max[i].max(c.z);
+                    }
+                }
+
+                for (i, d) in max_disp.iter().enumerate() {
+                    assert!(*d > 0.5, "{kind} seed {seed} target {i} barely moved: {d}");
+                    if kind != ScenarioKind::Blinkshot {
+                        assert!(
+                            z_span_max[i] - z_span_min[i] > 0.2,
+                            "{kind} seed {seed} target {i} lacked 3D depth movement"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spidershot_anchor_at_12m_flick_at_10m_and_new_mode_mechanics() {
+        let origin = DVec3::new(0.0, 1.6, 0.0);
+
+        let flick = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Flick,
+            duration_secs: 20.0,
+            seed: 1,
+        });
+        assert_eq!(flick.targets()[0].center(), DVec3::new(0.0, 1.6, -10.0));
+
+        let mut spider = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Spidershot,
+            duration_secs: 20.0,
+            seed: 1,
+        });
+        assert!(spider.targets()[0].is_anchor);
+        assert_eq!(spider.targets()[0].center(), DVec3::new(0.0, 1.6, -12.0));
+        let r_anchor = ray_at_target(origin, &spider.targets()[0]);
+        assert!(matches!(
+            spider.handle_shot(&r_anchor, 100_000_000),
+            ShotOutcome::Hit { .. }
+        ));
+        assert!(!spider.targets()[0].is_anchor);
+        assert!((spider.targets()[0].center().z - (-12.0)).abs() < 1e-9);
+
+        // Headshot: 2 humanoid targets with 2x headshot multiplier
+        let mut hs = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Headshot,
+            duration_secs: 20.0,
+            seed: 5,
+        });
+        assert_eq!(hs.targets().len(), 2);
+        assert!(matches!(
+            hs.targets()[0].archetype,
+            BotArchetype::Headshot { head_scale } if (head_scale - 0.85).abs() < 1e-9
+        ));
+        let hs_ray = Ray::new(origin, hs.targets()[0].aim_point() - origin);
+        assert!(matches!(
+            hs.handle_shot(&hs_ray, 100_000_000),
+            ShotOutcome::Hit { .. }
+        ));
+        assert_eq!(hs.stats().headshots, 1);
+        assert_eq!(hs.stats().kill_total, 1);
+
+        // Blinkshot: 2.6s lifetime despawn with -50 penalty
+        let mut blink = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Blinkshot,
+            duration_secs: 20.0,
+            seed: 9,
+        });
+        blink.tick(2.65);
+        assert_eq!(blink.stats().despawns, 1);
+        assert_eq!(blink.stats().score, -50);
+
+        // Switchtrack: 3 moving 3-HP targets
+        let mut sw = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Switchtrack,
+            duration_secs: 20.0,
+            seed: 11,
+        });
+        assert_eq!(sw.targets().len(), 3);
+        let first_id = sw.targets()[0].id;
+        for s in 1..=3_u64 {
+            let r = ray_at_target(origin, &sw.targets()[0]);
+            sw.handle_shot(&r, s * 50_000_000);
+        }
+        assert_eq!(sw.stats().kill_total, 1);
+        assert_ne!(sw.targets()[0].id, first_id);
+        assert_eq!(sw.stats().score, 40 * 3 + 150 + 20); // 3 hits (120) + kill (150) + streak bonus (20 for 3rd hit)
     }
 }

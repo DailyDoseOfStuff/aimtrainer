@@ -441,12 +441,33 @@ pub fn normalize_game_name(raw: &str) -> String {
     }
 }
 
+pub const ALL_SCENARIO_SLUGS: [&str; 18] = [
+    "gridshot",
+    "flick",
+    "microshot",
+    "tracking",
+    "sixshot",
+    "spidershot",
+    "1w1t",
+    "controlstrafes",
+    "smooth_pill",
+    "multiclick",
+    "target_switch",
+    "motionshot",
+    "strafetrack",
+    "spheretrack",
+    "speedtrack",
+    "switchtrack",
+    "headshot",
+    "blinkshot",
+];
+
 pub fn normalize_scenario_name(raw: &str) -> String {
     match canonical_token(raw).as_str() {
-        "gridshot" => "gridshot".to_string(),
+        "gridshot" | "grid" => "gridshot".to_string(),
         "flick" => "flick".to_string(),
-        "microshot" => "microshot".to_string(),
-        "tracking" => "tracking".to_string(),
+        "microshot" | "micro" => "microshot".to_string(),
+        "tracking" | "track" => "tracking".to_string(),
         "sixshot" | "6shot" | "rasixshoteasy" => "sixshot".to_string(),
         "spidershot" | "reflexshot" => "spidershot".to_string(),
         "1w1t" | "onewallonetarget" | "1w1tdynamic" => "1w1t".to_string(),
@@ -454,6 +475,13 @@ pub fn normalize_scenario_name(raw: &str) -> String {
         "smoothpill" | "circletrack" => "smooth_pill".to_string(),
         "multiclick" | "hsstrafemulticlick" => "multiclick".to_string(),
         "targetswitch" | "dotts" | "staticts" => "target_switch".to_string(),
+        "motionshot" => "motionshot".to_string(),
+        "strafetrack" => "strafetrack".to_string(),
+        "spheretrack" => "spheretrack".to_string(),
+        "speedtrack" => "speedtrack".to_string(),
+        "switchtrack" => "switchtrack".to_string(),
+        "headshot" | "headshotprecision" => "headshot".to_string(),
+        "blinkshot" | "pulseshot" => "blinkshot".to_string(),
         other => other.to_string(),
     }
 }

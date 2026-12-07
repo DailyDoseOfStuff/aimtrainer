@@ -1,0 +1,96 @@
+# Calibre (`aimtrainer`)
+
+Low-latency 3D first-person aim trainer written in Rust (`wgpu` + `egui` + `winit`), featuring Aimlabs-aligned scenarios, mode-dependent arena depth, bounded 3D random-path target steering, a two-phase Bayesian AI sensitivity finder, and a Calibre dark UI.
+
+---
+
+## 1. Research & Reverse-Engineering Summary
+
+Full findings, provenance boundaries, and per-map specifications are documented in:
+- [`docs/AIMLABS_RESEARCH.md`](docs/AIMLABS_RESEARCH.md) — Aimlabs reverse-engineering notes, Universal Sensitivity Finder mechanics, and 18-scenario parameter parity table.
+- [`docs/CLEAN_ROOM_PROVENANCE.md`](docs/CLEAN_ROOM_PROVENANCE.md) — Clean-room separation between inspected local/public specs and original Rust/WGSL implementation.
+
+### Key Findings Applied
+- **Observed Local Aimlabs Schemas**: Inspected unpacked Creator Studio `level.es3` / `level.mrle` and `bot.es3` configs, 36 session replays (`Replay/*.json`), `WindowsPlayer_PlayerSettingsData.json`, and `LocalDB/Klutch.bytes` (`TaskData`, `SensData`, `MetricsData`, `CircleTrackData`, `StrafeTrackData`, `MotionShotData`, `DecisionShotData`, etc.). Executable binaries (`AimLab_tb.exe`, `GameAssembly.dll`) were absent, so all runtime math and rendering were authored clean-room in Rust and WGSL.
+- **Target Depth, Distance & Size**: Real Aimlabs tasks span close-range (`7–8 m`, e.g., `Arenatrack` / `Speedtrack`) through medium (`10–16 m`, `Gridshot` / `1w1t` / `Motionshot` / `Headshot`) to deep arenas (`20–32+ m`, `Sixshot` / `Switchtrack` / `Blinkshot` / `Smooth Pill`). Angular diameters are matched via world radius and nominal Z-depth (`2 * atan(r / d)`).
+- **Movement Primitives**: `Strafer` (lateral speed range, turn interval, momentum dampener), `CircleTrack` (elliptical orbit), `Vertical`, `ForwardBack`, `Chasing`, `Jumper`, plus clean-room `MotionProfile::RandomPath` for smooth 3D waypoint steering strictly clamped/reflected inside per-mode `[bounds_min, bounds_max]`.
+- **Universal Sensitivity Finder Mechanics**: Models Aimlabs' multi-mode assessment and kinematic error tracking (`m_FlickingError` undershoot/overshoot ratio, angular miss distance, tracking `OTR`, and velocity smoothness) to adjust sensitivity without requiring a user-specified round count.
+
+---
+
+## 2. What's Built
+
+Workspace structure (`edition = "2024"`, `resolver = "3"`):
+
+### `crates/aim_core` (Zero-GPU Deterministic Core)
+- **18 Training Scenarios (`scenario.rs`)**:
+  - **Flick**: `gridshot`, `flick`, `microshot`, `sixshot`, `spidershot`, `1w1t` (`OneWallOneTarget`), `motionshot`, `headshot`, `blinkshot`
+  - **Track**: `tracking`, `controlstrafes`, `smooth_pill`, `strafetrack`, `spheretrack`, `speedtrack`
+  - **Switch**: `multiclick`, `target_switch`, `switchtrack`
+- **Mode-Dependent Depth (`ArenaDepthConfig`)**: Every `ScenarioKind` configures distinct `nominal_distance_m`, `depth_range_m`, `target_radius`, and `[arena_bounds_min, arena_bounds_max]` (`-12 m` to `-36 m` Z-depth).
+- **Bounded 3D `RandomPath`**: Targets sample interior waypoints inside configured `[bounds_min, bounds_max]` volumes, steer smoothly via `steering_rate`, and clamp/reflect inward on all three axes (`x`, `y`, `z`) on boundary contact.
+- **Two-Phase Bayesian AI Sensitivity Finder (`sens_finder.rs`)**:
+  - Automatically cycles across 4 distinct modes (`OneWallOneTarget`, `Microshot`, `Spheretrack`, `Switchtrack`) with no user round-count input.
+  - Evaluates a normalized 81-point log-multiplier posterior grid (`[0.25x, 4.0x]`, clamped to `5.0–160.0 cm/360°`) from accuracy, TTK/kills-per-sec, flick undershoot/overshoot bias, tracking OTR, and smoothness.
+  - **Phase 1 (`Phase1Discovery`)**: Runs across all 4 modes until `confidence_pct >= 90.0%` (safety cap 12 rounds), then transitions to `Phase1Prompt` to ask the user whether to **Apply & Stop** or **Keep Tuning (96–97%)**.
+  - **Phase 2 (`Phase2Refinement`)**: Probes tight local candidates around the posterior mean until `confidence_pct` reaches `96.0–97.0%` (safety cap 20 total rounds).
+- **Sensitivity, Camera, Hit Detection & Telemetry (`sensitivity.rs`, `camera.rs`, `hit.rs`, `telemetry.rs`)**:
+  - 10 game presets (`valorant`, `overwatch`, `cs2`, `apex`, `quake`, `cod`, `fortnite`, `r6s`, `raw`, `aimlab`) with true `cm/360°` parity, independent X/Y sens, focal-length ADS zoom scaling, optional Gaussian sensitivity randomizer, analytical ray-sphere/AABB/capsule hit detection, 8-sector accuracy/RT scorecards, and zero-allocation ring telemetry.
+
+### `crates/aim_render` (`wgpu` + WGSL GPU Renderer)
+- **Dynamic Arena Depth & Bounds (`arena.rs`, `renderer.rs`, `shaders/arena.wgsl`)**: Rebuilds/updates the enclosed 3D training room mesh dynamically when switching modes (`set_arena_bounds`), scaling floor/wall grid tiling and fog/depth lighting with room size.
+- **Compute & Render Pipelines**: Device-local `wgpu` rendering for spheres and humanoid (`body` + `head`) targets, GPU compute particle/tracer simulation (`sim_compute.wgsl`, `particle.wgsl`), target healthbars (`healthbar.wgsl`), hitmarkers/crosshair overlay (`overlay.wgsl`), optional post-FX (`post_fx.wgsl`), and `egui-wgpu` UI compositing with zero hot-path GPU readbacks.
+
+### `crates/aim_app` (Desktop Application & Calibre UI)
+- **Calibre UI Revamp (`theme.rs`, `menu.rs`)**: Dark `egui` interface matching the Calibre design palette (`#131412` surface, `#FFB68E` primary amber, `#B7C4FF` secondary cobalt, `#9FCAFF` tertiary, `#4ADE80` success), persistent top command bar (`Play`, `Programs`, `Crosshair`, `Settings`, `AI Sens`, live `CM/360` readout), Hub with Precision Warm-up & 7-day/recent-session telemetry, filterable 18-scenario Programs & Maps browser with depth schematic preview, live Crosshair builder, and Settings tabs.
+- **Audio, Monitor Guard & Scripted Runner (`audio.rs`, `monitor.rs`, `scripted.rs`, `config.rs`, `app.rs`)**: Lock-free `winmm` hit/elimination audio with headless no-op safety, multi-monitor / background-test window safeguards (`--monitor laptop --background-test`), JSON config loading, and deterministic scripted test driver (`--scripted-run`).
+
+### `e2e/` (5-Tier Verification Suite)
+- `tier1_features.rs` — CLI, sensitivity math, camera linearity, telemetry schema, VRAM/low-latency, F13 features.
+- `tier2_boundaries.rs` — Edge cases and invalid input guards.
+- `tier3_pairwise.rs` — Cross-feature interaction matrix.
+- `tier4_realworld.rs` — End-to-end realistic runs.
+- `tier5_aimlabs_parity.rs` — 18-scenario CLI normalization, Aimlabs parity runs, and deep random-path mixed analytics.
+
+---
+
+## 3. Building, Running & Testing
+
+### Prerequisites
+- Windows (x64) with DX12 or Vulkan GPU adapter (or `--force-warp` WARP software fallback)
+- Rust toolchain (`rustc` / `cargo` supporting `edition = "2024"`)
+
+### Build
+```powershell
+# Debug workspace build
+cargo build --workspace
+
+# Release workspace build (required for E2E binary tests)
+cargo build --release --workspace
+```
+
+### Run Interactive Trainer
+```powershell
+cargo run --release -p aim_app
+```
+Or launch with custom options (see `aimtrainer --help` for full flags):
+```powershell
+.\target\release\aimtrainer.exe --game aimlab --sens 0.42 --dpi 800 --scenario motionshot --fov 103
+```
+
+### Run Tests (Headless / Background-Safe)
+```powershell
+# Workspace unit tests (aim_core, aim_render, aim_app)
+cargo test --workspace
+
+# E2E Aimlabs parity tests (runs backgrounded on laptop/non-primary guard)
+cargo test --manifest-path e2e/Cargo.toml --test tier5_aimlabs_parity
+
+# Full E2E suite (serialized GPU runs)
+cargo test --manifest-path e2e/Cargo.toml -- --test-threads=1
+```
+
+### Verified Test Suite Coverage
+- **Workspace unit tests (`cargo test --workspace`)**: 103 passed (`aim_core`: 42, `aim_render`: 18, `aim_app`: 43)
+- **E2E suite (`e2e`)**: 120 passed (`tier1_features`: 53, `tier2_boundaries`: 39, `tier3_pairwise`: 16, `tier4_realworld`: 9, `tier5_aimlabs_parity`: 3)
+
