@@ -441,7 +441,7 @@ pub fn normalize_game_name(raw: &str) -> String {
     }
 }
 
-pub const ALL_SCENARIO_SLUGS: [&str; 18] = [
+pub const ALL_SCENARIO_SLUGS: [&str; 34] = [
     "gridshot",
     "flick",
     "microshot",
@@ -460,6 +460,22 @@ pub const ALL_SCENARIO_SLUGS: [&str; 18] = [
     "switchtrack",
     "headshot",
     "blinkshot",
+    "wide_wall",
+    "pasu",
+    "popcorn",
+    "bounce180",
+    "centering",
+    "close_fast_strafes",
+    "air_aether",
+    "ground_plaza",
+    "pokeball",
+    "vox_target_switch",
+    "kin_ts",
+    "valorant_head_peek",
+    "cs2_angle_hold",
+    "reflex_flick",
+    "decisionshot",
+    "audiospatial",
 ];
 
 pub fn normalize_scenario_name(raw: &str) -> String {
@@ -472,16 +488,34 @@ pub fn normalize_scenario_name(raw: &str) -> String {
         "spidershot" | "reflexshot" => "spidershot".to_string(),
         "1w1t" | "onewallonetarget" | "1w1tdynamic" => "1w1t".to_string(),
         "controlstrafes" | "controlstrafe" | "vtcontrolstrafes" => "controlstrafes".to_string(),
-        "smoothpill" | "circletrack" => "smooth_pill".to_string(),
+        "smoothpill" | "circletrack" | "smoothbot" => "smooth_pill".to_string(),
         "multiclick" | "hsstrafemulticlick" => "multiclick".to_string(),
         "targetswitch" | "dotts" | "staticts" => "target_switch".to_string(),
         "motionshot" => "motionshot".to_string(),
         "strafetrack" => "strafetrack".to_string(),
-        "spheretrack" => "spheretrack".to_string(),
+        "spheretrack" | "preciseorb" | "vtpreciseorb" => "spheretrack".to_string(),
         "speedtrack" => "speedtrack".to_string(),
         "switchtrack" => "switchtrack".to_string(),
         "headshot" | "headshotprecision" => "headshot".to_string(),
         "blinkshot" | "pulseshot" => "blinkshot".to_string(),
+        "widewall" | "1w4ts" | "vt1w3ts" | "1w3ts" | "vtww5t" | "ww5t" => "wide_wall".to_string(),
+        "pasu" | "vtpasu" | "pasureload" => "pasu".to_string(),
+        "popcorn" | "vtpopcorn" => "popcorn".to_string(),
+        "bounce180" | "bounceshot" | "vtbounceshot" => "bounce180".to_string(),
+        "centering" | "centering180" => "centering".to_string(),
+        "closefaststrafes" | "faststrafes" | "reactivetrack" => "close_fast_strafes".to_string(),
+        "airaether" | "air" | "vtair" | "vtaether" => "air_aether".to_string(),
+        "groundplaza" | "plaza" | "vtplaza" | "vtground" => "ground_plaza".to_string(),
+        "pokeball" | "pokeball1w4ts" | "vtpokeball" => "pokeball".to_string(),
+        "voxtargetswitch" | "voxts" | "pattargetswitch" | "patts" | "vtpatts" => {
+            "vox_target_switch".to_string()
+        }
+        "kints" | "vtkints" => "kin_ts".to_string(),
+        "valorantheadpeek" | "valpeek" => "valorant_head_peek".to_string(),
+        "cs2anglehold" | "csanglehold" => "cs2_angle_hold".to_string(),
+        "reflexflick" => "reflex_flick".to_string(),
+        "decisionshot" => "decisionshot".to_string(),
+        "audiospatial" | "audiospatial8" => "audiospatial".to_string(),
         other => other.to_string(),
     }
 }

@@ -45,7 +45,15 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
         inst.model_col2,
         inst.model_col3,
     );
-    let world_pos = (model * vec4<f32>(in.position, 1.0)).xyz;
+    var local_pos = in.position;
+    var world_offset = vec3<f32>(0.0);
+    if inst.shade_params.z > 1.5 {
+        let is_top = in.position.y > 0.0;
+        local_pos.y = select(in.position.y + 0.5, in.position.y - 0.5, is_top);
+        let half_len = max(inst.extra_params.w, 0.0);
+        world_offset.y = select(-half_len, half_len, is_top);
+    }
+    let world_pos = (model * vec4<f32>(local_pos, 1.0)).xyz + world_offset;
     let normal_rot = mat3x3<f32>(
         inst.model_col0.xyz,
         inst.model_col1.xyz,

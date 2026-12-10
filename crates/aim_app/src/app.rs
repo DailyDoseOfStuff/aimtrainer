@@ -1,5 +1,7 @@
 use crate::audio::{AudioConfig, AudioCueKind, AudioFeedback};
-use crate::config::{AppConfig, present_mode_str};
+use crate::config::{
+    AppConfig, HudMode, UiScaleSetting, UserPrefs, present_mode_str, save_user_prefs,
+};
 use crate::menu::{
     AppPhase, ModeRunRecord, RecentSessionEntry, UiAction, UiDrawContext, UiState, draw_ui,
     reset_customizations_to_default,
@@ -7,8 +9,12 @@ use crate::menu::{
 use crate::monitor::{
     self, MonitorDescriptor, MonitorPreference, PlacementPlan, WindowPlacementReport,
 };
+use crate::pacing::FramePacer;
+use crate::raw_input::{RawInputAction, RawInputManager, RawMouseEvent, drain_and_interleave};
 use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
+use aim_core::hit::Ray;
+use aim_core::replay::{StatsCsvRow, export_stats_csv};
 use aim_core::scenario::{
     BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScorecardMetrics,
     SessionStats, ShotOutcome,
@@ -19,13 +25,13 @@ use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
 use aim_render::arena::MAX_TARGET_INSTANCES;
 use aim_render::{
     ArenaTargetCosmetics, CrosshairBuilderConfig, CrosshairStyle, FrameEffects, HitEffectEvent,
-    LowLatencyRenderOptions, RenderError, RenderSnapshot, Renderer, TargetMeshKind,
-    TargetRenderInstance, VramStats,
+    HitmarkerState, LowLatencyRenderOptions, RenderError, RenderSnapshot, Renderer, TargetMeshKind,
+    TargetRenderInstance, VramStats, WeaponHand, WeaponViewmodelState,
 };
 use glam::{DVec3, Vec3};
 use serde::Serialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -80,10 +86,18 @@ pub(crate) fn build_miss_hit_effect_with_color(
     camera: &Camera,
     miss_color: [f32; 4],
 ) -> HitEffectEvent {
+    build_miss_hit_effect_for_hand(camera, miss_color, WeaponHand::Right)
+}
+
+pub(crate) fn build_miss_hit_effect_for_hand(
+    camera: &Camera,
+    miss_color: [f32; 4],
+    hand: WeaponHand,
+) -> HitEffectEvent {
     let cam_pos = camera.position.as_vec3();
     let fwd = camera.forward().as_vec3().normalize();
     let right = camera.right().as_vec3().normalize();
-    let muzzle = cam_pos + right * 0.06 + Vec3::new(0.0, -0.12, 0.0);
+    let muzzle = cam_pos + right * (0.06 * hand.sign_x()) + Vec3::new(0.0, -0.12, 0.0);
     let aim_point = cam_pos + fwd * 14.0;
     let delta = aim_point - muzzle;
     let tracer_len = delta.length().max(0.1);
@@ -149,14 +163,25 @@ struct AimApp {
     target_yaws_rad: Vec<f32>,
     target_head_flashes: Vec<f32>,
     target_health_ratios: Vec<f32>,
+    target_pill_half_lengths: Vec<f32>,
     crosshair: CrosshairStyle,
     crosshair_builder: CrosshairBuilderConfig,
     cosmetics: ArenaTargetCosmetics,
     render_options: LowLatencyRenderOptions,
     audio_cfg: AudioConfig,
+    ui_scale: UiScaleSetting,
+    hud_mode: HudMode,
     audio: AudioFeedback,
+    raw_input: RawInputManager,
+    raw_input_scratch: Vec<RawMouseEvent>,
+    frame_pacer: FramePacer,
     ui_state: UiState,
-    hitmarker_alpha: f32,
+    last_ui_interactive: bool,
+    hitmarker: HitmarkerState,
+    hitmarker_fade_rate: f32,
+    weapon_recoil: f32,
+    weapon_sway: [f32; 2],
+    weapon_ads_blend: f32,
     left_mouse_held: bool,
     focused: bool,
     was_finished: bool,
@@ -193,6 +218,8 @@ impl AimApp {
             .unwrap_or(0);
         let randomizer = SensitivityRandomizer::new(sens_cfg.randomizer);
         let audio = AudioFeedback::new(cfg.audio, is_scripted || background_mode);
+        let raw_input = RawInputManager::new(!is_scripted && !background_mode);
+        let frame_pacer = FramePacer::new();
         let crosshair = CrosshairStyle {
             size_px: cfg.crosshair.length_px,
             thickness_px: cfg.crosshair.thickness_px,
@@ -200,6 +227,10 @@ impl AimApp {
             dot: cfg.crosshair.dot,
             color: cfg.crosshair.color,
         };
+
+        let mut ui_state = UiState::new(scenario_cfg.kind, is_scripted);
+        ui_state.countdown_secs = cfg.countdown_secs;
+        let last_ui_interactive = ui_state.is_ui_interactive(is_scripted);
 
         Self {
             surface_size: (cfg.window_width, cfg.window_height),
@@ -210,8 +241,14 @@ impl AimApp {
             cosmetics: cfg.cosmetics,
             render_options: cfg.render_options,
             audio_cfg: cfg.audio,
+            ui_scale: cfg.ui_scale,
+            hud_mode: cfg.hud_mode,
             audio,
-            ui_state: UiState::new(scenario_cfg.kind, is_scripted),
+            raw_input,
+            raw_input_scratch: Vec::with_capacity(256),
+            frame_pacer,
+            ui_state,
+            last_ui_interactive,
             cfg,
             window: None,
             renderer: None,
@@ -230,8 +267,13 @@ impl AimApp {
             target_yaws_rad: Vec::with_capacity(MAX_TARGET_INSTANCES),
             target_head_flashes: Vec::with_capacity(MAX_TARGET_INSTANCES),
             target_health_ratios: Vec::with_capacity(MAX_TARGET_INSTANCES),
+            target_pill_half_lengths: Vec::with_capacity(MAX_TARGET_INSTANCES),
             crosshair,
-            hitmarker_alpha: 0.0,
+            hitmarker: HitmarkerState::default(),
+            hitmarker_fade_rate: 1.0 / 0.06,
+            weapon_recoil: 0.0,
+            weapon_sway: [0.0, 0.0],
+            weapon_ads_blend: 0.0,
             left_mouse_held: false,
             focused: !background_mode,
             was_finished: false,
@@ -261,6 +303,7 @@ impl AimApp {
             self.ui_state.pre_pause_phase = Some(self.ui_state.phase);
             self.ui_state.phase = AppPhase::Paused;
             self.left_mouse_held = false;
+            self.sync_raw_input_capture();
         }
     }
 
@@ -272,6 +315,7 @@ impl AimApp {
                 self.pause_active();
             }
         }
+        self.sync_raw_input_capture();
     }
 
     fn handle_play_or_countdown_mouse_input(&mut self, button: MouseButton, state: ElementState) {
@@ -307,6 +351,12 @@ impl AimApp {
                 self.ui_state.phase = AppPhase::MainMenu;
                 true
             }
+            AppPhase::SensFinderRoundReview
+            | AppPhase::SensFinderPhase1Prompt
+            | AppPhase::SensFinderSummary => {
+                self.apply_ui_action(UiAction::BackToMainMenu);
+                true
+            }
             _ => false,
         }
     }
@@ -324,7 +374,134 @@ impl AimApp {
             )
     }
 
+    fn sync_raw_input_capture(&self) {
+        let should_capture = !self.is_scripted && !self.background_mode && self.is_look_allowed();
+        self.raw_input.set_capture_active(should_capture);
+    }
+
+    fn drain_raw_input(&mut self) {
+        self.raw_input_scratch.clear();
+        self.raw_input.drain_into(&mut self.raw_input_scratch);
+        if self.raw_input_scratch.is_empty() {
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.raw_input_scratch);
+        drain_and_interleave(scratch.iter().copied(), |action| match action {
+            RawInputAction::Delta(dx, dy) => {
+                if self.is_look_allowed() {
+                    self.on_mouse_motion(dx as f64, dy as f64);
+                }
+            }
+            RawInputAction::LeftDown => {
+                self.handle_play_or_countdown_mouse_input(MouseButton::Left, ElementState::Pressed);
+            }
+            RawInputAction::LeftUp => {
+                self.handle_play_or_countdown_mouse_input(
+                    MouseButton::Left,
+                    ElementState::Released,
+                );
+            }
+            RawInputAction::RightDown => {
+                self.handle_play_or_countdown_mouse_input(
+                    MouseButton::Right,
+                    ElementState::Pressed,
+                );
+            }
+        });
+        scratch.clear();
+        self.raw_input_scratch = scratch;
+    }
+
+    fn apply_hit_feedback(&mut self, is_headshot: bool, is_kill: bool) {
+        let (hm_color, hm_scale, hm_dur, cue) = if is_headshot {
+            (
+                [1.0, 0.24, 0.24, 1.0],
+                1.4,
+                0.10_f32,
+                AudioCueKind::Headshot,
+            )
+        } else if is_kill {
+            ([1.0, 0.84, 0.22, 1.0], 1.25, 0.085_f32, AudioCueKind::Kill)
+        } else {
+            ([1.0, 1.0, 1.0, 1.0], 1.0, 0.06_f32, AudioCueKind::Hit)
+        };
+        self.hitmarker = HitmarkerState {
+            alpha: 1.0,
+            color: hm_color,
+            scale: hm_scale,
+        };
+        self.hitmarker_fade_rate = 1.0 / hm_dur;
+        self.audio.emit_cue(cue, self.engine.stats().streak);
+    }
+
+    fn snapshot_target_centers(&self) -> ([(u64, DVec3); 8], usize) {
+        let mut center_snap = [(0_u64, DVec3::ZERO); 8];
+        let snap_len = self.engine.targets().len().min(8);
+        for (slot, t) in center_snap[..snap_len]
+            .iter_mut()
+            .zip(self.engine.targets().iter())
+        {
+            *slot = (t.id, t.aim_point());
+        }
+        (center_snap, snap_len)
+    }
+
+    fn emit_shot_outcome_feedback(
+        &mut self,
+        outcome: ShotOutcome,
+        ray: &Ray,
+        center_snap: &[(u64, DVec3)],
+        prev_headshots: u64,
+        prev_kills: u64,
+    ) {
+        if !matches!(outcome, ShotOutcome::Ignored) {
+            self.weapon_recoil = 1.0;
+        }
+        match outcome {
+            ShotOutcome::Hit {
+                target_id,
+                distance,
+            } => {
+                let is_headshot = self.engine.stats().headshots > prev_headshots;
+                let is_kill = self.engine.stats().kill_total > prev_kills;
+                self.apply_hit_feedback(is_headshot, is_kill);
+
+                let impact_pos = (ray.origin + ray.dir * distance).as_vec3();
+                let radial_normal = center_snap
+                    .iter()
+                    .find(|(id, _)| *id == target_id)
+                    .map(|(_, c)| (impact_pos - c.as_vec3()).normalize_or_zero())
+                    .filter(|n| n.length_squared() > 1e-6)
+                    .unwrap_or_else(|| (-ray.dir).as_vec3().normalize());
+                let spark_color = if is_headshot {
+                    [0.35, 0.95, 1.0, 1.0]
+                } else {
+                    [1.0, 0.85, 0.25, 1.0]
+                };
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.emit_hit_effect(HitEffectEvent::hit(
+                        impact_pos,
+                        radial_normal,
+                        spark_color,
+                    ));
+                }
+            }
+            ShotOutcome::Miss => {
+                self.audio.emit_cue(AudioCueKind::Miss, 0);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.emit_hit_effect(build_miss_hit_effect_for_hand(
+                        &self.camera,
+                        self.cosmetics.miss_target_color,
+                        self.cosmetics.weapon_hand,
+                    ));
+                }
+            }
+            ShotOutcome::Ignored => {}
+        }
+    }
+
     fn sync_cursor(&self, window: &Window) {
+        self.sync_raw_input_capture();
         if self.is_scripted || self.background_mode {
             return;
         }
@@ -353,6 +530,8 @@ impl AimApp {
             .sens_cfg
             .app_sensitivity_xy(self.ads_active, self.randomizer.current_multiplier());
         self.camera.apply_raw_mouse_delta_xy(dx, dy, ax, ay);
+        self.weapon_sway[0] = (self.weapon_sway[0] - (dx as f32) * 0.00010).clamp(-0.022, 0.022);
+        self.weapon_sway[1] = (self.weapon_sway[1] + (dy as f32) * 0.00010).clamp(-0.018, 0.018);
         let proc_ns = t0.elapsed().as_nanos() as u64;
         self.telemetry.record_input_proc(proc_ns);
     }
@@ -375,14 +554,7 @@ impl AimApp {
                 if !self.engine.config().kind.is_tracking() {
                     // Snapshot up to 8 target centers on stack so we can compute exact radial normal
                     // after handle_shot respawns the hit target.
-                    let mut center_snap = [(0_u64, DVec3::ZERO); 8];
-                    let snap_len = self.engine.targets().len().min(8);
-                    for (slot, t) in center_snap[..snap_len]
-                        .iter_mut()
-                        .zip(self.engine.targets().iter())
-                    {
-                        *slot = (t.id, t.center());
-                    }
+                    let (center_snap, snap_len) = self.snapshot_target_centers();
 
                     let prev_headshots = self.engine.stats().headshots;
                     let prev_kills = self.engine.stats().kill_total;
@@ -393,54 +565,13 @@ impl AimApp {
                     let proc_ns = t0.elapsed().as_nanos() as u64;
                     self.telemetry.record_input_proc(proc_ns);
 
-                    match outcome {
-                        ShotOutcome::Hit {
-                            target_id,
-                            distance,
-                        } => {
-                            self.hitmarker_alpha = 1.0;
-                            let is_headshot = self.engine.stats().headshots > prev_headshots;
-                            let is_kill = self.engine.stats().kill_total > prev_kills;
-                            let cue = if is_headshot {
-                                AudioCueKind::Headshot
-                            } else if is_kill {
-                                AudioCueKind::Kill
-                            } else {
-                                AudioCueKind::Hit
-                            };
-                            self.audio.emit_cue(cue, self.engine.stats().streak);
-
-                            let impact_pos = (ray.origin + ray.dir * distance).as_vec3();
-                            let radial_normal = center_snap[..snap_len]
-                                .iter()
-                                .find(|(id, _)| *id == target_id)
-                                .map(|(_, c)| (impact_pos - c.as_vec3()).normalize_or_zero())
-                                .filter(|n| n.length_squared() > 1e-6)
-                                .unwrap_or_else(|| (-ray.dir).as_vec3().normalize());
-                            let spark_color = if is_headshot {
-                                [0.35, 0.95, 1.0, 1.0]
-                            } else {
-                                [1.0, 0.85, 0.25, 1.0]
-                            };
-                            if let Some(renderer) = &mut self.renderer {
-                                renderer.emit_hit_effect(HitEffectEvent::hit(
-                                    impact_pos,
-                                    radial_normal,
-                                    spark_color,
-                                ));
-                            }
-                        }
-                        ShotOutcome::Miss => {
-                            self.audio.emit_cue(AudioCueKind::Miss, 0);
-                            if let Some(renderer) = &mut self.renderer {
-                                renderer.emit_hit_effect(build_miss_hit_effect_with_color(
-                                    &self.camera,
-                                    self.cosmetics.miss_target_color,
-                                ));
-                            }
-                        }
-                        ShotOutcome::Ignored => {}
-                    }
+                    self.emit_shot_outcome_feedback(
+                        outcome,
+                        &ray,
+                        &center_snap[..snap_len],
+                        prev_headshots,
+                        prev_kills,
+                    );
                 }
             }
             ElementState::Released => {
@@ -458,10 +589,14 @@ impl AimApp {
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         self.telemetry.clear();
         self.hud_summary = LatencySummary::default();
-        self.hitmarker_alpha = 0.0;
+        self.hitmarker = HitmarkerState::default();
+        self.weapon_recoil = 0.0;
+        self.weapon_sway = [0.0, 0.0];
+        self.weapon_ads_blend = if self.ads_active { 1.0 } else { 0.0 };
         self.left_mouse_held = false;
         self.was_finished = false;
         self.ui_state.pre_pause_phase = None;
+        self.ui_state.export_status = None;
         if enter_playing {
             self.ui_state.phase = AppPhase::Playing;
         }
@@ -505,6 +640,36 @@ impl AimApp {
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
     }
 
+    fn save_user_prefs_if_configured(&mut self) {
+        if self.is_scripted {
+            return;
+        }
+        let Some(path) = self.cfg.user_prefs_path.as_deref() else {
+            return;
+        };
+        let prefs = UserPrefs {
+            game: self.sens_cfg.game.cli_name().to_string(),
+            in_game_sens: self.sens_cfg.in_game_sens,
+            dpi: self.sens_cfg.dpi,
+            r6_multiplier: self.r6_multiplier,
+            fov_deg: self.sens_cfg.fov_deg,
+            invert_y: self.sens_cfg.invert_y,
+            ads: self.sens_cfg.ads,
+            randomizer: self.sens_cfg.randomizer,
+            duration_secs: self.scenario_cfg.duration_secs,
+            countdown_secs: self.ui_state.countdown_secs,
+            crosshair: self.crosshair_builder,
+            cosmetics: self.cosmetics,
+            render_options: self.render_options,
+            audio: self.audio_cfg,
+            ui_scale: self.ui_scale,
+            hud_mode: self.hud_mode,
+        };
+        if save_user_prefs(path, &prefs).is_ok() {
+            self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
     fn apply_finder_recommendation(&mut self) {
         let Some(finder) = &mut self.ui_state.finder_session else {
             return;
@@ -525,7 +690,11 @@ impl AimApp {
         let stats = *self.engine.stats();
         let scorecard = self.engine.scorecard();
         if let Some(finder) = &mut self.ui_state.finder_session {
-            finder.record_trial(&stats, &scorecard);
+            finder.record_trial_with_insights(
+                &stats,
+                &scorecard,
+                Some(self.engine.kinematic_insights()),
+            );
             if finder.is_awaiting_phase1_decision() {
                 self.ui_state.phase = AppPhase::SensFinderPhase1Prompt;
             } else if finder.is_complete() {
@@ -628,6 +797,9 @@ impl AimApp {
                 }
                 self.audio
                     .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
+                self.ui_scale = UiScaleSetting::Auto;
+                self.hud_mode = HudMode::Standard;
+                self.save_user_prefs_if_configured();
             }
             UiAction::Resume => {
                 let target_phase = self
@@ -738,6 +910,9 @@ impl AimApp {
                 self.scenario_cfg.kind = drill_kind;
                 self.start_round_with_countdown();
             }
+            UiAction::ExportStatsCsv => {
+                self.export_stats_csv_for_current_view();
+            }
             UiAction::Quit => {}
         }
     }
@@ -816,18 +991,98 @@ impl AimApp {
         }
     }
 
+    fn stats_csv_row_for_run(
+        kind: aim_core::scenario::ScenarioKind,
+        stats: &SessionStats,
+        scorecard: &ScorecardMetrics,
+    ) -> StatsCsvRow {
+        StatsCsvRow {
+            kill: stats.kill_total,
+            timestamp_secs: stats.elapsed_secs,
+            hit_count: stats.hits,
+            miss_count: stats.misses,
+            accuracy: stats.accuracy_pct / 100.0,
+            damage_done: stats.hits as f64 * 100.0,
+            damage_possible: stats.shots as f64 * 100.0,
+            time_to_kill_secs: if kind.is_tracking() {
+                0.0
+            } else {
+                scorecard.time_per_kill_ms / 1000.0
+            },
+            avg_distance: kind.arena_depth().nominal_distance_m,
+            target_name: kind.display_name().to_string(),
+            weapon_name: if kind.is_tracking() {
+                "Track".to_string()
+            } else {
+                "Click".to_string()
+            },
+            player_health: 100.0,
+            bot_health: 0.0,
+        }
+    }
+
+    fn export_stats_csv_for_current_view(&mut self) {
+        let filename = format!("telemetry_stats_{}.csv", self.scenario_cfg.kind.as_str());
+        let path = self
+            .cfg
+            .telemetry_json
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join(&filename))
+            .unwrap_or_else(|| PathBuf::from(&filename));
+
+        let rows: Vec<StatsCsvRow> = if self.ui_state.phase == AppPhase::PlaylistComplete
+            && self.ui_state.playlist_results.len() > 1
+        {
+            self.ui_state
+                .playlist_results
+                .iter()
+                .map(|rec| Self::stats_csv_row_for_run(rec.kind, &rec.stats, &rec.scorecard))
+                .collect()
+        } else {
+            vec![Self::stats_csv_row_for_run(
+                self.scenario_cfg.kind,
+                self.engine.stats(),
+                &self.engine.scorecard(),
+            )]
+        };
+
+        let csv = export_stats_csv(&rows);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            self.ui_state.export_status = Some(format!("Export failed: {e}"));
+            return;
+        }
+        match fs::write(&path, csv) {
+            Ok(()) => {
+                self.ui_state.export_status = Some(format!("Exported {}", path.display()));
+            }
+            Err(e) => {
+                self.ui_state.export_status = Some(format!("Export failed: {e}"));
+            }
+        }
+    }
+
     fn handle_redraw(&mut self, event_loop: &ActiveEventLoop) {
         if self.exited || self.renderer.is_none() || self.window.is_none() {
             return;
         }
 
         let frame_start = Instant::now();
+        let frame_start_ticks = self.frame_pacer.now_ticks();
         let dt_secs = self
             .last_frame_start
             .replace(frame_start)
             .map(|prev| frame_start.duration_since(prev).as_secs_f64())
             .unwrap_or(1.0 / 60.0)
             .clamp(1e-6, 0.1);
+
+        if !self.is_scripted {
+            self.drain_raw_input();
+        }
 
         if self.is_scripted && !self.engine.is_finished() {
             let step = self.scripted.step_with_xy(
@@ -877,6 +1132,13 @@ impl AimApp {
             if self.engine.stats().despawns > prev_despawns {
                 self.audio.emit_cue(AudioCueKind::Spawn, 0);
             }
+            for cue in self.engine.take_audio_cues() {
+                let delta = cue.world_pos - self.camera.position;
+                let fwd_dot = delta.dot(self.camera.forward());
+                let rel_azimuth = delta.dot(self.camera.right()).atan2(fwd_dot) as f32;
+                self.audio
+                    .emit_spatial_cue(rel_azimuth, cue.distance_m as f32, fwd_dot < 0.0);
+            }
             if self.engine.config().kind.is_tracking() {
                 let prev_hits = self.engine.stats().hits;
                 let prev_hs = self.engine.stats().headshots;
@@ -886,21 +1148,67 @@ impl AimApp {
                     self.left_mouse_held,
                 );
                 if self.engine.stats().hits > prev_hits {
-                    let cue = if self.engine.stats().headshots > prev_hs {
-                        AudioCueKind::Headshot
+                    let is_hs = self.engine.stats().headshots > prev_hs;
+                    let (hm_color, hm_scale, hm_dur, cue) = if is_hs {
+                        (
+                            [1.0, 0.24, 0.24, 1.0],
+                            1.25,
+                            0.08_f32,
+                            AudioCueKind::Headshot,
+                        )
                     } else {
-                        AudioCueKind::Hit
+                        ([1.0, 1.0, 1.0, 1.0], 0.9, 0.06_f32, AudioCueKind::Hit)
                     };
+                    self.hitmarker = HitmarkerState {
+                        alpha: 0.75,
+                        color: hm_color,
+                        scale: hm_scale,
+                    };
+                    self.hitmarker_fade_rate = 1.0 / hm_dur;
                     self.audio.emit_cue(cue, self.engine.stats().streak);
                 }
+            } else {
+                self.engine.record_aim_frame(&self.camera.ray(), dt_secs);
+                if self.left_mouse_held && self.engine.active_rules().auto_fire {
+                    let (center_snap, snap_len) = self.snapshot_target_centers();
+                    let now_ns = self.run_start_instant.elapsed().as_nanos() as u64;
+                    let prev_hs = self.engine.stats().headshots;
+                    let prev_kills = self.engine.stats().kill_total;
+                    let ray = self.camera.ray();
+                    if let Some(outcome) = self.engine.handle_auto_fire(&ray, dt_secs, true, now_ns)
+                    {
+                        self.emit_shot_outcome_feedback(
+                            outcome,
+                            &ray,
+                            &center_snap[..snap_len],
+                            prev_hs,
+                            prev_kills,
+                        );
+                    }
+                }
             }
-            self.hitmarker_alpha = (self.hitmarker_alpha - (dt_secs as f32) * 5.0).max(0.0);
+            self.hitmarker.alpha =
+                (self.hitmarker.alpha - (dt_secs as f32) * self.hitmarker_fade_rate).max(0.0);
         }
+
+        let dt_f32 = dt_secs as f32;
+        self.weapon_recoil = (self.weapon_recoil - dt_f32 * 6.5).max(0.0);
+        let sway_decay = (-dt_f32 * 12.0).exp();
+        self.weapon_sway[0] *= sway_decay;
+        self.weapon_sway[1] *= sway_decay;
+        let ads_target = if self.ads_active && self.sens_cfg.ads.enabled {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        self.weapon_ads_blend +=
+            (ads_target - self.weapon_ads_blend) * (1.0 - (-dt_f32 * 14.0).exp());
 
         let just_finished = self.engine.is_finished() && !self.was_finished;
         if just_finished {
             self.was_finished = true;
             self.left_mouse_held = false;
+            self.sync_raw_input_capture();
             if !self.is_scripted {
                 self.on_interactive_round_finished();
             }
@@ -920,16 +1228,28 @@ impl AimApp {
         self.target_yaws_rad.clear();
         self.target_head_flashes.clear();
         self.target_health_ratios.clear();
+        self.target_pill_half_lengths.clear();
         for target in self.engine.targets() {
-            if let Some(inst) =
+            if let Some(mut inst) =
                 TargetRenderInstance::from_target_state_with_cosmetics(target, &self.cosmetics)
             {
-                self.target_instances.push(inst);
-                let kind = match target.archetype {
-                    BotArchetype::Sphere => TargetMeshKind::Sphere,
-                    BotArchetype::Headshot { .. } => TargetMeshKind::Humanoid,
+                let (kind, pill_half_len) = match target.archetype {
+                    BotArchetype::Sphere => (TargetMeshKind::Sphere, 0.0),
+                    BotArchetype::Headshot { .. } => (TargetMeshKind::Humanoid, 0.0),
+                    BotArchetype::Pill { radius, height } => {
+                        let r = if radius.is_finite() && radius > 0.0 {
+                            radius as f32
+                        } else {
+                            inst.center_radius[3]
+                        };
+                        inst.center_radius[3] = r;
+                        let half_len = 0.5 * (height as f32 - 2.0 * r).max(0.0);
+                        (TargetMeshKind::Pill, half_len)
+                    }
                 };
+                self.target_instances.push(inst);
                 self.target_kinds.push(kind);
+                self.target_pill_half_lengths.push(pill_half_len);
                 self.target_yaws_rad.push(target.yaw_rad);
                 let hf = if target.head_flash_secs.is_finite() && HIT_FLASH_DURATION_SECS > 0.0 {
                     (target.head_flash_secs / HIT_FLASH_DURATION_SECS).clamp(0.0, 1.0)
@@ -955,26 +1275,53 @@ impl AimApp {
         } else {
             16.0 / 9.0
         };
+        let ui_interactive = self.ui_state.is_ui_interactive(self.is_scripted);
+        let ui_force_refresh = ui_interactive != self.last_ui_interactive;
+        self.last_ui_interactive = ui_interactive;
+
+        // Late latching: consume newest 8kHz raw mouse deltas/clicks right before building view_proj.
+        if !self.is_scripted {
+            self.drain_raw_input();
+        }
+
         let snapshot = RenderSnapshot {
             view_proj: self.camera.view_proj_f32(aspect),
             targets: &self.target_instances,
             crosshair: self.crosshair,
-            hitmarker_alpha: self.hitmarker_alpha,
-            show_crosshair: !self.ui_state.is_ui_interactive(self.is_scripted)
-                && (self.is_scripted || !self.engine.is_finished()),
+            hitmarker_alpha: self.hitmarker.alpha,
+            show_crosshair: !ui_interactive && (self.is_scripted || !self.engine.is_finished()),
         };
         let depth = self.engine.config().kind.arena_depth();
+        let show_viewmodel = self.cosmetics.show_weapon
+            && matches!(
+                self.ui_state.phase,
+                AppPhase::Playing | AppPhase::Countdown { .. } | AppPhase::Paused
+            );
+        let viewmodel = WeaponViewmodelState {
+            visible: show_viewmodel,
+            hand: self.cosmetics.weapon_hand,
+            recoil: self.weapon_recoil,
+            sway: self.weapon_sway,
+            ads_blend: self.weapon_ads_blend,
+        };
         let effects = FrameEffects {
             dt_secs: dt_secs as f32,
             target_kinds: &self.target_kinds,
             target_yaws_rad: &self.target_yaws_rad,
             target_head_flashes: &self.target_head_flashes,
             target_health_ratios: &self.target_health_ratios,
+            target_pill_half_lengths: &self.target_pill_half_lengths,
             impulses: &[],
             crosshair_override: Some(self.crosshair_builder),
             cosmetics_override: Some(self.cosmetics),
             post_processing_fx: Some(self.render_options.post_processing_fx),
             arena_bounds: Some((depth.arena_bounds_min, depth.arena_bounds_max)),
+            world_brushes: None,
+            hitmarker: Some(self.hitmarker),
+            shot_vision: None,
+            viewmodel: Some(viewmodel),
+            ui_max_hz: if ui_interactive { None } else { Some(90) },
+            ui_force_refresh,
         };
 
         let stats = *self.engine.stats();
@@ -1001,6 +1348,8 @@ impl AimApp {
         let cosmetics = &mut self.cosmetics;
         let render_options = &mut self.render_options;
         let audio_cfg = &mut self.audio_cfg;
+        let ui_scale = &mut self.ui_scale;
+        let hud_mode = &mut self.hud_mode;
 
         let render_result = {
             let renderer = self.renderer.as_mut().expect("renderer initialized");
@@ -1016,6 +1365,8 @@ impl AimApp {
                     cosmetics,
                     render_options,
                     audio_cfg,
+                    ui_scale,
+                    hud_mode,
                     stats,
                     scorecard,
                     hud_summary,
@@ -1050,6 +1401,9 @@ impl AimApp {
             self.audio
                 .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
         }
+        if ui_res.any_pref_changed() {
+            self.save_user_prefs_if_configured();
+        }
         if let Some(action) = ui_res.action {
             self.handle_ui_action(action, event_loop);
             if self.exited {
@@ -1063,10 +1417,9 @@ impl AimApp {
                 if !self.is_scripted && self.render_options.fps_limit > 0 {
                     let target_dur =
                         Duration::from_secs_f64(1.0 / self.render_options.fps_limit as f64);
-                    let elapsed = frame_start.elapsed();
-                    if elapsed < target_dur {
-                        std::thread::sleep(target_dur - elapsed);
-                    }
+                    let deadline_ticks = frame_start_ticks
+                        .saturating_add(self.frame_pacer.duration_to_ticks(target_dur));
+                    self.frame_pacer.wait_until_deadline(deadline_ticks);
                 }
                 let frame_end = Instant::now();
                 let frame_ns = match self.last_frame_end.replace(frame_end) {
@@ -1177,10 +1530,13 @@ impl ApplicationHandler for AimApp {
             };
 
             // Create hidden first so winit's on_create() never calls ShowWindow at CW_USEDEFAULT on Dell.
+            let min_w = 960.0_f64.min(self.cfg.window_width as f64);
+            let min_h = 600.0_f64.min(self.cfg.window_height as f64);
             let mut attrs = Window::default_attributes()
                 .with_title("aimtrainer")
                 .with_position(PhysicalPosition::new(plan.x, plan.y))
                 .with_inner_size(PhysicalSize::new(plan.width, plan.height))
+                .with_min_inner_size(LogicalSize::new(min_w, min_h))
                 .with_visible(false)
                 .with_active(!self.background_mode);
             #[cfg(windows)]
@@ -1191,12 +1547,15 @@ impl ApplicationHandler for AimApp {
             self.placement_plan = Some(plan);
             attrs
         } else {
+            let min_w = 960.0_f64.min(self.cfg.window_width as f64);
+            let min_h = 600.0_f64.min(self.cfg.window_height as f64);
             Window::default_attributes()
                 .with_title("aimtrainer")
                 .with_inner_size(LogicalSize::new(
                     self.cfg.window_width,
                     self.cfg.window_height,
                 ))
+                .with_min_inner_size(LogicalSize::new(min_w, min_h))
         };
 
         let window = match event_loop.create_window(attrs) {
@@ -1279,6 +1638,7 @@ impl ApplicationHandler for AimApp {
     ) {
         if !self.is_scripted
             && self.is_look_allowed()
+            && !self.raw_input.is_capture_active()
             && let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
         {
             self.on_mouse_motion(dx, dy);
@@ -1332,6 +1692,22 @@ impl ApplicationHandler for AimApp {
                 {
                     return;
                 }
+                if !is_synthetic
+                    && key_ev.state == ElementState::Pressed
+                    && !key_ev.repeat
+                    && !self.is_scripted
+                    && matches!(
+                        self.ui_state.phase,
+                        AppPhase::Playing | AppPhase::Countdown { .. } | AppPhase::Paused
+                    )
+                    && matches!(key_ev.logical_key, Key::Character(ref c) if c.eq_ignore_ascii_case("h"))
+                {
+                    self.cosmetics.weapon_hand = self.cosmetics.weapon_hand.toggled();
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.set_cosmetics(self.cosmetics);
+                    }
+                    return;
+                }
                 if self.ui_state.is_ui_interactive(self.is_scripted)
                     && let Some(renderer) = &mut self.renderer
                 {
@@ -1343,7 +1719,9 @@ impl ApplicationHandler for AimApp {
                     if let Some(renderer) = &mut self.renderer {
                         let _ = renderer.handle_window_event(&event);
                     }
-                } else {
+                } else if !self.raw_input.is_capture_active()
+                    || !matches!(button, MouseButton::Left | MouseButton::Right)
+                {
                     self.handle_play_or_countdown_mouse_input(button, state);
                 }
             }
@@ -1904,5 +2282,88 @@ mod tests {
             aim_core::scenario::ScenarioKind::Gridshot.arena_depth(),
             aim_core::scenario::ScenarioKind::SmoothPill.arena_depth()
         );
+    }
+
+    #[test]
+    fn escape_in_sens_finder_review_and_summary_returns_to_main_menu_cleanly() {
+        let mut cfg = AppConfig::default();
+        cfg.sensitivity.in_game_sens = 1.75;
+        let mut app = AimApp::new(cfg);
+
+        for phase in [
+            AppPhase::SensFinderRoundReview,
+            AppPhase::SensFinderPhase1Prompt,
+            AppPhase::SensFinderSummary,
+        ] {
+            app.apply_ui_action(UiAction::StartSensFinder);
+            app.ui_state.phase = phase;
+            assert!(app.handle_escape_key());
+            assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+            assert!(app.ui_state.finder_session.is_none());
+            assert!((app.sens_cfg.in_game_sens - 1.75).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn export_stats_csv_action_writes_sibling_csv_and_sets_status() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "calibre_csv_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = AppConfig {
+            telemetry_json: Some(tmp_dir.join("run.json")),
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+        app.ui_state.phase = AppPhase::PlaylistComplete;
+        simulate_engine_round(&mut app);
+
+        app.apply_ui_action(UiAction::ExportStatsCsv);
+        let csv_path = tmp_dir.join("telemetry_stats_gridshot.csv");
+        assert!(csv_path.exists());
+        let contents = fs::read_to_string(&csv_path).unwrap();
+        assert!(contents.starts_with(aim_core::replay::STATS_CSV_HEADER));
+        assert!(contents.contains("Gridshot"));
+        assert!(
+            app.ui_state
+                .export_status
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("Exported ")
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn deagle_hand_swap_flips_miss_muzzle_and_shot_triggers_recoil() {
+        let mut app = AimApp::new(AppConfig::default());
+        assert_eq!(app.cosmetics.weapon_hand, WeaponHand::Right);
+        assert!(app.cosmetics.show_weapon);
+
+        app.ui_state.phase = AppPhase::Playing;
+        app.focused = true;
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        assert!(
+            (app.weapon_recoil - 1.0).abs() < 1e-6,
+            "shot should trigger full Deagle recoil kick"
+        );
+
+        let right_miss = build_miss_hit_effect_for_hand(
+            &app.camera,
+            app.cosmetics.miss_target_color,
+            WeaponHand::Right,
+        );
+        let left_miss = build_miss_hit_effect_for_hand(
+            &app.camera,
+            app.cosmetics.miss_target_color,
+            WeaponHand::Left,
+        );
+        assert!(right_miss.origin_kind[0] > 0.0);
+        assert!(left_miss.origin_kind[0] < 0.0);
+        assert!((right_miss.origin_kind[0] + left_miss.origin_kind[0]).abs() < 1e-5);
     }
 }

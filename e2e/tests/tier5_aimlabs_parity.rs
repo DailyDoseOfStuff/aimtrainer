@@ -12,7 +12,8 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(15);
 const GPU_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[test]
-fn t5_01_cli_discovery_and_18_scenario_normalization() {
+fn t5_01_cli_discovery_and_34_scenario_normalization() {
+    assert_eq!(ALL_SCENARIO_SLUGS.len(), 34);
     let help = run_cli(["--help"], CLI_TIMEOUT);
     assert!(help.success, "--help failed: {}", help.stderr);
     for slug in ALL_SCENARIO_SLUGS {
@@ -78,6 +79,18 @@ fn t5_01_cli_discovery_and_18_scenario_normalization() {
         ("headshot_precision", "headshot"),
         ("blinkshot", "blinkshot"),
         ("pulseshot", "blinkshot"),
+        ("wide_wall", "wide_wall"),
+        ("vt_1w3ts", "wide_wall"),
+        ("pasu", "pasu"),
+        ("close_fast_strafes", "close_fast_strafes"),
+        ("air_aether", "air_aether"),
+        ("pokeball", "pokeball"),
+        ("vox_target_switch", "vox_target_switch"),
+        ("valorant_head_peek", "valorant_head_peek"),
+        ("cs2_angle_hold", "cs2_angle_hold"),
+        ("reflex_flick", "reflex_flick"),
+        ("decisionshot", "decisionshot"),
+        ("audiospatial", "audiospatial"),
     ] {
         assert_eq!(normalize_scenario_name(raw), expected, "alias '{raw}'");
     }
@@ -212,6 +225,54 @@ fn t5_03_random_path_deep_depth_mixed_analytics() {
         } else {
             assert!(sc.kill_total > 0, "{scenario} mixed kill_total=0");
             assert!(sc.flick_error.sample_count > 0);
+        }
+    }
+}
+
+#[test]
+fn t5_04_extended_modes_smoke_background_runs() {
+    let dir = TempTestDir::new("t5_04");
+    for (scenario, is_tracking) in [
+        ("wide_wall", false),
+        ("pokeball", false),
+        ("vox_target_switch", false),
+        ("close_fast_strafes", true),
+        ("reflex_flick", false),
+        ("audiospatial", false),
+    ] {
+        let tel = dir.child(&format!("{scenario}.json"));
+        let (_, r, raw) = run_scripted(
+            [
+                "--game",
+                "aimlab",
+                "--sens",
+                "0.42",
+                "--dpi",
+                "800",
+                "--scenario",
+                scenario,
+                "--scripted-profile",
+                "aim-hits",
+                "--present-mode",
+                "immediate",
+                "--duration",
+                "1.5",
+                "--background-test",
+                "--monitor",
+                "laptop",
+            ],
+            &tel,
+            GPU_TIMEOUT,
+        );
+        assert_eq!(normalize_scenario_name(&r.scenario), scenario);
+        assert!(r.telemetry.sample_count > 0);
+        assert!(r.stats.hits > 0, "{scenario} expected hits > 0");
+        let _ = validate_f12_memory_schema(&raw, &r);
+        let sc = validate_f13_analytics_schema(&raw, &r);
+        if is_tracking {
+            assert!(sc.tracking.otr > 0.1, "{scenario} otr={}", sc.tracking.otr);
+        } else {
+            assert!(sc.kill_total > 0, "{scenario} kill_total=0");
         }
     }
 }

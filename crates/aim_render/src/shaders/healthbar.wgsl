@@ -56,7 +56,8 @@ fn vs_main(
     let corner = corners[vid];
     let center = inst.model_col3.xyz;
     let raw_radius = max(inst.extra_params.z, 0.05);
-    let bar_center = center + vec3<f32>(0.0, raw_radius * 1.35, 0.0);
+    let pill_offset = select(0.0, max(inst.extra_params.w, 0.0), inst.shade_params.z > 1.5);
+    let bar_center = center + vec3<f32>(0.0, pill_offset + raw_radius * 1.35, 0.0);
 
     let to_cam = normalize(frame.camera_pos.xyz - bar_center);
     let up_ref = select(

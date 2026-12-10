@@ -1,4 +1,4 @@
-use std::f32::consts::FRAC_PI_4;
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
@@ -6,21 +6,23 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::arena::{
     ARENA_BOUNDS_MAX, ARENA_BOUNDS_MIN, ArenaVertex, HumanoidMeshParts, MAX_IMPULSES_PER_FRAME,
-    MAX_PARTICLES, MAX_TARGET_INSTANCES, SphereVertex, build_arena_mesh,
-    build_arena_mesh_with_bounds, build_humanoid_mesh_with_parts, build_uv_sphere,
+    MAX_PARTICLES, MAX_TARGET_INSTANCES, SURFACE_CEILING, SURFACE_FLOOR, SURFACE_SIDE_WALL,
+    SphereVertex, WeaponVertex, build_arena_mesh, build_arena_mesh_with_bounds, build_deagle_mesh,
+    build_humanoid_mesh_with_parts, build_pill_mesh, build_uv_sphere,
 };
 use crate::config::{
     ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, CrosshairStyle, FrameEffects,
-    HitEffectEvent, OffscreenEffectStep, OffscreenRenderReport, PresentModePreference, RenderError,
-    RenderSnapshot, RenderTimings, RendererConfig, TargetComputeMeta, TargetMeshKind,
-    TargetRenderInstance, VramStats,
+    HitEffectEvent, HitmarkerState, OffscreenEffectStep, OffscreenRenderReport,
+    PresentModePreference, RenderError, RenderSnapshot, RenderTimings, RendererConfig,
+    ShotVisionOverlay, TargetComputeMeta, TargetMeshKind, TargetRenderInstance, VramStats,
+    WeaponHand, WeaponViewmodelState, build_crosshair_geometry,
 };
 use crate::memory::{ProcessMemoryStats, query_process_memory_stats};
 use crate::ui::UiOverlay;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-const MAX_OVERLAY_QUADS: usize = 24;
+const MAX_OVERLAY_QUADS: usize = 64;
 const PARTICLES_PER_IMPULSE: u32 = 16;
 
 #[repr(C)]
@@ -34,6 +36,15 @@ struct FrameUniforms {
     arena_sky_tint: [f32; 4],
     hit_target_color: [f32; 4],
     target_material: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct WeaponUniforms {
+    view_proj: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    light_dir: [f32; 4],
+    params: [f32; 4],
 }
 
 #[repr(C)]
@@ -82,6 +93,7 @@ struct ParticleMetaGpu {
 struct OverlayQuad {
     center_half: [f32; 4],
     angle_pad: [f32; 4],
+    extra: [f32; 4],
     color: [f32; 4],
 }
 
@@ -166,17 +178,40 @@ impl PostFxTarget {
     }
 }
 
+struct CustomReticle {
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
 struct SceneCore {
     arena_vb: wgpu::Buffer,
     arena_ib: wgpu::Buffer,
     arena_index_count: u32,
     current_arena_bounds: ([f32; 3], [f32; 3]),
+    brush_vb: Option<wgpu::Buffer>,
+    brush_ib: Option<wgpu::Buffer>,
+    brush_vb_cap: u64,
+    brush_ib_cap: u64,
+    brush_index_count: u32,
+    last_world_brushes_sig: Option<(usize, usize)>,
     sphere_vb: wgpu::Buffer,
     sphere_ib: wgpu::Buffer,
     sphere_index_count: u32,
     humanoid_vb: wgpu::Buffer,
     humanoid_ib: wgpu::Buffer,
     humanoid_parts: HumanoidMeshParts,
+    pill_vb: wgpu::Buffer,
+    pill_ib: wgpu::Buffer,
+    pill_index_count: u32,
+    weapon_vb: wgpu::Buffer,
+    weapon_ib: wgpu::Buffer,
+    weapon_index_count: u32,
+    weapon_uniform_buf: wgpu::Buffer,
+    weapon_bind_group: wgpu::BindGroup,
+    weapon_pipeline_right: wgpu::RenderPipeline,
+    weapon_pipeline_left: wgpu::RenderPipeline,
     target_input_buf: wgpu::Buffer,
     target_meta_buf: wgpu::Buffer,
     target_gpu_buf: wgpu::Buffer,
@@ -199,6 +234,10 @@ struct SceneCore {
     healthbar_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    custom_reticle_pipeline: wgpu::RenderPipeline,
+    custom_reticle_sampler: wgpu::Sampler,
+    custom_reticle: Option<CustomReticle>,
+    custom_reticle_enabled: bool,
     post_fx_bgl: wgpu::BindGroupLayout,
     post_fx_sampler: wgpu::Sampler,
     post_fx_pipeline: wgpu::RenderPipeline,
@@ -256,6 +295,40 @@ impl SceneCore {
                 bytemuck::cast_slice(&humanoid_indices),
             );
             (vb, ib, parts)
+        };
+
+        let (pill_vb, pill_ib, pill_index_count) = {
+            let (pill_verts, pill_indices) = build_pill_mesh(16, 24);
+            let vb = create_buffer_init(
+                device,
+                "pill_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&pill_verts),
+            );
+            let ib = create_buffer_init(
+                device,
+                "pill_ib",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(&pill_indices),
+            );
+            (vb, ib, pill_indices.len() as u32)
+        };
+
+        let (weapon_vb, weapon_ib, weapon_index_count) = {
+            let (weapon_verts, weapon_indices) = build_deagle_mesh();
+            let vb = create_buffer_init(
+                device,
+                "weapon_vb",
+                wgpu::BufferUsages::VERTEX,
+                bytemuck::cast_slice(&weapon_verts),
+            );
+            let ib = create_buffer_init(
+                device,
+                "weapon_ib",
+                wgpu::BufferUsages::INDEX,
+                bytemuck::cast_slice(&weapon_indices),
+            );
+            (vb, ib, weapon_indices.len() as u32)
         };
 
         let target_input_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -328,6 +401,13 @@ impl SceneCore {
         let overlay_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay_uniform_buf"),
             size: std::mem::size_of::<OverlayUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let weapon_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("weapon_uniform_buf"),
+            size: std::mem::size_of::<WeaponUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -531,6 +611,15 @@ impl SceneCore {
             }],
         });
 
+        let weapon_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("weapon_bind_group"),
+            layout: &uniform_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: weapon_uniform_buf.as_entire_binding(),
+            }],
+        });
+
         let scene_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("scene_pipeline_layout"),
@@ -561,6 +650,10 @@ impl SceneCore {
         let post_fx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post_fx_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/post_fx.wgsl").into()),
+        });
+        let weapon_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("weapon_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/weapon.wgsl").into()),
         });
 
         let arena_vertex_layout = wgpu::VertexBufferLayout {
@@ -901,6 +994,48 @@ impl SceneCore {
                 },
             ],
         });
+        let custom_reticle_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("custom_reticle_pipeline_layout"),
+                bind_group_layouts: &[Some(&uniform_bgl), Some(&post_fx_bgl)],
+                immediate_size: 0,
+            });
+        let custom_reticle_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("custom_reticle_pipeline"),
+                layout: Some(&custom_reticle_layout),
+                vertex: wgpu::VertexState {
+                    module: &overlay_shader,
+                    entry_point: Some("vs_reticle"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &overlay_shader,
+                    entry_point: Some("fs_reticle"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &color_target_alpha,
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        let custom_reticle_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("custom_reticle_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let post_fx_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post_fx_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -942,17 +1077,97 @@ impl SceneCore {
             cache: None,
         });
 
+        let weapon_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<WeaponVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 12,
+                    shader_location: 1,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 24,
+                    shader_location: 2,
+                },
+            ],
+        };
+        let weapon_depth_stencil = Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        });
+        let make_weapon_pipeline = |label: &str, front_face: wgpu::FrontFace| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&scene_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &weapon_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(weapon_vertex_layout.clone())],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face,
+                    cull_mode: Some(wgpu::Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: weapon_depth_stencil.clone(),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &weapon_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &color_target_opaque,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let weapon_pipeline_right =
+            make_weapon_pipeline("weapon_pipeline_right", wgpu::FrontFace::Ccw);
+        let weapon_pipeline_left =
+            make_weapon_pipeline("weapon_pipeline_left", wgpu::FrontFace::Cw);
+
         Self {
             arena_vb,
             arena_ib,
             arena_index_count,
             current_arena_bounds: (ARENA_BOUNDS_MIN, ARENA_BOUNDS_MAX),
+            brush_vb: None,
+            brush_ib: None,
+            brush_vb_cap: 0,
+            brush_ib_cap: 0,
+            brush_index_count: 0,
+            last_world_brushes_sig: None,
             sphere_vb,
             sphere_ib,
             sphere_index_count,
             humanoid_vb,
             humanoid_ib,
             humanoid_parts,
+            pill_vb,
+            pill_ib,
+            pill_index_count,
+            weapon_vb,
+            weapon_ib,
+            weapon_index_count,
+            weapon_uniform_buf,
+            weapon_bind_group,
+            weapon_pipeline_right,
+            weapon_pipeline_left,
             target_input_buf,
             target_meta_buf,
             target_gpu_buf,
@@ -975,6 +1190,10 @@ impl SceneCore {
             healthbar_pipeline,
             particle_pipeline,
             overlay_pipeline,
+            custom_reticle_pipeline,
+            custom_reticle_sampler,
+            custom_reticle: None,
+            custom_reticle_enabled: false,
             post_fx_bgl,
             post_fx_sampler,
             post_fx_pipeline,
@@ -982,13 +1201,196 @@ impl SceneCore {
         }
     }
 
+    pub(crate) fn set_world_brushes_if_changed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        brushes: &[aim_core::formats::BrushMesh],
+    ) {
+        let sig = (brushes.as_ptr() as usize, brushes.len());
+        if self.last_world_brushes_sig != Some(sig) {
+            self.set_world_brushes(device, queue, brushes);
+        }
+    }
+
+    pub(crate) fn set_world_brushes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        brushes: &[aim_core::formats::BrushMesh],
+    ) {
+        self.last_world_brushes_sig = Some((brushes.as_ptr() as usize, brushes.len()));
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        for brush in brushes {
+            if brush.vertices.is_empty() || brush.indices.len() < 3 {
+                continue;
+            }
+            let base = verts.len() as u32;
+            let has_normals = brush.normals.len() == brush.vertices.len();
+            for (i, &pos) in brush.vertices.iter().enumerate() {
+                let normal = if has_normals {
+                    brush.normals[i]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let surface_kind = if normal[1].abs() > 0.7 {
+                    if normal[1] > 0.0 {
+                        SURFACE_FLOOR
+                    } else {
+                        SURFACE_CEILING
+                    }
+                } else {
+                    SURFACE_SIDE_WALL
+                };
+                verts.push(ArenaVertex {
+                    position: pos,
+                    normal,
+                    surface_kind,
+                    _pad: 0,
+                });
+            }
+            let vert_count = brush.vertices.len() as u32;
+            for tri in brush.indices.as_chunks::<3>().0 {
+                if tri[0] < vert_count && tri[1] < vert_count && tri[2] < vert_count {
+                    indices.push(base + tri[0]);
+                    indices.push(base + tri[1]);
+                    indices.push(base + tri[2]);
+                }
+            }
+        }
+
+        if verts.is_empty() || indices.is_empty() {
+            self.brush_index_count = 0;
+            return;
+        }
+
+        let vb_bytes = bytemuck::cast_slice(&verts);
+        let ib_bytes = bytemuck::cast_slice(&indices);
+
+        if self.brush_vb_cap >= vb_bytes.len() as u64
+            && let Some(vb) = &self.brush_vb
+        {
+            queue.write_buffer(vb, 0, vb_bytes);
+        } else {
+            self.brush_vb = Some(create_buffer_init(
+                device,
+                "world_brush_vb",
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                vb_bytes,
+            ));
+            self.brush_vb_cap = vb_bytes.len() as u64;
+        }
+
+        if self.brush_ib_cap >= ib_bytes.len() as u64
+            && let Some(ib) = &self.brush_ib
+        {
+            queue.write_buffer(ib, 0, ib_bytes);
+        } else {
+            self.brush_ib = Some(create_buffer_init(
+                device,
+                "world_brush_ib",
+                wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                ib_bytes,
+            ));
+            self.brush_ib_cap = ib_bytes.len() as u64;
+        }
+
+        self.brush_index_count = indices.len() as u32;
+    }
+
+    pub(crate) fn set_custom_crosshair_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let expected_len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || expected_len == 0 || rgba.len() != expected_len {
+            self.custom_reticle = None;
+            self.custom_reticle_enabled = false;
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("custom_crosshair_tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("custom_crosshair_bind_group"),
+            layout: &self.post_fx_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.custom_reticle_sampler),
+                },
+            ],
+        });
+        self.custom_reticle = Some(CustomReticle {
+            _texture: texture,
+            bind_group,
+            width,
+            height,
+        });
+        self.custom_reticle_enabled = true;
+    }
+
     fn vram_stats(&self, render_target_bytes: u64) -> VramStats {
+        let brush_bytes = self.brush_vb.as_ref().map_or(0, wgpu::Buffer::size)
+            + self.brush_ib.as_ref().map_or(0, wgpu::Buffer::size);
+        let reticle_bytes = self
+            .custom_reticle
+            .as_ref()
+            .map_or(0, |r| r.width as u64 * r.height as u64 * 4);
         let static_geometry_bytes = self.arena_vb.size()
             + self.arena_ib.size()
             + self.sphere_vb.size()
             + self.sphere_ib.size()
             + self.humanoid_vb.size()
-            + self.humanoid_ib.size();
+            + self.humanoid_ib.size()
+            + self.pill_vb.size()
+            + self.pill_ib.size()
+            + self.weapon_vb.size()
+            + self.weapon_ib.size()
+            + brush_bytes
+            + reticle_bytes;
         let target_buffers_bytes =
             self.target_input_buf.size() + self.target_meta_buf.size() + self.target_gpu_buf.size();
         let particle_buffers_bytes = self.particle_state_buf.size()
@@ -997,7 +1399,8 @@ impl SceneCore {
             + self.particle_meta_buf.size();
         let uniform_bytes = self.frame_uniform_buf.size()
             + self.overlay_uniform_buf.size()
-            + self.sim_uniform_buf.size();
+            + self.sim_uniform_buf.size()
+            + self.weapon_uniform_buf.size();
         let total_bytes = static_geometry_bytes
             + target_buffers_bytes
             + particle_buffers_bytes
@@ -1014,14 +1417,19 @@ impl SceneCore {
     }
 
     #[cfg(test)]
-    fn all_buffer_usages(&self) -> [(&'static str, wgpu::BufferUsages); 16] {
-        [
+    fn all_buffer_usages(&self) -> Vec<(&'static str, wgpu::BufferUsages)> {
+        let mut usages = vec![
             ("arena_vb", self.arena_vb.usage()),
             ("arena_ib", self.arena_ib.usage()),
             ("sphere_vb", self.sphere_vb.usage()),
             ("sphere_ib", self.sphere_ib.usage()),
             ("humanoid_vb", self.humanoid_vb.usage()),
             ("humanoid_ib", self.humanoid_ib.usage()),
+            ("pill_vb", self.pill_vb.usage()),
+            ("pill_ib", self.pill_ib.usage()),
+            ("weapon_vb", self.weapon_vb.usage()),
+            ("weapon_ib", self.weapon_ib.usage()),
+            ("weapon_uniform_buf", self.weapon_uniform_buf.usage()),
             ("target_input_buf", self.target_input_buf.usage()),
             ("target_meta_buf", self.target_meta_buf.usage()),
             ("target_gpu_buf", self.target_gpu_buf.usage()),
@@ -1032,7 +1440,14 @@ impl SceneCore {
             ("sim_uniform_buf", self.sim_uniform_buf.usage()),
             ("frame_uniform_buf", self.frame_uniform_buf.usage()),
             ("overlay_uniform_buf", self.overlay_uniform_buf.usage()),
-        ]
+        ];
+        if let Some(vb) = &self.brush_vb {
+            usages.push(("brush_vb", vb.usage()));
+        }
+        if let Some(ib) = &self.brush_ib {
+            usages.push(("brush_ib", ib.usage()));
+        }
+        usages
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1046,14 +1461,18 @@ impl SceneCore {
         target_yaws_rad: &[f32],
         target_head_flashes: &[f32],
         target_health_ratios: &[f32],
+        target_pill_half_lengths: &[f32],
         impulses: &[HitEffectEvent],
         crosshair_override: Option<CrosshairBuilderConfig>,
         cosmetics: &ArenaTargetCosmetics,
         arena_bounds: Option<([f32; 3], [f32; 3])>,
+        hitmarker: Option<HitmarkerState>,
+        shot_vision: Option<ShotVisionOverlay>,
+        viewmodel: Option<WeaponViewmodelState>,
         dt_secs: f32,
         elapsed_secs: f32,
         frame_index: u32,
-    ) -> (u32, u32, u32) {
+    ) -> (u32, u32, u32, bool, Option<WeaponHand>) {
         if let Some((min, max)) = arena_bounds {
             let valid = min.iter().all(|v| v.is_finite())
                 && max.iter().all(|v| v.is_finite())
@@ -1119,10 +1538,17 @@ impl SceneCore {
                 };
                 let raw_hr = target_health_ratios.get(i).copied().unwrap_or(-1.0);
                 let health_ratio = if raw_hr.is_finite() { raw_hr } else { -1.0 };
+                let raw_ph = target_pill_half_lengths.get(i).copied().unwrap_or(0.0);
+                let pill_half_len = if raw_ph.is_finite() {
+                    raw_ph.max(0.0)
+                } else {
+                    0.0
+                };
                 meta.mesh_kind = kind as u32;
                 meta.yaw_bits = yaw.to_bits();
                 meta.head_flash_bits = head_flash.to_bits();
                 meta.health_ratio_bits = health_ratio.to_bits();
+                meta.pill_half_len_bits = pill_half_len.to_bits();
             }
             queue.write_buffer(
                 &self.target_meta_buf,
@@ -1152,9 +1578,24 @@ impl SceneCore {
         };
         queue.write_buffer(&self.sim_uniform_buf, 0, bytemuck::bytes_of(&sim_uniforms));
 
-        let (overlay_uniforms, overlay_quad_count) =
-            pack_overlay_quads(width, height, snapshot, crosshair_override);
-        if overlay_quad_count > 0 {
+        let reticle_dims = if snapshot.show_crosshair && self.custom_reticle_enabled {
+            self.custom_reticle
+                .as_ref()
+                .map(|r| (r.width as f32, r.height as f32))
+        } else {
+            None
+        };
+        let draw_custom_reticle = reticle_dims.is_some();
+        let (overlay_uniforms, overlay_quad_count) = pack_overlay_quads(
+            width,
+            height,
+            snapshot,
+            crosshair_override,
+            hitmarker,
+            shot_vision,
+            reticle_dims,
+        );
+        if overlay_quad_count > 0 || draw_custom_reticle {
             queue.write_buffer(
                 &self.overlay_uniform_buf,
                 0,
@@ -1162,10 +1603,70 @@ impl SceneCore {
             );
         }
 
+        let weapon_draw = viewmodel.filter(|vm| vm.visible).map(|vm| {
+            let safe_aspect = if height > 0 {
+                (width as f32 / height as f32).clamp(0.5, 4.0)
+            } else {
+                16.0 / 9.0
+            };
+            let hand_sign = vm.hand.sign_x();
+            let recoil = if vm.recoil.is_finite() {
+                vm.recoil.clamp(0.0, 1.5)
+            } else {
+                0.0
+            };
+            let ads = if vm.ads_blend.is_finite() {
+                vm.ads_blend.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let sway_x = if vm.sway[0].is_finite() {
+                vm.sway[0].clamp(-0.04, 0.04)
+            } else {
+                0.0
+            };
+            let sway_y = if vm.sway[1].is_finite() {
+                vm.sway[1].clamp(-0.04, 0.04)
+            } else {
+                0.0
+            };
+
+            let aspect_scale_x = (safe_aspect / (16.0 / 9.0)).clamp(0.76, 1.0);
+            let base_x = (0.205 * aspect_scale_x * (1.0 - 0.16 * ads)) * hand_sign + sway_x;
+            let base_y = -0.175 + 0.014 * ads + 0.013 * recoil + sway_y;
+            let base_z = -0.41 + 0.025 * ads + 0.028 * recoil;
+
+            let yaw = (0.075 * (1.0 - 0.25 * ads)) * hand_sign;
+            let pitch = 0.025 + 0.15 * recoil;
+            let roll = (-0.055 + 0.05 * recoil) * hand_sign;
+
+            let vm_proj = glam::camera::rh::proj::directx::perspective(
+                56.0_f32.to_radians(),
+                safe_aspect,
+                0.02,
+                4.0,
+            );
+            let rot = Mat4::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll);
+            let model = Mat4::from_translation(Vec3::new(base_x, base_y, base_z)) * rot;
+            let slide_blowback = 0.046 * recoil;
+            let muzzle_flash = ((recoil - 0.65) / 0.35).clamp(0.0, 1.0);
+            let light = Vec3::new(0.42, 0.84, 0.55).normalize();
+            let uniforms = WeaponUniforms {
+                view_proj: vm_proj.to_cols_array_2d(),
+                model: model.to_cols_array_2d(),
+                light_dir: [light.x, light.y, light.z, 0.0],
+                params: [hand_sign, slide_blowback, muzzle_flash, 0.0],
+            };
+            queue.write_buffer(&self.weapon_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            vm.hand
+        });
+
         (
             instance_count as u32,
             impulse_count as u32,
             overlay_quad_count,
+            draw_custom_reticle,
+            weapon_draw,
         )
     }
 
@@ -1242,6 +1743,14 @@ impl SceneCore {
         rpass.set_index_buffer(self.arena_ib.slice(..), wgpu::IndexFormat::Uint16);
         rpass.draw_indexed(0..self.arena_index_count, 0, 0..1);
 
+        if self.brush_index_count > 0
+            && let (Some(vb), Some(ib)) = (&self.brush_vb, &self.brush_ib)
+        {
+            rpass.set_vertex_buffer(0, vb.slice(..));
+            rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            rpass.draw_indexed(0..self.brush_index_count, 0, 0..1);
+        }
+
         if instance_count > 0 {
             rpass.set_pipeline(&self.target_pipeline);
             rpass.set_bind_group(0, &self.frame_bind_group, &[]);
@@ -1302,6 +1811,15 @@ impl SceneCore {
                                 start..end,
                             );
                         }
+                        TargetMeshKind::Pill => {
+                            rpass.set_pipeline(&self.target_pipeline);
+                            rpass.set_vertex_buffer(0, self.pill_vb.slice(..));
+                            rpass.set_index_buffer(
+                                self.pill_ib.slice(..),
+                                wgpu::IndexFormat::Uint16,
+                            );
+                            rpass.draw_indexed(0..self.pill_index_count, 0, start..end);
+                        }
                     }
                     start = end;
                 }
@@ -1317,6 +1835,45 @@ impl SceneCore {
         rpass.set_bind_group(0, &self.frame_bind_group, &[]);
         rpass.set_vertex_buffer(0, self.particle_render_buf.slice(..));
         rpass.draw(0..6, 0..MAX_PARTICLES as u32);
+    }
+
+    fn encode_viewmodel_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        hand: WeaponHand,
+    ) {
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("aim_viewmodel_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        let pipeline = match hand {
+            WeaponHand::Right => &self.weapon_pipeline_right,
+            WeaponHand::Left => &self.weapon_pipeline_left,
+        };
+        rpass.set_pipeline(pipeline);
+        rpass.set_bind_group(0, &self.weapon_bind_group, &[]);
+        rpass.set_vertex_buffer(0, self.weapon_vb.slice(..));
+        rpass.set_index_buffer(self.weapon_ib.slice(..), wgpu::IndexFormat::Uint16);
+        rpass.draw_indexed(0..self.weapon_index_count, 0, 0..1);
     }
 
     fn encode_post_fx_pass(
@@ -1344,11 +1901,22 @@ impl SceneCore {
         rpass.draw(0..3, 0..1);
     }
 
-    fn encode_overlay_quads(&self, rpass: &mut wgpu::RenderPass<'_>, overlay_quad_count: u32) {
+    fn encode_overlay_quads(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        overlay_quad_count: u32,
+        draw_custom_reticle: bool,
+    ) {
         if overlay_quad_count > 0 {
             rpass.set_pipeline(&self.overlay_pipeline);
             rpass.set_bind_group(0, &self.overlay_bind_group, &[]);
             rpass.draw(0..6, 0..overlay_quad_count);
+        }
+        if draw_custom_reticle && let Some(ret) = &self.custom_reticle {
+            rpass.set_pipeline(&self.custom_reticle_pipeline);
+            rpass.set_bind_group(0, &self.overlay_bind_group, &[]);
+            rpass.set_bind_group(1, &ret.bind_group, &[]);
+            rpass.draw(0..6, 0..1);
         }
     }
 }
@@ -1630,6 +2198,21 @@ impl Renderer {
         }
     }
 
+    /// Uploads static map brushes once; `FrameEffects::world_brushes` also caches `(ptr, len)` to avoid redundant per-frame uploads.
+    pub fn set_world_brushes(&mut self, brushes: &[aim_core::formats::BrushMesh]) {
+        self.core
+            .set_world_brushes(&self.device, &self.queue, brushes);
+    }
+
+    pub fn set_custom_crosshair_rgba(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.core
+            .set_custom_crosshair_rgba(&self.device, &self.queue, width, height, rgba);
+    }
+
+    pub fn set_custom_crosshair_enabled(&mut self, enabled: bool) {
+        self.core.custom_reticle_enabled = enabled && self.core.custom_reticle.is_some();
+    }
+
     pub fn render(
         &mut self,
         snapshot: &RenderSnapshot<'_>,
@@ -1702,28 +2285,37 @@ impl Renderer {
         if let Some(post_fx) = effects.post_processing_fx {
             self.set_post_processing_fx(post_fx);
         }
+        if let Some(brushes) = effects.world_brushes {
+            self.core
+                .set_world_brushes_if_changed(&self.device, &self.queue, brushes);
+        }
         let active_crosshair = effects.crosshair_override.or(self.crosshair_override);
         let active_cosmetics = effects.cosmetics_override.unwrap_or(self.cosmetics);
 
         let width = self.surface_config.width;
         let height = self.surface_config.height;
-        let (instance_count, impulse_count, overlay_quad_count) = self.core.prepare_frame(
-            &self.queue,
-            width,
-            height,
-            snapshot,
-            effects.target_kinds,
-            effects.target_yaws_rad,
-            effects.target_head_flashes,
-            effects.target_health_ratios,
-            &merged_impulses[..total_impulses],
-            active_crosshair,
-            &active_cosmetics,
-            effects.arena_bounds,
-            dt_secs,
-            self.elapsed_secs,
-            frame_index,
-        );
+        let (instance_count, impulse_count, overlay_quad_count, draw_custom_reticle, weapon_draw) =
+            self.core.prepare_frame(
+                &self.queue,
+                width,
+                height,
+                snapshot,
+                effects.target_kinds,
+                effects.target_yaws_rad,
+                effects.target_head_flashes,
+                effects.target_health_ratios,
+                effects.target_pill_half_lengths,
+                &merged_impulses[..total_impulses],
+                active_crosshair,
+                &active_cosmetics,
+                effects.arena_bounds,
+                effects.hitmarker,
+                effects.shot_vision,
+                effects.viewmodel,
+                dt_secs,
+                self.elapsed_secs,
+                frame_index,
+            );
 
         let color_view = surface_texture
             .texture
@@ -1735,13 +2327,15 @@ impl Renderer {
                 label: Some("aim_frame_encoder"),
             });
 
-        let ui_frame = self.ui.prepare_and_upload(
+        let ui_frame = self.ui.prepare_and_upload_throttled(
             &self.window,
             &self.device,
             &self.queue,
             &mut encoder,
             width,
             height,
+            effects.ui_max_hz,
+            effects.ui_force_refresh,
             ui_callback,
         );
 
@@ -1755,6 +2349,14 @@ impl Renderer {
                 instance_count,
                 effects.target_kinds,
             );
+            if let Some(hand) = weapon_draw {
+                self.core.encode_viewmodel_pass(
+                    &mut encoder,
+                    &post_fx.view,
+                    &self.depth_view,
+                    hand,
+                );
+            }
             self.core
                 .encode_post_fx_pass(&mut encoder, &color_view, &post_fx.bind_group);
         } else {
@@ -1765,6 +2367,10 @@ impl Renderer {
                 instance_count,
                 effects.target_kinds,
             );
+            if let Some(hand) = weapon_draw {
+                self.core
+                    .encode_viewmodel_pass(&mut encoder, &color_view, &self.depth_view, hand);
+            }
         }
 
         {
@@ -1782,8 +2388,11 @@ impl Renderer {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
-            self.core
-                .encode_overlay_quads(&mut overlay_pass, overlay_quad_count);
+            self.core.encode_overlay_quads(
+                &mut overlay_pass,
+                overlay_quad_count,
+                draw_custom_reticle,
+            );
             self.ui.paint(
                 &mut overlay_pass.forget_lifetime(),
                 &ui_frame.paint_jobs,
@@ -1835,7 +2444,7 @@ impl Renderer {
             return Err(RenderError::InvalidDimensions { width, height });
         }
         pollster::block_on(Self::render_offscreen_test_with_effects_async(
-            width, height, steps, force_warp,
+            width, height, steps, force_warp, None,
         ))
     }
 
@@ -1844,6 +2453,7 @@ impl Renderer {
         height: u32,
         steps: &[OffscreenEffectStep<'_>],
         force_warp: bool,
+        custom_reticle: Option<(u32, u32, &[u8])>,
     ) -> Result<OffscreenRenderReport, RenderError> {
         let adapter = request_headless_adapter(force_warp).await?;
         let (device, queue) = adapter
@@ -1854,6 +2464,9 @@ impl Renderer {
             .await?;
 
         let mut core = SceneCore::new(&device, OFFSCREEN_FORMAT);
+        if let Some((rw, rh, rgba)) = custom_reticle {
+            core.set_custom_crosshair_rgba(&device, &queue, rw, rh, rgba);
+        }
 
         let color_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen_color"),
@@ -1909,8 +2522,18 @@ impl Renderer {
                 }
             }
 
+            if let Some(brushes) = step.effects.world_brushes {
+                core.set_world_brushes_if_changed(&device, &queue, brushes);
+            }
+
             let cosmetics = step.effects.cosmetics_override.unwrap_or_default();
-            let (instance_count, impulse_count, overlay_quad_count) = core.prepare_frame(
+            let (
+                instance_count,
+                impulse_count,
+                overlay_quad_count,
+                draw_custom_reticle,
+                weapon_draw,
+            ) = core.prepare_frame(
                 &queue,
                 width,
                 height,
@@ -1919,10 +2542,14 @@ impl Renderer {
                 step.effects.target_yaws_rad,
                 step.effects.target_head_flashes,
                 step.effects.target_health_ratios,
+                step.effects.target_pill_half_lengths,
                 step.effects.impulses,
                 step.effects.crosshair_override,
                 &cosmetics,
                 step.effects.arena_bounds,
+                step.effects.hitmarker,
+                step.effects.shot_vision,
+                step.effects.viewmodel,
                 dt,
                 elapsed_secs,
                 frame_idx as u32,
@@ -1941,6 +2568,9 @@ impl Renderer {
                     instance_count,
                     step.effects.target_kinds,
                 );
+                if let Some(hand) = weapon_draw {
+                    core.encode_viewmodel_pass(&mut encoder, &post_fx.view, &depth_view, hand);
+                }
                 core.encode_post_fx_pass(&mut encoder, &color_view, &post_fx.bind_group);
             } else {
                 core.encode_scene_pass(
@@ -1950,6 +2580,9 @@ impl Renderer {
                     instance_count,
                     step.effects.target_kinds,
                 );
+                if let Some(hand) = weapon_draw {
+                    core.encode_viewmodel_pass(&mut encoder, &color_view, &depth_view, hand);
+                }
             }
 
             {
@@ -1967,7 +2600,11 @@ impl Renderer {
                     depth_stencil_attachment: None,
                     ..Default::default()
                 });
-                core.encode_overlay_quads(&mut overlay_pass, overlay_quad_count);
+                core.encode_overlay_quads(
+                    &mut overlay_pass,
+                    overlay_quad_count,
+                    draw_custom_reticle,
+                );
             }
 
             encoder.copy_texture_to_buffer(
@@ -2041,6 +2678,10 @@ fn render_target_bytes(width: u32, height: u32, color_format: wgpu::TextureForma
     px * (color_bpp + depth_bpp)
 }
 
+/// Configures DX12 low-latency swapchain behavior (`wgpu` 30 `wgpu_hal::dx12::Surface`):
+/// - `latency_waitable_object: Wait` enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+///   with `SetMaximumFrameLatency(desired_maximum_frame_latency)` (1) and waits before backbuffer acquire.
+/// - `PresentMode::Immediate` uses `DXGI_SWAP_EFFECT_FLIP_DISCARD` + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`.
 fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
     wgpu::InstanceDescriptor {
         backends,
@@ -2048,6 +2689,7 @@ fn instance_descriptor(backends: wgpu::Backends) -> wgpu::InstanceDescriptor {
         backend_options: wgpu::BackendOptions {
             dx12: wgpu::Dx12BackendOptions {
                 shader_compiler: wgpu::Dx12Compiler::Auto,
+                latency_waitable_object: wgpu::Dx12UseFrameLatencyWaitableObject::Wait,
                 ..Default::default()
             },
             ..Default::default()
@@ -2245,141 +2887,361 @@ fn extract_camera_pos(view_proj: Mat4) -> Vec3 {
     Vec3::new(0.0, 1.6, 0.0)
 }
 
+fn push_overlay_quad(uniforms: &mut OverlayUniforms, count: &mut usize, quad: OverlayQuad) {
+    if *count < MAX_OVERLAY_QUADS {
+        uniforms.quads[*count] = quad;
+        *count += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_crosshair_arms(
+    uniforms: &mut OverlayUniforms,
+    count: &mut usize,
+    cx: f32,
+    cy: f32,
+    arm_len: f32,
+    thickness_px: f32,
+    gap: f32,
+    outline_op: f32,
+    color: [f32; 4],
+) {
+    if arm_len <= 0.0 {
+        return;
+    }
+    let half_thick = (thickness_px * 0.5).max(0.5);
+    let offset = gap + arm_len * 0.5;
+    let half_len = arm_len * 0.5;
+    let arm_rects = [
+        [cx - offset, cy, half_len, half_thick],
+        [cx + offset, cy, half_len, half_thick],
+        [cx, cy - offset, half_thick, half_len],
+        [cx, cy + offset, half_thick, half_len],
+    ];
+    if outline_op > 0.001 {
+        let outline_col = [0.0, 0.0, 0.0, outline_op * color[3].clamp(0.0, 1.0)];
+        for rect in arm_rects {
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [rect[0], rect[1], rect[2] + 1.0, rect[3] + 1.0],
+                    angle_pad: [0.0; 4],
+                    extra: [0.0; 4],
+                    color: outline_col,
+                },
+            );
+        }
+    }
+    for rect in arm_rects {
+        push_overlay_quad(
+            uniforms,
+            count,
+            OverlayQuad {
+                center_half: rect,
+                angle_pad: [0.0; 4],
+                extra: [0.0; 4],
+                color,
+            },
+        );
+    }
+}
+
+fn push_shot_vision_quads(
+    uniforms: &mut OverlayUniforms,
+    count: &mut usize,
+    width: u32,
+    height: u32,
+    sv: ShotVisionOverlay,
+) {
+    if !sv
+        .screen_norm
+        .iter()
+        .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+    {
+        return;
+    }
+    let color = [
+        sv.color[0].clamp(0.0, 1.0),
+        sv.color[1].clamp(0.0, 1.0),
+        sv.color[2].clamp(0.0, 1.0),
+        sv.color[3].clamp(0.0, 1.0),
+    ];
+    if !color.iter().all(|v| v.is_finite()) || color[3] <= 0.001 {
+        return;
+    }
+    let sx = sv.screen_norm[0] * width.max(1) as f32;
+    let sy = sv.screen_norm[1] * height.max(1) as f32;
+
+    match sv.style % 6 {
+        0 => {
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [sx, sy, 11.5, 11.5],
+                    angle_pad: [0.65, 2.0, 8.0, 1.0],
+                    color,
+                    ..OverlayQuad::default()
+                },
+            );
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [sx, sy, 3.5, 3.5],
+                    angle_pad: [0.0, 1.0, 1.5, 0.5],
+                    color,
+                    ..OverlayQuad::default()
+                },
+            );
+        }
+        1 => {
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [sx, sy, 13.5, 13.5],
+                    angle_pad: [0.5, 2.0, 10.0, 1.1],
+                    color,
+                    ..OverlayQuad::default()
+                },
+            );
+            push_crosshair_arms(uniforms, count, sx, sy, 4.0, 1.5, 7.0, 0.0, color);
+        }
+        2 => {
+            for k in 0..4 {
+                let angle = FRAC_PI_4 + (k as f32) * FRAC_PI_2;
+                push_overlay_quad(
+                    uniforms,
+                    count,
+                    OverlayQuad {
+                        center_half: [sx + angle.cos() * 6.5, sy + angle.sin() * 6.5, 4.5, 1.0],
+                        angle_pad: [angle, 0.0, 0.0, 0.0],
+                        color,
+                        ..OverlayQuad::default()
+                    },
+                );
+            }
+        }
+        3 => {
+            for sign in [-1.0_f32, 1.0_f32] {
+                push_overlay_quad(
+                    uniforms,
+                    count,
+                    OverlayQuad {
+                        center_half: [sx + sign * 8.0, sy, 1.0, 7.0],
+                        angle_pad: [0.0; 4],
+                        color,
+                        ..OverlayQuad::default()
+                    },
+                );
+                for y_sign in [-1.0_f32, 1.0_f32] {
+                    push_overlay_quad(
+                        uniforms,
+                        count,
+                        OverlayQuad {
+                            center_half: [sx + sign * 6.0, sy + y_sign * 6.0, 2.5, 1.0],
+                            angle_pad: [0.0; 4],
+                            color,
+                            ..OverlayQuad::default()
+                        },
+                    );
+                }
+            }
+        }
+        4 => {
+            push_crosshair_arms(uniforms, count, sx, sy, 6.0, 1.6, 2.5, 0.4, color);
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [sx, sy, 3.0, 3.0],
+                    angle_pad: [0.0, 1.0, 1.4, 0.4],
+                    color,
+                    ..OverlayQuad::default()
+                },
+            );
+        }
+        _ => {
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [sx, sy, 14.5, 14.5],
+                    angle_pad: [0.6, 2.0, 11.0, 1.2],
+                    color,
+                    ..OverlayQuad::default()
+                },
+            );
+            push_overlay_quad(
+                uniforms,
+                count,
+                OverlayQuad {
+                    center_half: [sx, sy, 4.5, 4.5],
+                    angle_pad: [0.0, 1.0, 2.4, 0.6],
+                    color,
+                    ..OverlayQuad::default()
+                },
+            );
+        }
+    }
+}
+
 fn pack_overlay_quads(
     width: u32,
     height: u32,
     snapshot: &RenderSnapshot<'_>,
     crosshair_override: Option<CrosshairBuilderConfig>,
+    hitmarker: Option<HitmarkerState>,
+    shot_vision: Option<ShotVisionOverlay>,
+    custom_reticle_dims: Option<(f32, f32)>,
 ) -> (OverlayUniforms, u32) {
+    let (rw, rh) = custom_reticle_dims.unwrap_or((0.0, 0.0));
     let mut uniforms = OverlayUniforms {
-        viewport_size: [width.max(1) as f32, height.max(1) as f32, 0.0, 0.0],
+        viewport_size: [width.max(1) as f32, height.max(1) as f32, rw, rh],
         ..OverlayUniforms::default()
     };
     let mut count = 0_usize;
 
+    let sanitize_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
     let cx = width as f32 * 0.5;
     let cy = height as f32 * 0.5;
     let ch = crosshair_override.unwrap_or_else(|| CrosshairBuilderConfig::from(snapshot.crosshair));
+    let base_gap = sanitize_nonneg(ch.center_gap_px);
 
     if snapshot.show_crosshair {
-        let arm_len = if ch.length_px.is_finite() {
-            ch.length_px.max(0.0)
-        } else {
-            0.0
-        };
-        let half_thick = if ch.thickness_px.is_finite() {
-            (ch.thickness_px * 0.5).max(0.5)
-        } else {
-            1.0
-        };
-        let gap = if ch.center_gap_px.is_finite() {
-            ch.center_gap_px.max(0.0)
-        } else {
-            0.0
-        };
-        let outline_op = if ch.outline_opacity.is_finite() {
-            ch.outline_opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let color = ch.color;
-
-        if arm_len > 0.0 {
-            let offset = gap + arm_len * 0.5;
-            let half_len = arm_len * 0.5;
-            let arm_rects = [
-                [cx - offset, cy, half_len, half_thick],
-                [cx + offset, cy, half_len, half_thick],
-                [cx, cy - offset, half_thick, half_len],
-                [cx, cy + offset, half_thick, half_len],
-            ];
-            if outline_op > 0.001 {
-                let outline_col = [0.0, 0.0, 0.0, outline_op * color[3].clamp(0.0, 1.0)];
-                for rect in arm_rects {
-                    if count < MAX_OVERLAY_QUADS {
-                        uniforms.quads[count] = OverlayQuad {
-                            center_half: [rect[0], rect[1], rect[2] + 1.0, rect[3] + 1.0],
-                            angle_pad: [0.0; 4],
-                            color: outline_col,
-                        };
-                        count += 1;
-                    }
-                }
-            }
-            for rect in arm_rects {
-                if count < MAX_OVERLAY_QUADS {
-                    uniforms.quads[count] = OverlayQuad {
-                        center_half: rect,
-                        angle_pad: [0.0; 4],
-                        color,
-                    };
-                    count += 1;
-                }
-            }
-        }
-
-        if ch.circle_radius_px.is_finite() && ch.circle_radius_px > 0.5 && count < MAX_OVERLAY_QUADS
-        {
-            let circle_r = ch.circle_radius_px;
-            let pad = half_thick + if outline_op > 0.001 { 2.5 } else { 1.5 };
-            let extent = circle_r + pad;
-            uniforms.quads[count] = OverlayQuad {
-                center_half: [cx, cy, extent, extent],
-                angle_pad: [outline_op, 2.0, circle_r, half_thick],
-                color,
-            };
-            count += 1;
-        }
-
-        if ch.dot && count < MAX_OVERLAY_QUADS {
-            let dot_size = if ch.dot_size_px.is_finite() && ch.dot_size_px > 0.0 {
-                ch.dot_size_px
-            } else {
-                ch.thickness_px.max(1.0)
-            };
-            if outline_op <= 0.001 && (dot_size - ch.thickness_px).abs() < 0.01 {
-                uniforms.quads[count] = OverlayQuad {
-                    center_half: [cx, cy, half_thick, half_thick],
+        let geom = build_crosshair_geometry(ch, cx, cy, 1.0);
+        for q in geom.quads {
+            push_overlay_quad(
+                &mut uniforms,
+                &mut count,
+                OverlayQuad {
+                    center_half: [q.cx, q.cy, q.half_w, q.half_h],
                     angle_pad: [0.0; 4],
-                    color,
+                    extra: [0.0; 4],
+                    color: q.color,
+                },
+            );
+        }
+
+        if let Some(circle) = geom.circle {
+            let pad = circle.half_thick
+                + if circle.outline_opacity > 0.001 {
+                    circle.outline_thickness + 1.5
+                } else {
+                    1.5
                 };
+            let extent = circle.radius + pad;
+            push_overlay_quad(
+                &mut uniforms,
+                &mut count,
+                OverlayQuad {
+                    center_half: [circle.cx, circle.cy, extent, extent],
+                    angle_pad: [
+                        circle.outline_opacity,
+                        2.0,
+                        circle.radius,
+                        circle.half_thick,
+                    ],
+                    extra: [circle.outline_thickness, 0.0, 0.0, 0.0],
+                    color: circle.color,
+                },
+            );
+        }
+
+        if let Some(dot) = geom.dot {
+            if dot.outline_opacity <= 0.001 && dot.radius <= 1.05 {
+                push_overlay_quad(
+                    &mut uniforms,
+                    &mut count,
+                    OverlayQuad {
+                        center_half: [dot.cx, dot.cy, dot.radius, dot.radius],
+                        angle_pad: [0.0; 4],
+                        extra: [0.0; 4],
+                        color: dot.color,
+                    },
+                );
             } else {
-                let dot_r = (dot_size * 0.5).max(0.5);
-                let extent = dot_r + if outline_op > 0.001 { 2.5 } else { 1.5 };
-                uniforms.quads[count] = OverlayQuad {
-                    center_half: [cx, cy, extent, extent],
-                    angle_pad: [0.0, 1.0, dot_r, outline_op],
-                    color,
-                };
+                let extent = dot.radius
+                    + if dot.outline_opacity > 0.001 {
+                        dot.outline_thickness + 1.5
+                    } else {
+                        1.5
+                    };
+                push_overlay_quad(
+                    &mut uniforms,
+                    &mut count,
+                    OverlayQuad {
+                        center_half: [dot.cx, dot.cy, extent, extent],
+                        angle_pad: [0.0, 1.0, dot.radius, dot.outline_opacity],
+                        extra: [dot.outline_thickness, 0.0, 0.0, 0.0],
+                        color: dot.color,
+                    },
+                );
             }
-            count += 1;
         }
     }
 
-    let hm_alpha = if snapshot.hitmarker_alpha.is_finite() {
-        snapshot.hitmarker_alpha.clamp(0.0, 1.0)
+    if let Some(sv) = shot_vision {
+        push_shot_vision_quads(&mut uniforms, &mut count, width, height, sv);
+    }
+
+    let hm = hitmarker.unwrap_or(HitmarkerState {
+        alpha: snapshot.hitmarker_alpha,
+        color: [1.0, 1.0, 1.0, 1.0],
+        scale: 1.0,
+    });
+    let hm_alpha = if hm.alpha.is_finite() {
+        hm.alpha.clamp(0.0, 1.0)
     } else {
         0.0
     };
     if hm_alpha > 0.001 {
-        let gap = ch.center_gap_px.max(0.0);
-        let tick_dist = gap + 7.0;
-        let half_len = 5.0;
-        let half_thick = 1.25;
-        let color = [1.0, 1.0, 1.0, hm_alpha];
+        let hm_scale = if hm.scale.is_finite() {
+            hm.scale.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let tick_dist = (base_gap + 7.0) * hm_scale;
+        let half_len = 5.0 * hm_scale;
+        let half_thick = 1.25 * hm_scale;
+        let color = [
+            if hm.color[0].is_finite() {
+                hm.color[0].clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            if hm.color[1].is_finite() {
+                hm.color[1].clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            if hm.color[2].is_finite() {
+                hm.color[2].clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+            if hm.color[3].is_finite() {
+                hm.color[3].clamp(0.0, 1.0) * hm_alpha
+            } else {
+                hm_alpha
+            },
+        ];
         for k in 0..4 {
-            if count >= MAX_OVERLAY_QUADS {
-                break;
-            }
-            let angle = FRAC_PI_4 + (k as f32) * std::f32::consts::FRAC_PI_2;
+            let angle = FRAC_PI_4 + (k as f32) * FRAC_PI_2;
             let dx = angle.cos() * tick_dist;
             let dy = angle.sin() * tick_dist;
-            uniforms.quads[count] = OverlayQuad {
-                center_half: [cx + dx, cy + dy, half_len, half_thick],
-                angle_pad: [angle, 0.0, 0.0, 0.0],
-                color,
-            };
-            count += 1;
+            push_overlay_quad(
+                &mut uniforms,
+                &mut count,
+                OverlayQuad {
+                    center_half: [cx + dx, cy + dy, half_len, half_thick],
+                    angle_pad: [angle, 0.0, 0.0, 0.0],
+                    extra: [0.0; 4],
+                    color,
+                },
+            );
         }
     }
 
@@ -2692,15 +3554,24 @@ mod tests {
         for force_warp in [false, true] {
             let adapter = pollster::block_on(request_headless_adapter(force_warp))
                 .expect("adapter should be available");
-            let (device, _queue) =
+            let (device, queue) =
                 pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("m2_5_audit_device"),
                     ..Default::default()
                 }))
                 .expect("device should open");
 
-            let core = SceneCore::new(&device, OFFSCREEN_FORMAT);
-            for (name, usage) in core.all_buffer_usages() {
+            let mut core = SceneCore::new(&device, OFFSCREEN_FORMAT);
+            let test_brush = [aim_core::formats::BrushMesh {
+                vertices: vec![[0.0, 0.0, -5.0], [1.0, 0.0, -5.0], [0.0, 1.0, -5.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                indices: vec![0, 1, 2],
+            }];
+            core.set_world_brushes(&device, &queue, &test_brush);
+            let usages = core.all_buffer_usages();
+            assert!(usages.iter().any(|(name, _)| *name == "brush_vb"));
+            assert!(usages.iter().any(|(name, _)| *name == "brush_ib"));
+            for (name, usage) in usages {
                 assert!(
                     !usage.intersects(wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE),
                     "SceneCore buffer {name} must never carry MAP_READ or MAP_WRITE (warp={force_warp})"
@@ -2997,12 +3868,17 @@ mod tests {
         let ch_builder = CrosshairBuilderConfig {
             dot: true,
             dot_size_px: 6.0,
+            inner_enabled: false,
             length_px: 0.0,
             thickness_px: 2.0,
             center_gap_px: 4.0,
+            circle_enabled: true,
             circle_radius_px: 14.0,
+            circle_thickness_px: 2.0,
+            outline_enabled: true,
             outline_opacity: 0.85,
             color: [0.1, 0.95, 1.0, 1.0],
+            ..CrosshairBuilderConfig::default()
         };
         let tinted_cosmetics = ArenaTargetCosmetics {
             floor_tint: [0.3, 1.8, 0.3, 2.0],
@@ -3238,5 +4114,388 @@ mod tests {
                 "deep bounds should reveal green target at z=-32.0, got {deep_32_px:?} (warp={force_warp})"
             );
         }
+    }
+
+    #[test]
+    fn offscreen_pill_mesh_render_matches_capsule_bounds_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let project_px = |world: Vec3| -> (u32, u32) {
+            let clip = view_proj * world.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            let px = ((ndc.x * 0.5 + 0.5) * width as f32).round() as u32;
+            let py = ((1.0 - (ndc.y * 0.5 + 0.5)) * height as f32).round() as u32;
+            (px, py)
+        };
+
+        // Pill: center=(0, 1.6, -8), radius=0.35, height=2.10 => half_len = 0.5*(2.10 - 0.70) = 0.70
+        let ts = TargetState {
+            id: 11,
+            collider: Collider::Capsule {
+                a: DVec3::new(0.0, 0.9, -8.0),
+                b: DVec3::new(0.0, 2.3, -8.0),
+                radius: 0.35,
+            },
+            ..TargetState::default()
+        };
+        let inst = TargetRenderInstance::from_target_state(&ts).unwrap();
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[inst],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let kinds = [TargetMeshKind::Pill];
+        let half_lens = [0.70_f32];
+        let step = OffscreenEffectStep {
+            snapshot: snap,
+            effects: FrameEffects {
+                dt_secs: 0.016,
+                target_kinds: &kinds,
+                target_pill_half_lengths: &half_lens,
+                ..Default::default()
+            },
+        };
+
+        let (top_x, top_y) = project_px(Vec3::new(0.0, 2.45, -8.0));
+        let (mid_x, mid_y) = project_px(Vec3::new(0.0, 1.6, -8.0));
+        let (bot_x, bot_y) = project_px(Vec3::new(0.0, 0.75, -8.0));
+        let (side_x, side_y) = project_px(Vec3::new(0.65, 1.6, -8.0));
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &[step], force_warp)
+                    .expect("pill offscreen render should succeed");
+            for (label, x, y) in [
+                ("top", top_x, top_y),
+                ("mid", mid_x, mid_y),
+                ("bot", bot_x, bot_y),
+            ] {
+                let px = pixel_at(&report.frames[0], width, x, y);
+                assert!(
+                    px[0] > 160 && px[0] > px[1] + 50,
+                    "expected red pill {label} at ({x},{y}), got {px:?} (warp={force_warp})"
+                );
+            }
+            let bg = pixel_at(&report.frames[0], width, side_x, side_y);
+            assert!(
+                bg[0] < 80,
+                "expected dark arena wall beside pill at ({side_x},{side_y}), got {bg:?} (warp={force_warp})"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_world_brushes_render_and_clear_dx12_and_warp() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        // Red sphere target at z=-10; a brush wall at z=-6 blocks center view when uploaded.
+        let target = [TargetRenderInstance {
+            center_radius: [0.0, 1.6, -10.0, 0.7],
+            color_flash: [0.95, 0.18, 0.18, 0.0],
+        }];
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &target,
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let blocker_brush = [aim_core::formats::BrushMesh {
+            vertices: vec![
+                [-2.0, 0.5, -6.0],
+                [2.0, 0.5, -6.0],
+                [2.0, 3.0, -6.0],
+                [-2.0, 3.0, -6.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        }];
+
+        let steps = [
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    ..Default::default()
+                },
+            },
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    world_brushes: Some(&blocker_brush),
+                    ..Default::default()
+                },
+            },
+            OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    dt_secs: 0.016,
+                    world_brushes: Some(&[]),
+                    ..Default::default()
+                },
+            },
+        ];
+
+        for force_warp in [false, true] {
+            let report =
+                Renderer::render_offscreen_test_with_effects(width, height, &steps, force_warp)
+                    .expect("world brush offscreen render should succeed");
+            let unblocked = pixel_at(&report.frames[0], width, 160, 120);
+            let blocked = pixel_at(&report.frames[1], width, 160, 120);
+            let cleared = pixel_at(&report.frames[2], width, 160, 120);
+
+            assert!(unblocked[0] > 170 && unblocked[0] > unblocked[2] + 60);
+            assert!(
+                blocked[0] < 90,
+                "brush wall at z=-6 should occlude red sphere at z=-10, got {blocked:?} (warp={force_warp})"
+            );
+            assert_eq!(cleared, unblocked);
+        }
+    }
+
+    #[test]
+    fn offscreen_overlay_layered_crosshair_hitmarkers_shot_vision_and_custom_reticle() {
+        let width = 320;
+        let height = 240;
+        let cam = Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: true,
+        };
+        let layered_ch = CrosshairBuilderConfig {
+            dot: false,
+            inner_enabled: true,
+            length_px: 0.0,
+            thickness_px: 2.0,
+            center_gap_px: 2.0,
+            inner_length_px: 4.0,
+            inner_thickness_px: 2.0,
+            inner_gap_px: 2.0,
+            outer_enabled: true,
+            outer_length_px: 6.0,
+            outer_thickness_px: 2.0,
+            outer_gap_px: 10.0,
+            dynamic_error_gap_px: 2.0,
+            color: [0.0, 1.0, 0.0, 1.0],
+            ..CrosshairBuilderConfig::default()
+        };
+        let kill_hm = HitmarkerState {
+            alpha: 1.0,
+            color: [1.0, 0.84, 0.22, 1.0],
+            scale: 1.0,
+        };
+        let sv = ShotVisionOverlay {
+            screen_norm: [0.25, 0.25],
+            style: 4,
+            color: [0.15, 0.95, 1.0, 1.0],
+        };
+        let step = OffscreenEffectStep {
+            snapshot: snap,
+            effects: FrameEffects {
+                dt_secs: 0.016,
+                crosshair_override: Some(layered_ch),
+                hitmarker: Some(kill_hm),
+                shot_vision: Some(sv),
+                ..Default::default()
+            },
+        };
+
+        // 4x4 magenta custom RGBA reticle centered at (160, 120)
+        let reticle_rgba = [255_u8, 40, 240, 255].repeat(16);
+        let report = pollster::block_on(Renderer::render_offscreen_test_with_effects_async(
+            width,
+            height,
+            &[step],
+            false,
+            Some((4, 4, &reticle_rgba)),
+        ))
+        .expect("overlay upgrades offscreen render should succeed");
+        let frame = &report.frames[0];
+
+        // Inner arm with bloom=2: gap=4, len=4 -> x=166 is green
+        let inner_px = pixel_at(frame, width, 166, 120);
+        assert!(
+            inner_px[1] > 220 && inner_px[0] < 40,
+            "expected green inner arm at (166,120), got {inner_px:?}"
+        );
+        // Outer arm with bloom=2: gap=12, len=6 -> x=175 is green
+        let outer_px = pixel_at(frame, width, 175, 120);
+        assert!(
+            outer_px[1] > 220 && outer_px[0] < 40,
+            "expected green outer arm at (175,120), got {outer_px:?}"
+        );
+        // Kill hitmarker tick (gold) at ~(167, 127)
+        let hm_px = pixel_at(frame, width, 167, 127);
+        assert!(
+            hm_px[0] > 200 && hm_px[1] > 160 && hm_px[2] < 100,
+            "expected gold kill hitmarker at (167,127), got {hm_px:?}"
+        );
+        // Shot Vision style 4 (cyan dot) at (80, 60)
+        let sv_px = pixel_at(frame, width, 80, 60);
+        assert!(
+            sv_px[1] > 180 && sv_px[2] > 200,
+            "expected cyan shot vision reticle at (80,60), got {sv_px:?}"
+        );
+        // Custom RGBA reticle (magenta) at exact center (160, 120)
+        let ret_px = pixel_at(frame, width, 160, 120);
+        assert!(
+            ret_px[0] > 220 && ret_px[2] > 200 && ret_px[1] < 80,
+            "expected magenta custom reticle at center (160,120), got {ret_px:?}"
+        );
+    }
+
+    #[test]
+    fn offscreen_deagle_viewmodel_renders_right_and_swaps_to_left_hand() {
+        let width = 320_u32;
+        let height = 240_u32;
+        let cam = aim_core::camera::Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let right_step = OffscreenEffectStep {
+            snapshot: snap,
+            effects: FrameEffects {
+                viewmodel: Some(WeaponViewmodelState {
+                    visible: true,
+                    hand: WeaponHand::Right,
+                    recoil: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let left_step = OffscreenEffectStep {
+            snapshot: snap,
+            effects: FrameEffects {
+                viewmodel: Some(WeaponViewmodelState {
+                    visible: true,
+                    hand: WeaponHand::Left,
+                    recoil: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let report = pollster::block_on(Renderer::render_offscreen_test_with_effects_async(
+            width,
+            height,
+            &[right_step, left_step],
+            false,
+            None,
+        ))
+        .expect("deagle viewmodel offscreen render should succeed");
+
+        let sum_quadrant_luma =
+            |rgba: &[u8], x_range: std::ops::Range<u32>, y_range: std::ops::Range<u32>| -> u64 {
+                let mut sum = 0_u64;
+                for y in y_range {
+                    for x in x_range.clone() {
+                        sum += luma(pixel_at(rgba, width, x, y)) as u64;
+                    }
+                }
+                sum
+            };
+        let right_frame = &report.frames[0];
+        let left_frame = &report.frames[1];
+
+        let r_right_side = sum_quadrant_luma(right_frame, 180..310, 140..235);
+        let r_left_side = sum_quadrant_luma(right_frame, 10..140, 140..235);
+        assert!(
+            r_right_side > r_left_side + 15_000,
+            "Right-hand Deagle should brighten bottom-right ({r_right_side}) vs bottom-left ({r_left_side})"
+        );
+
+        let l_left_side = sum_quadrant_luma(left_frame, 10..140, 140..235);
+        let l_right_side = sum_quadrant_luma(left_frame, 180..310, 140..235);
+        assert!(
+            l_left_side > l_right_side + 15_000,
+            "Left-hand Deagle should brighten bottom-left ({l_left_side}) vs bottom-right ({l_right_side})"
+        );
+    }
+
+    #[test]
+    fn shared_crosshair_geometry_matches_renderer_quads_and_new_fields() {
+        let ch = CrosshairBuilderConfig {
+            dot: true,
+            dot_size_px: 4.0,
+            dot_opacity: 0.6,
+            inner_enabled: true,
+            length_px: 6.0,
+            thickness_px: 2.0,
+            center_gap_px: -2.0,
+            t_style: true,
+            outer_enabled: true,
+            outer_length_px: 4.0,
+            outer_thickness_px: 2.0,
+            outer_gap_px: 10.0,
+            outline_enabled: true,
+            outline_thickness_px: 2.0,
+            outline_opacity: 0.8,
+            circle_enabled: true,
+            circle_radius_px: 16.0,
+            circle_thickness_px: 3.0,
+            color: [0.0, 1.0, 0.5, 1.0],
+            dynamic_error_gap_px: 0.0,
+            ..CrosshairBuilderConfig::default()
+        };
+
+        let width = 320_u32;
+        let height = 240_u32;
+        let cx = width as f32 * 0.5;
+        let cy = height as f32 * 0.5;
+        let geom = build_crosshair_geometry(ch, cx, cy, 1.0);
+        // 3 inner arms (T-style) + 3 outer arms = 6 fill + 6 outline = 12 arm quads
+        assert_eq!(geom.quads.len(), 12);
+        assert!(geom.circle.is_some());
+        assert!(geom.dot.is_some());
+
+        let snap = RenderSnapshot {
+            view_proj: Mat4::IDENTITY,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: true,
+        };
+        let (uniforms, count) =
+            pack_overlay_quads(width, height, &snap, Some(ch), None, None, None);
+        // 12 arm quads + 1 circle + 1 dot = 14
+        assert_eq!(count as usize, 14);
+        for (idx, q) in geom.quads.iter().enumerate() {
+            assert_eq!(
+                uniforms.quads[idx].center_half,
+                [q.cx, q.cy, q.half_w, q.half_h]
+            );
+            assert_eq!(uniforms.quads[idx].color, q.color);
+        }
+        let circle = geom.circle.unwrap();
+        assert_eq!(uniforms.quads[12].angle_pad[1], 2.0);
+        assert_eq!(uniforms.quads[12].angle_pad[2], circle.radius);
+        assert_eq!(uniforms.quads[12].angle_pad[3], circle.half_thick);
+        assert_eq!(uniforms.quads[12].extra[0], circle.outline_thickness);
+
+        let dot = geom.dot.unwrap();
+        assert_eq!(uniforms.quads[13].angle_pad[1], 1.0);
+        assert_eq!(uniforms.quads[13].angle_pad[2], dot.radius);
+        assert_eq!(uniforms.quads[13].extra[0], dot.outline_thickness);
+        assert_eq!(uniforms.quads[13].color, dot.color);
     }
 }

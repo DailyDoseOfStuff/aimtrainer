@@ -21,6 +21,64 @@ pub enum HitZone {
     Head,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitMode {
+    Hitscan,
+    Projectile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HitboxProfile {
+    pub main_bb_radius: f64,
+    pub proj_bb_radius: f64,
+    pub has_head: bool,
+    pub head_radius: f64,
+    pub head_height_offset: f64,
+}
+
+impl HitboxProfile {
+    pub fn radius_for_mode(&self, mode: HitMode) -> f64 {
+        match mode {
+            HitMode::Hitscan => self.main_bb_radius,
+            HitMode::Projectile => self.proj_bb_radius,
+        }
+    }
+
+    pub fn body_collider(&self, center: DVec3, mode: HitMode) -> Collider {
+        Collider::Sphere {
+            center,
+            radius: self.radius_for_mode(mode),
+        }
+    }
+
+    pub fn body_capsule_collider(&self, a: DVec3, b: DVec3, mode: HitMode) -> Collider {
+        Collider::Capsule {
+            a,
+            b,
+            radius: self.radius_for_mode(mode),
+        }
+    }
+
+    pub fn head_collider(&self, body_center: DVec3) -> Option<Collider> {
+        if self.has_head && self.head_radius.is_finite() && self.head_radius > 0.0 {
+            Some(Collider::Sphere {
+                center: body_center + DVec3::new(0.0, self.head_height_offset, 0.0),
+                radius: self.head_radius,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn colliders(&self, body_center: DVec3, mode: HitMode) -> (Collider, Option<Collider>) {
+        (
+            self.body_collider(body_center, mode),
+            self.head_collider(body_center),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HitResult {
     pub target_id: u64,
@@ -475,5 +533,44 @@ mod tests {
         let ray_body = Ray::new(origin, DVec3::new(0.0, 1.5, -10.0) - origin);
         let z_body = raycast_target_zones(&ray_body, [(1, &body, Some(&head))]).unwrap();
         assert_eq!(z_body.zone, HitZone::Body);
+    }
+
+    #[test]
+    fn dual_hitbox_profile_selects_hitscan_vs_projectile_and_head() {
+        let profile = HitboxProfile {
+            main_bb_radius: 0.30,
+            proj_bb_radius: 0.55,
+            has_head: true,
+            head_radius: 0.14,
+            head_height_offset: 0.45,
+        };
+        assert_eq!(profile.radius_for_mode(HitMode::Hitscan), 0.30);
+        assert_eq!(profile.radius_for_mode(HitMode::Projectile), 0.55);
+
+        let origin = DVec3::new(0.0, 1.6, 0.0);
+        let center = DVec3::new(0.0, 1.6, -10.0);
+        // Aim at x = 0.40: misses hitscan (r=0.30), hits projectile (r=0.55)
+        let edge_dir = DVec3::new(0.40, 1.6, -10.0) - origin;
+        let ray_edge = Ray::new(origin, edge_dir);
+
+        let (hs_body, hs_head) = profile.colliders(center, HitMode::Hitscan);
+        assert!(raycast_target_zones(&ray_edge, [(1, &hs_body, hs_head.as_ref())]).is_none());
+
+        let (pr_body, pr_head) = profile.colliders(center, HitMode::Projectile);
+        let pr_hit = raycast_target_zones(&ray_edge, [(1, &pr_body, pr_head.as_ref())]).unwrap();
+        assert_eq!(pr_hit.zone, HitZone::Body);
+
+        // Aim at head center
+        let ray_head = Ray::new(origin, DVec3::new(0.0, 2.05, -10.0) - origin);
+        let hs_head_hit =
+            raycast_target_zones(&ray_head, [(1, &hs_body, hs_head.as_ref())]).unwrap();
+        assert_eq!(hs_head_hit.zone, HitZone::Head);
+
+        // No head when has_head = false
+        let no_head = HitboxProfile {
+            has_head: false,
+            ..profile
+        };
+        assert!(no_head.head_collider(center).is_none());
     }
 }

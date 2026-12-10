@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
+pub use crate::camera::{AdsScalingMode, FilmsFov, FilmsScale, REFERENCE_ASPECT_4_3, ResolvedFov};
+
 pub const APP_YAW_DEG_PER_COUNT: f64 = 0.022;
 pub const AIMLAB_YAW_DEG_PER_COUNT: f64 = 0.05;
 pub const R6S_DEFAULT_MULTIPLIER: f64 = 0.02;
@@ -558,6 +560,26 @@ impl SensitivityConfig {
     }
 
     pub fn app_sensitivity_xy(&self, ads_active: bool, randomizer_mult: f64) -> (f64, f64) {
+        let mode = if self.ads.focal_length_scaling {
+            Some(AdsScalingMode::FocalLength)
+        } else {
+            None
+        };
+        self.app_sensitivity_xy_with_mode(
+            ads_active,
+            randomizer_mult,
+            mode,
+            crate::camera::REFERENCE_ASPECT_16_9,
+        )
+    }
+
+    pub fn app_sensitivity_xy_with_mode(
+        &self,
+        ads_active: bool,
+        randomizer_mult: f64,
+        mode: Option<AdsScalingMode>,
+        aspect: f64,
+    ) -> (f64, f64) {
         let mult = if randomizer_mult.is_finite() && randomizer_mult > 0.0 {
             randomizer_mult
         } else {
@@ -588,17 +610,16 @@ impl SensitivityConfig {
             .ads
             .ads_sens_y
             .unwrap_or_else(|| self.effective_sens_y());
-        let focal = if self.ads.focal_length_scaling {
-            crate::camera::focal_length_zoom_scale(self.fov_deg, self.ads.zoom_fov_deg)
-        } else {
-            1.0
+        let zoom_scale = match mode {
+            Some(m) => m.zoom_scale(self.fov_deg, self.ads.zoom_fov_deg, aspect),
+            None => 1.0,
         };
         let ads_mult = if self.ads.ads_multiplier.is_finite() && self.ads.ads_multiplier > 0.0 {
             self.ads.ads_multiplier
         } else {
             1.0
         };
-        let scale = conv * ads_mult * focal * mult;
+        let scale = conv * ads_mult * zoom_scale * mult;
         let out_x = if sx.is_finite() && sx > 0.0 {
             sx * scale
         } else {
@@ -666,6 +687,451 @@ impl SensitivityConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpticPreset {
+    pub optic: &'static str,
+    pub zoom_factor: f64,
+    pub multiplier: f64,
+}
+
+pub const VALORANT_OPTIC_PRESETS: [OpticPreset; 6] = [
+    OpticPreset {
+        optic: "1.15x",
+        zoom_factor: 1.15,
+        multiplier: 0.908,
+    },
+    OpticPreset {
+        optic: "1.25x",
+        zoom_factor: 1.25,
+        multiplier: 0.870,
+    },
+    OpticPreset {
+        optic: "1.5x",
+        zoom_factor: 1.5,
+        multiplier: 0.815,
+    },
+    OpticPreset {
+        optic: "2.5x",
+        zoom_factor: 2.5,
+        multiplier: 0.747,
+    },
+    OpticPreset {
+        optic: "3.5x",
+        zoom_factor: 3.5,
+        multiplier: 0.731,
+    },
+    OpticPreset {
+        optic: "5.0x",
+        zoom_factor: 5.0,
+        multiplier: 0.723,
+    },
+];
+
+pub const OW2_OPTIC_PRESETS: [OpticPreset; 2] = [
+    OpticPreset {
+        optic: "Widow/Ana (30 vML)",
+        zoom_factor: 30.0,
+        multiplier: 37.89,
+    },
+    OpticPreset {
+        optic: "Ashe (40 vML)",
+        zoom_factor: 40.0,
+        multiplier: 51.47,
+    },
+];
+
+pub const FORTNITE_OPTIC_PRESETS: [OpticPreset; 2] = [
+    OpticPreset {
+        optic: "ScopedAR",
+        zoom_factor: 0.5,
+        multiplier: 0.5,
+    },
+    OpticPreset {
+        optic: "Sniper",
+        zoom_factor: 0.1875,
+        multiplier: 0.1875,
+    },
+];
+
+pub fn valorant_optic_multiplier(zoom_factor: f64) -> Option<f64> {
+    VALORANT_OPTIC_PRESETS
+        .iter()
+        .find(|p| (p.zoom_factor - zoom_factor).abs() <= 1e-6)
+        .map(|p| p.multiplier)
+}
+
+pub fn ow2_optic_relative_aim_pct(optic_or_vfov: &str) -> Option<f64> {
+    let norm = optic_or_vfov.trim().to_ascii_lowercase();
+    if norm.contains("widow") || norm.contains("ana") || norm.contains("30") {
+        Some(37.89)
+    } else if norm.contains("ashe") || norm.contains("40") {
+        Some(51.47)
+    } else {
+        None
+    }
+}
+
+pub fn fortnite_optic_multiplier(optic_name: &str) -> Option<f64> {
+    let norm = optic_name
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '_', '-'], "");
+    if norm.contains("scopedar") {
+        Some(0.5)
+    } else if norm.contains("sniper") {
+        Some(0.1875)
+    } else {
+        None
+    }
+}
+
+pub fn verified_optic_presets(game: GameId) -> &'static [OpticPreset] {
+    match game {
+        GameId::Valorant => &VALORANT_OPTIC_PRESETS,
+        GameId::Overwatch => &OW2_OPTIC_PRESETS,
+        GameId::Fortnite => &FORTNITE_OPTIC_PRESETS,
+        _ => &[],
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FovRuleConfig {
+    #[serde(rename = "FILMS", alias = "films")]
+    pub films: String,
+    #[serde(rename = "SliderMin", alias = "slider_min", default)]
+    pub slider_min: f64,
+    #[serde(rename = "SliderMax", alias = "slider_max", default)]
+    pub slider_max: f64,
+}
+
+impl FovRuleConfig {
+    pub fn parse_films(&self) -> Result<FilmsFov, SensitivityError> {
+        FilmsFov::parse(&self.films).map_err(SensitivityError::InvalidFilmsFov)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SensRuleConfig {
+    #[serde(rename = "IncrementFormula", alias = "increment_formula")]
+    pub increment_formula: String,
+}
+
+impl SensRuleConfig {
+    pub fn eval(&self, sens: f64, fov: f64) -> Result<f64, SensitivityError> {
+        eval_sens_formula(&self.increment_formula, sens, fov)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FovSensScaleConfig {
+    #[serde(rename = "ScaleName", alias = "scale_name")]
+    pub scale_name: String,
+    #[serde(rename = "FOV", alias = "fov")]
+    pub fov: FovRuleConfig,
+    #[serde(rename = "Sens", alias = "sens")]
+    pub sens: SensRuleConfig,
+}
+
+pub fn parse_fov_sens_config_personal(
+    json: &str,
+) -> Result<Vec<FovSensScaleConfig>, SensitivityError> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| SensitivityError::InvalidJson(e.to_string()))?;
+    match val {
+        serde_json::Value::Array(_) => {
+            serde_json::from_value(val).map_err(|e| SensitivityError::InvalidJson(e.to_string()))
+        }
+        serde_json::Value::Object(ref map) => {
+            if map.contains_key("ScaleName") || map.contains_key("scale_name") {
+                let single: FovSensScaleConfig = serde_json::from_value(val)
+                    .map_err(|e| SensitivityError::InvalidJson(e.to_string()))?;
+                Ok(vec![single])
+            } else if let Some(arr) = map.values().find(|v| v.is_array()) {
+                serde_json::from_value(arr.clone())
+                    .map_err(|e| SensitivityError::InvalidJson(e.to_string()))
+            } else {
+                Err(SensitivityError::InvalidJson(
+                    "expected FovSensConfigPersonal object or array".to_string(),
+                ))
+            }
+        }
+        _ => Err(SensitivityError::InvalidJson(
+            "expected JSON object or array".to_string(),
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FormulaToken {
+    Number(f64),
+    Sens,
+    Fov,
+    Pi,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+    LParen,
+    RParen,
+}
+
+fn tokenize_formula(input: &str) -> Result<Vec<FormulaToken>, SensitivityError> {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'+' => {
+                tokens.push(FormulaToken::Plus);
+                i += 1;
+            }
+            b'-' => {
+                tokens.push(FormulaToken::Minus);
+                i += 1;
+            }
+            b'*' => {
+                tokens.push(FormulaToken::Star);
+                i += 1;
+            }
+            b'/' => {
+                tokens.push(FormulaToken::Slash);
+                i += 1;
+            }
+            b'^' => {
+                tokens.push(FormulaToken::Caret);
+                i += 1;
+            }
+            b'(' => {
+                tokens.push(FormulaToken::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(FormulaToken::RParen);
+                i += 1;
+            }
+            b'0'..=b'9' | b'.' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    i += 1;
+                    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                let s = &input[start..i];
+                let val = s.parse::<f64>().map_err(|_| {
+                    SensitivityError::InvalidFormula(format!("invalid number '{s}'"))
+                })?;
+                tokens.push(FormulaToken::Number(val));
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &input[start..i];
+                match ident.to_ascii_lowercase().as_str() {
+                    "sens" => tokens.push(FormulaToken::Sens),
+                    "fov" => tokens.push(FormulaToken::Fov),
+                    "_pi" | "pi" => tokens.push(FormulaToken::Pi),
+                    _ => {
+                        return Err(SensitivityError::InvalidFormula(format!(
+                            "unknown identifier '{ident}'"
+                        )));
+                    }
+                }
+            }
+            _ => {
+                return Err(SensitivityError::InvalidFormula(format!(
+                    "unexpected character '{}'",
+                    b as char
+                )));
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+const MAX_FORMULA_DEPTH: usize = 128;
+
+struct FormulaParser<'a> {
+    tokens: &'a [FormulaToken],
+    pos: usize,
+    depth: usize,
+    sens: f64,
+    fov: f64,
+}
+
+impl<'a> FormulaParser<'a> {
+    fn peek(&self) -> Option<FormulaToken> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self) -> Result<f64, SensitivityError> {
+        let mut lhs = self.parse_term()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                FormulaToken::Plus => {
+                    self.pos += 1;
+                    lhs += self.parse_term()?;
+                }
+                FormulaToken::Minus => {
+                    self.pos += 1;
+                    lhs -= self.parse_term()?;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self) -> Result<f64, SensitivityError> {
+        let mut lhs = self.parse_unary()?;
+        while let Some(tok) = self.peek() {
+            match tok {
+                FormulaToken::Star => {
+                    self.pos += 1;
+                    lhs *= self.parse_unary()?;
+                }
+                FormulaToken::Slash => {
+                    self.pos += 1;
+                    let rhs = self.parse_unary()?;
+                    if rhs == 0.0 {
+                        return Err(SensitivityError::InvalidFormula(
+                            "division by zero".to_string(),
+                        ));
+                    }
+                    lhs /= rhs;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn enter_depth(&mut self) -> Result<(), SensitivityError> {
+        if self.depth >= MAX_FORMULA_DEPTH {
+            return Err(SensitivityError::InvalidFormula(
+                "formula recursion depth exceeded".to_string(),
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn parse_unary(&mut self) -> Result<f64, SensitivityError> {
+        match self.peek() {
+            Some(FormulaToken::Plus) => {
+                self.enter_depth()?;
+                self.pos += 1;
+                let res = self.parse_unary();
+                self.depth -= 1;
+                res
+            }
+            Some(FormulaToken::Minus) => {
+                self.enter_depth()?;
+                self.pos += 1;
+                let res = self.parse_unary()?;
+                self.depth -= 1;
+                Ok(-res)
+            }
+            _ => self.parse_power(),
+        }
+    }
+
+    fn parse_power(&mut self) -> Result<f64, SensitivityError> {
+        let base = self.parse_primary()?;
+        if matches!(self.peek(), Some(FormulaToken::Caret)) {
+            self.pos += 1;
+            let exp = self.parse_unary()?;
+            Ok(base.powf(exp))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<f64, SensitivityError> {
+        match self.peek() {
+            Some(FormulaToken::Number(v)) => {
+                self.pos += 1;
+                Ok(v)
+            }
+            Some(FormulaToken::Sens) => {
+                self.pos += 1;
+                Ok(self.sens)
+            }
+            Some(FormulaToken::Fov) => {
+                self.pos += 1;
+                Ok(self.fov)
+            }
+            Some(FormulaToken::Pi) => {
+                self.pos += 1;
+                Ok(std::f64::consts::PI)
+            }
+            Some(FormulaToken::LParen) => {
+                self.enter_depth()?;
+                self.pos += 1;
+                let inner = self.parse_expr()?;
+                self.depth -= 1;
+                if !matches!(self.peek(), Some(FormulaToken::RParen)) {
+                    return Err(SensitivityError::InvalidFormula(
+                        "missing closing ')'".to_string(),
+                    ));
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            _ => Err(SensitivityError::InvalidFormula(
+                "unexpected token in expression".to_string(),
+            )),
+        }
+    }
+}
+
+pub fn eval_sens_formula(formula: &str, sens: f64, fov: f64) -> Result<f64, SensitivityError> {
+    if !sens.is_finite() || !fov.is_finite() {
+        return Err(SensitivityError::InvalidFormula(
+            "Sens and FOV must be finite".to_string(),
+        ));
+    }
+    let tokens = tokenize_formula(formula)?;
+    if tokens.is_empty() {
+        return Err(SensitivityError::InvalidFormula(
+            "empty formula".to_string(),
+        ));
+    }
+    let mut parser = FormulaParser {
+        tokens: &tokens,
+        pos: 0,
+        depth: 0,
+        sens,
+        fov,
+    };
+    let val = parser.parse_expr()?;
+    if parser.pos != tokens.len() {
+        return Err(SensitivityError::InvalidFormula(
+            "unexpected trailing tokens".to_string(),
+        ));
+    }
+    if !val.is_finite() {
+        return Err(SensitivityError::InvalidFormula(
+            "formula evaluated to non-finite value".to_string(),
+        ));
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SensitivityError {
     InvalidInGameSens(f64),
@@ -675,6 +1141,9 @@ pub enum SensitivityError {
     InvalidAdsMultiplier(f64),
     InvalidRandomizer(String),
     UnknownGame(String),
+    InvalidFilmsFov(String),
+    InvalidFormula(String),
+    InvalidJson(String),
 }
 
 impl fmt::Display for SensitivityError {
@@ -697,6 +1166,9 @@ impl fmt::Display for SensitivityError {
             }
             SensitivityError::InvalidRandomizer(msg) => f.write_str(msg),
             SensitivityError::UnknownGame(s) => write!(f, "unknown game preset: '{s}'"),
+            SensitivityError::InvalidFilmsFov(msg)
+            | SensitivityError::InvalidFormula(msg)
+            | SensitivityError::InvalidJson(msg) => f.write_str(msg),
         }
     }
 }
@@ -1056,5 +1528,136 @@ mod tests {
                 "tick yielded invalid mult: {ticked}"
             );
         }
+    }
+
+    #[test]
+    fn optic_tables_and_ads_scaling_mode_integration() {
+        assert_close(
+            valorant_optic_multiplier(1.15).unwrap(),
+            0.908,
+            1e-12,
+            "val 1.15x",
+        );
+        assert_close(
+            valorant_optic_multiplier(1.25).unwrap(),
+            0.870,
+            1e-12,
+            "val 1.25x",
+        );
+        assert_close(
+            valorant_optic_multiplier(1.5).unwrap(),
+            0.815,
+            1e-12,
+            "val 1.5x",
+        );
+        assert_close(
+            valorant_optic_multiplier(2.5).unwrap(),
+            0.747,
+            1e-12,
+            "val 2.5x",
+        );
+        assert_close(
+            valorant_optic_multiplier(3.5).unwrap(),
+            0.731,
+            1e-12,
+            "val 3.5x",
+        );
+        assert_close(
+            valorant_optic_multiplier(5.0).unwrap(),
+            0.723,
+            1e-12,
+            "val 5.0x",
+        );
+        assert_eq!(ow2_optic_relative_aim_pct("Widow/Ana"), Some(37.89));
+        assert_eq!(ow2_optic_relative_aim_pct("Ashe"), Some(51.47));
+        assert_eq!(fortnite_optic_multiplier("ScopedAR"), Some(0.5));
+        assert_eq!(fortnite_optic_multiplier("Sniper"), Some(0.1875));
+        assert_eq!(verified_optic_presets(GameId::Valorant).len(), 6);
+
+        let mut cfg = SensitivityConfig::try_new(GameId::Cs2, 2.0, 800.0, 90.0, false).unwrap();
+        cfg.ads.zoom_fov_deg = 40.0;
+        let (ax_zsr, _) = cfg.app_sensitivity_xy_with_mode(
+            true,
+            1.0,
+            Some(AdsScalingMode::Cs2ZoomRatio(0.818933)),
+            crate::camera::REFERENCE_ASPECT_16_9,
+        );
+        let (ax_md0, _) = cfg.app_sensitivity_xy_with_mode(
+            true,
+            1.0,
+            Some(AdsScalingMode::MonitorDistanceV(0.0)),
+            crate::camera::REFERENCE_ASPECT_16_9,
+        );
+        assert_close(ax_zsr, ax_md0, 1e-5, "CS2 ZSR 0.818933 matches MDV 0%");
+    }
+
+    #[test]
+    fn fov_sens_config_personal_parser_and_formula_eval() {
+        let json = r#"[
+            {
+                "ScaleName": "Valorant",
+                "FOV": { "FILMS": "103 16MF9", "SliderMin": 70.0, "SliderMax": 120.0 },
+                "Sens": { "IncrementFormula": "0.07 * Sens + (FOV - 103) * 0" }
+            },
+            {
+                "ScaleName": "R6S",
+                "FOV": { "FILMS": "90 vML", "SliderMin": 60.0, "SliderMax": 90.0 },
+                "Sens": { "IncrementFormula": "0.0001 * (180 / _pi) * Sens" }
+            }
+        ]"#;
+        let scales = parse_fov_sens_config_personal(json).unwrap();
+        assert_eq!(scales.len(), 2);
+        assert_eq!(scales[0].scale_name, "Valorant");
+        let films = scales[0].fov.parse_films().unwrap();
+        assert_eq!(films.scale, FilmsScale::SixteenByNineFill);
+        assert_close(
+            scales[0].sens.eval(0.5, 103.0).unwrap(),
+            0.035,
+            1e-12,
+            "val formula",
+        );
+
+        let r6_deg = scales[1].sens.eval(10.0, 90.0).unwrap();
+        assert_close(
+            r6_deg,
+            10.0 * 0.0001 * 180.0 / std::f64::consts::PI,
+            1e-12,
+            "r6s _pi",
+        );
+
+        // Precedence, unary -, power right-associativity, parens
+        assert_close(
+            eval_sens_formula("-2^2", 1.0, 90.0).unwrap(),
+            -4.0,
+            1e-12,
+            "unary pow",
+        );
+        assert_close(
+            eval_sens_formula("(-2)^2", 1.0, 90.0).unwrap(),
+            4.0,
+            1e-12,
+            "paren pow",
+        );
+        assert_close(
+            eval_sens_formula("2^3^2", 1.0, 90.0).unwrap(),
+            512.0,
+            1e-12,
+            "right assoc pow",
+        );
+        assert_close(
+            eval_sens_formula("2^-1 * Sens + FOV / 90", 4.0, 45.0).unwrap(),
+            2.5,
+            1e-12,
+            "neg exp",
+        );
+        assert!(eval_sens_formula("Sens / 0", 1.0, 90.0).is_err());
+        assert!(eval_sens_formula("UnknownVar * 2", 1.0, 90.0).is_err());
+
+        // Deep parens capped cleanly instead of overflowing stack
+        let deep = format!("{}Sens{}", "(".repeat(200), ")".repeat(200));
+        assert!(matches!(
+            eval_sens_formula(&deep, 2.0, 90.0),
+            Err(SensitivityError::InvalidFormula(_))
+        ));
     }
 }

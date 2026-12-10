@@ -6,9 +6,9 @@ use aim_core::sensitivity::{
 };
 use aim_render::{
     ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, LowLatencyRenderOptions,
-    PresentModePreference, RendererConfig,
+    PresentModePreference, RendererConfig, WeaponHand,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -87,6 +87,186 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum UiScaleSetting {
+    #[default]
+    Auto,
+    Fixed(f32),
+}
+
+impl UiScaleSetting {
+    pub fn resolved_zoom(self, base_logical_height: f32) -> f32 {
+        match self {
+            Self::Auto => {
+                let h = if base_logical_height.is_finite() && base_logical_height > 0.0 {
+                    base_logical_height
+                } else {
+                    720.0
+                };
+                (h / 900.0).clamp(0.85, 1.35)
+            }
+            Self::Fixed(v) => {
+                if v.is_finite() {
+                    v.clamp(0.75, 1.5)
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+}
+
+impl Serialize for UiScaleSetting {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Fixed(v) => serializer.serialize_f32(v.clamp(0.75, 1.5)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UiScaleSetting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Str(String),
+            Num(f32),
+        }
+        match Raw::deserialize(deserializer)? {
+            Raw::Str(s) => {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    Ok(Self::Auto)
+                } else if let Ok(v) = trimmed.parse::<f32>()
+                    && v.is_finite()
+                {
+                    Ok(Self::Fixed(v.clamp(0.75, 1.5)))
+                } else {
+                    Err(serde::de::Error::custom(format!(
+                        "invalid ui_scale '{s}': expected 'auto' or 0.75..=1.5"
+                    )))
+                }
+            }
+            Raw::Num(v) => {
+                if v.is_finite() {
+                    Ok(Self::Fixed(v.clamp(0.75, 1.5)))
+                } else {
+                    Err(serde::de::Error::custom("ui_scale must be finite"))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudMode {
+    Minimal,
+    #[default]
+    Standard,
+    Debug,
+}
+
+impl HudMode {
+    pub const ALL: [Self; 3] = [Self::Minimal, Self::Standard, Self::Debug];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "Minimal",
+            Self::Standard => "Standard",
+            Self::Debug => "Debug",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserPrefs {
+    pub game: String,
+    pub in_game_sens: f64,
+    pub dpi: f64,
+    pub r6_multiplier: f64,
+    pub fov_deg: f64,
+    pub invert_y: bool,
+    pub ads: AdsConfig,
+    pub randomizer: SensitivityRandomizerConfig,
+    pub duration_secs: f64,
+    pub countdown_secs: f64,
+    pub crosshair: CrosshairBuilderConfig,
+    pub cosmetics: ArenaTargetCosmetics,
+    pub render_options: LowLatencyRenderOptions,
+    pub audio: AudioConfig,
+    pub ui_scale: UiScaleSetting,
+    pub hud_mode: HudMode,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        let sens = SensitivityConfig::default();
+        let scenario = ScenarioConfig::default();
+        Self {
+            game: sens.game.cli_name().to_string(),
+            in_game_sens: sens.in_game_sens,
+            dpi: sens.dpi,
+            r6_multiplier: R6S_DEFAULT_MULTIPLIER,
+            fov_deg: sens.fov_deg,
+            invert_y: sens.invert_y,
+            ads: sens.ads,
+            randomizer: sens.randomizer,
+            duration_secs: scenario.duration_secs,
+            countdown_secs: 3.0,
+            crosshair: CrosshairBuilderConfig::default(),
+            cosmetics: ArenaTargetCosmetics::default(),
+            render_options: LowLatencyRenderOptions::default(),
+            audio: AudioConfig::default(),
+            ui_scale: UiScaleSetting::Auto,
+            hud_mode: HudMode::Standard,
+        }
+    }
+}
+
+pub fn default_user_prefs_path() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA")
+        && !appdata.is_empty()
+    {
+        return PathBuf::from(appdata)
+            .join("Calibre")
+            .join("user_config.json");
+    }
+    #[cfg(not(windows))]
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("Calibre").join("user_config.json");
+    }
+    PathBuf::from("calibre_user_config.json")
+}
+
+pub fn save_user_prefs(path: &Path, prefs: &UserPrefs) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create prefs directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let json = serde_json::to_string_pretty(prefs)
+        .map_err(|e| format!("failed to serialize user prefs: {e}"))?;
+    fs::write(path, json)
+        .map_err(|e| format!("failed to write user prefs '{}': {e}", path.display()))
+}
+
+fn load_user_prefs(path: &Path) -> Option<UserPrefs> {
+    let raw = fs::read_to_string(path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str::<UserPrefs>(raw).ok()
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FileConfig {
     pub game: Option<String>,
@@ -138,6 +318,8 @@ pub struct FileConfig {
     pub arena_wall_tint: Option<[f32; 4]>,
     #[serde(default, deserialize_with = "deserialize_opt_color")]
     pub arena_sky_tint: Option<[f32; 4]>,
+    pub weapon_hand: Option<String>,
+    pub show_weapon: Option<bool>,
     pub max_queued_frames: Option<u32>,
     pub fps_limit: Option<u32>,
     pub post_processing_fx: Option<bool>,
@@ -146,6 +328,9 @@ pub struct FileConfig {
     pub audio_pitch_scaling: Option<bool>,
     pub monitor: Option<String>,
     pub background_test: Option<bool>,
+    pub ui_scale: Option<UiScaleSetting>,
+    pub hud_mode: Option<HudMode>,
+    pub countdown_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -204,6 +389,8 @@ struct CliOverrides {
     arena_floor_tint: Option<[f32; 4]>,
     arena_wall_tint: Option<[f32; 4]>,
     arena_sky_tint: Option<[f32; 4]>,
+    weapon_hand: Option<WeaponHand>,
+    show_weapon: Option<bool>,
     max_queued_frames: Option<u32>,
     fps_limit: Option<u32>,
     post_processing_fx: Option<bool>,
@@ -235,6 +422,10 @@ pub struct AppConfig {
     pub dy: f64,
     pub monitor: MonitorPreference,
     pub background_test: bool,
+    pub ui_scale: UiScaleSetting,
+    pub hud_mode: HudMode,
+    pub countdown_secs: f64,
+    pub user_prefs_path: Option<PathBuf>,
 }
 
 impl AppConfig {
@@ -273,6 +464,10 @@ impl Default for AppConfig {
             dy: 0.0,
             monitor: MonitorPreference::Auto,
             background_test: false,
+            ui_scale: UiScaleSetting::Auto,
+            hud_mode: HudMode::Standard,
+            countdown_secs: 3.0,
+            user_prefs_path: None,
         }
     }
 }
@@ -312,6 +507,16 @@ pub fn parse_backend(s: &str) -> Result<BackendPreference, ConfigError> {
         "vulkan" | "vk" => Ok(BackendPreference::Vulkan),
         _ => Err(ConfigError(format!(
             "unknown backend '{s}': expected auto, dx12, or vulkan"
+        ))),
+    }
+}
+
+pub fn parse_weapon_hand(s: &str) -> Result<WeaponHand, ConfigError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "right" | "r" => Ok(WeaponHand::Right),
+        "left" | "l" => Ok(WeaponHand::Left),
+        _ => Err(ConfigError(format!(
+            "unknown weapon hand '{s}': expected left or right"
         ))),
     }
 }
@@ -356,7 +561,7 @@ pub fn help_text() -> &'static str {
        --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
        --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
        --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
-       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot>\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial>\n\
                                      Training scenario (default: gridshot)\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
@@ -384,6 +589,8 @@ pub fn help_text() -> &'static str {
        --floor-tint <hex|rgba>       Arena floor RGB tint + tile scale\n\
        --wall-tint <hex|rgba>        Arena wall RGB tint + tile scale\n\
        --sky-tint <hex|rgba>         Arena ceiling/fog RGB tint + fog scale\n\
+       --weapon-hand <left|right>    Deagle viewmodel hand (default: right)\n\
+       --show-weapon[=<bool>]        Show first-person Deagle viewmodel (default: true)\n\
        --audio-enabled[=<bool>]      Enable synthesized hit feedback audio (default: true)\n\
        --no-audio                    Disable audio feedback\n\
        --hit-sound-cooldown <f32>    Hit audio cooldown in seconds (default: 0.025)\n\
@@ -775,6 +982,13 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.arena_sky_tint = Some(parse_color_arg(flag, v)?);
             }
+            "--weapon-hand" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.weapon_hand = Some(parse_weapon_hand(v)?);
+            }
+            "--show-weapon" => {
+                out.show_weapon = Some(parse_bool_flag(flag, inline_val)?);
+            }
             "--hit-sound-cooldown" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.hit_sound_cooldown_secs = Some(parse_f32_arg(flag, v)?);
@@ -845,8 +1059,19 @@ pub fn load_file_config(path: &Path) -> Result<FileConfig, ConfigError> {
     parse_file_config_str(&raw, &path.display().to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn parse_and_load(args: &[String]) -> Result<AppConfig, ConfigError> {
-    parse_and_load_with_env_and_loader(args, |k| std::env::var(k).ok(), load_file_config)
+    parse_and_load_with_env_and_loader(args, |k| std::env::var(k).ok(), load_file_config, None)
+}
+
+pub fn parse_and_load_interactive(args: &[String]) -> Result<AppConfig, ConfigError> {
+    let prefs_path = default_user_prefs_path();
+    parse_and_load_with_env_and_loader(
+        args,
+        |k| std::env::var(k).ok(),
+        load_file_config,
+        Some(prefs_path),
+    )
 }
 
 #[cfg(test)]
@@ -854,7 +1079,7 @@ fn parse_and_load_with_loader(
     args: &[String],
     load_cfg: impl FnOnce(&Path) -> Result<FileConfig, ConfigError>,
 ) -> Result<AppConfig, ConfigError> {
-    parse_and_load_with_env_and_loader(args, |_| None, load_cfg)
+    parse_and_load_with_env_and_loader(args, |_| None, load_cfg, None)
 }
 
 #[cfg(test)]
@@ -871,6 +1096,7 @@ fn parse_and_load_with_env(
             _ => None,
         },
         load_file_config,
+        None,
     )
 }
 
@@ -878,6 +1104,7 @@ fn parse_and_load_with_env_and_loader(
     args: &[String],
     get_env: impl Fn(&str) -> Option<String>,
     load_cfg: impl FnOnce(&Path) -> Result<FileConfig, ConfigError>,
+    interactive_prefs_path: Option<PathBuf>,
 ) -> Result<AppConfig, ConfigError> {
     let cli = parse_cli_args(args)?;
     if cli.mode == CliMode::Help || cli.mode == CliMode::ListGames {
@@ -887,6 +1114,14 @@ fn parse_and_load_with_env_and_loader(
         });
     }
 
+    let user_prefs_path =
+        if cli.mode == CliMode::Run && !cli.scripted_run && cli.config_path.is_none() {
+            interactive_prefs_path
+        } else {
+            None
+        };
+    let loaded_prefs = user_prefs_path.as_deref().and_then(load_user_prefs);
+
     let file = match cli.config_path.as_deref() {
         Some(path) => load_cfg(path)?,
         None => FileConfig::default(),
@@ -894,28 +1129,49 @@ fn parse_and_load_with_env_and_loader(
 
     let default_sens = SensitivityConfig::default();
     let default_scenario = ScenarioConfig::default();
-    let default_ch = CrosshairBuilderConfig::default();
-    let default_cos = ArenaTargetCosmetics::default();
-    let default_ro = LowLatencyRenderOptions::default();
-    let default_audio = AudioConfig::default();
+    let default_ch = loaded_prefs
+        .as_ref()
+        .map(|p| p.crosshair)
+        .unwrap_or_default();
+    let default_cos = loaded_prefs
+        .as_ref()
+        .map(|p| p.cosmetics)
+        .unwrap_or_default();
+    let default_ro = loaded_prefs
+        .as_ref()
+        .map(|p| p.render_options)
+        .unwrap_or_default();
+    let default_audio = loaded_prefs.as_ref().map(|p| p.audio).unwrap_or_default();
 
     let game_str = cli
         .game
         .or(file.game)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.game.clone()))
         .unwrap_or_else(|| default_sens.game.cli_name().to_string());
     let in_game_sens = cli
         .in_game_sens
         .or(file.in_game_sens)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.in_game_sens))
         .unwrap_or(default_sens.in_game_sens);
-    let dpi = cli.dpi.or(file.dpi).unwrap_or(default_sens.dpi);
+    let dpi = cli
+        .dpi
+        .or(file.dpi)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.dpi))
+        .unwrap_or(default_sens.dpi);
     let r6_multiplier = cli
         .r6_multiplier
         .or(file.r6_multiplier)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.r6_multiplier))
         .unwrap_or(R6S_DEFAULT_MULTIPLIER);
-    let fov_deg = cli.fov_deg.or(file.fov_deg).unwrap_or(default_sens.fov_deg);
+    let fov_deg = cli
+        .fov_deg
+        .or(file.fov_deg)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.fov_deg))
+        .unwrap_or(default_sens.fov_deg);
     let invert_y = cli
         .invert_y
         .or(file.invert_y)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.invert_y))
         .unwrap_or(default_sens.invert_y);
 
     if !r6_multiplier.is_finite() || r6_multiplier <= 0.0 {
@@ -930,51 +1186,56 @@ fn parse_and_load_with_env_and_loader(
         .map_err(|e| ConfigError(e.to_string()))?;
     sensitivity.sens_x = cli.sens_x.or(file.sens_x);
     sensitivity.sens_y = cli.sens_y.or(file.sens_y);
+    let base_ads = loaded_prefs
+        .as_ref()
+        .map(|p| p.ads)
+        .unwrap_or(default_sens.ads);
+    let base_rand = loaded_prefs
+        .as_ref()
+        .map(|p| p.randomizer)
+        .unwrap_or(default_sens.randomizer);
     sensitivity.ads = AdsConfig {
         enabled: cli
             .ads_enabled
             .or(file.ads_enabled)
-            .unwrap_or(default_sens.ads.enabled),
+            .unwrap_or(base_ads.enabled),
         zoom_fov_deg: cli
             .zoom_fov_deg
             .or(file.zoom_fov_deg)
-            .unwrap_or(default_sens.ads.zoom_fov_deg),
-        ads_sens_x: cli.ads_sens_x.or(file.ads_sens_x),
-        ads_sens_y: cli.ads_sens_y.or(file.ads_sens_y),
+            .unwrap_or(base_ads.zoom_fov_deg),
+        ads_sens_x: cli.ads_sens_x.or(file.ads_sens_x).or(base_ads.ads_sens_x),
+        ads_sens_y: cli.ads_sens_y.or(file.ads_sens_y).or(base_ads.ads_sens_y),
         focal_length_scaling: cli
             .ads_focal_scaling
             .or(file.ads_focal_scaling)
-            .unwrap_or(default_sens.ads.focal_length_scaling),
+            .unwrap_or(base_ads.focal_length_scaling),
         ads_multiplier: cli
             .ads_multiplier
             .or(file.ads_multiplier)
-            .unwrap_or(default_sens.ads.ads_multiplier),
+            .unwrap_or(base_ads.ads_multiplier),
     };
     sensitivity.randomizer = SensitivityRandomizerConfig {
         enabled: cli
             .sens_randomizer
             .or(file.sens_randomizer)
-            .unwrap_or(default_sens.randomizer.enabled),
+            .unwrap_or(base_rand.enabled),
         std_dev: cli
             .rand_std_dev
             .or(file.rand_std_dev)
-            .unwrap_or(default_sens.randomizer.std_dev),
+            .unwrap_or(base_rand.std_dev),
         min_multiplier: cli
             .rand_min_mult
             .or(file.rand_min_mult)
-            .unwrap_or(default_sens.randomizer.min_multiplier),
+            .unwrap_or(base_rand.min_multiplier),
         max_multiplier: cli
             .rand_max_mult
             .or(file.rand_max_mult)
-            .unwrap_or(default_sens.randomizer.max_multiplier),
+            .unwrap_or(base_rand.max_multiplier),
         interval_secs: cli
             .rand_interval_secs
             .or(file.rand_interval_secs)
-            .unwrap_or(default_sens.randomizer.interval_secs),
-        seed: cli
-            .rand_seed
-            .or(file.rand_seed)
-            .unwrap_or(default_sens.randomizer.seed),
+            .unwrap_or(base_rand.interval_secs),
+        seed: cli.rand_seed.or(file.rand_seed).unwrap_or(base_rand.seed),
     };
     sensitivity
         .validate()
@@ -987,6 +1248,7 @@ fn parse_and_load_with_env_and_loader(
     let duration_secs = cli
         .duration_secs
         .or(file.duration_secs)
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.duration_secs))
         .unwrap_or(default_scenario.duration_secs);
     if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return Err(ConfigError(format!(
@@ -1037,10 +1299,30 @@ fn parse_and_load_with_env_and_loader(
             .crosshair_gap
             .or(file.crosshair_gap)
             .unwrap_or(default_ch.center_gap_px),
+        circle_enabled: if cli.crosshair_circle_radius.is_some()
+            || file.crosshair_circle_radius.is_some()
+        {
+            cli.crosshair_circle_radius
+                .or(file.crosshair_circle_radius)
+                .unwrap_or(0.0)
+                > 0.5
+        } else {
+            default_ch.circle_enabled
+        },
         circle_radius_px: cli
             .crosshair_circle_radius
             .or(file.crosshair_circle_radius)
             .unwrap_or(default_ch.circle_radius_px),
+        outline_enabled: if cli.crosshair_outline_opacity.is_some()
+            || file.crosshair_outline_opacity.is_some()
+        {
+            cli.crosshair_outline_opacity
+                .or(file.crosshair_outline_opacity)
+                .unwrap_or(0.0)
+                > 0.001
+        } else {
+            default_ch.outline_enabled
+        },
         outline_opacity: cli
             .crosshair_outline_opacity
             .or(file.crosshair_outline_opacity)
@@ -1049,6 +1331,7 @@ fn parse_and_load_with_env_and_loader(
             .crosshair_color
             .or(file.crosshair_color)
             .unwrap_or(default_ch.color),
+        ..default_ch
     };
     if !crosshair.dot_size_px.is_finite() || crosshair.dot_size_px < 0.0 {
         return Err(ConfigError(format!(
@@ -1068,7 +1351,7 @@ fn parse_and_load_with_env_and_loader(
             crosshair.thickness_px
         )));
     }
-    if !crosshair.center_gap_px.is_finite() || crosshair.center_gap_px < 0.0 {
+    if !crosshair.center_gap_px.is_finite() || crosshair.center_gap_px < -20.0 {
         return Err(ConfigError(format!(
             "invalid crosshair gap {}",
             crosshair.center_gap_px
@@ -1132,6 +1415,17 @@ fn parse_and_load_with_env_and_loader(
             .arena_sky_tint
             .or(file.arena_sky_tint)
             .unwrap_or(default_cos.sky_tint),
+        weapon_hand: match cli.weapon_hand {
+            Some(h) => h,
+            None => match file.weapon_hand.as_deref() {
+                Some(s) => parse_weapon_hand(s)?,
+                None => default_cos.weapon_hand,
+            },
+        },
+        show_weapon: cli
+            .show_weapon
+            .or(file.show_weapon)
+            .unwrap_or(default_cos.show_weapon),
     };
     validate_color("target_color", cosmetics.target_color, 1.0)?;
     validate_color("hit_target_color", cosmetics.hit_target_color, 1.0)?;
@@ -1202,6 +1496,7 @@ fn parse_and_load_with_env_and_loader(
             .audio_pitch_scaling
             .or(file.audio_pitch_scaling)
             .unwrap_or(default_audio.pitch_scaling),
+        pace_based_pitch: default_audio.pace_based_pitch,
     };
     if !audio.hit_sound_cooldown_secs.is_finite() || audio.hit_sound_cooldown_secs < 0.0 {
         return Err(ConfigError(format!(
@@ -1253,6 +1548,23 @@ fn parse_and_load_with_env_and_loader(
         None => cli.scripted_run && monitor != MonitorPreference::Primary,
     };
 
+    let ui_scale = file
+        .ui_scale
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.ui_scale))
+        .unwrap_or(UiScaleSetting::Auto);
+    let hud_mode = file
+        .hud_mode
+        .or_else(|| loaded_prefs.as_ref().map(|p| p.hud_mode))
+        .unwrap_or(HudMode::Standard);
+    let countdown_secs = if cli.scripted_run {
+        0.0
+    } else {
+        file.countdown_secs
+            .or_else(|| loaded_prefs.as_ref().map(|p| p.countdown_secs))
+            .unwrap_or(3.0)
+            .clamp(0.0, 10.0)
+    };
+
     Ok(AppConfig {
         mode: cli.mode,
         sensitivity,
@@ -1277,6 +1589,10 @@ fn parse_and_load_with_env_and_loader(
         dy,
         monitor,
         background_test,
+        ui_scale,
+        hud_mode,
+        countdown_secs,
+        user_prefs_path,
     })
 }
 
@@ -1504,7 +1820,7 @@ mod tests {
     #[test]
     fn cli_scenario_flag_and_help_cover_all_18_scenarios() {
         let help = help_text();
-        assert_eq!(ScenarioKind::ALL.len(), 18);
+        assert_eq!(ScenarioKind::ALL.len(), 34);
         for kind in ScenarioKind::ALL {
             let slug = kind.as_str();
             assert!(
@@ -1514,5 +1830,70 @@ mod tests {
             let parsed = parse_and_load(&args(&["--scenario", slug])).unwrap();
             assert_eq!(parsed.scenario.kind, kind);
         }
+    }
+
+    #[test]
+    fn legacy_crosshair_builder_json_deserializes_with_zero_layered_defaults() {
+        let legacy = r#"{
+            "dot": true,
+            "dot_size_px": 3.0,
+            "length_px": 7.0,
+            "thickness_px": 2.0,
+            "center_gap_px": 4.0,
+            "circle_radius_px": 0.0,
+            "outline_opacity": 0.5,
+            "color": [0.2, 1.0, 0.4, 1.0]
+        }"#;
+        let parsed: CrosshairBuilderConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.length_px, 7.0);
+        assert_eq!(parsed.inner_length_px, 0.0);
+        assert_eq!(parsed.inner_thickness_px, 0.0);
+        assert_eq!(parsed.inner_gap_px, 0.0);
+        assert_eq!(parsed.outer_length_px, 0.0);
+        assert_eq!(parsed.outer_thickness_px, 0.0);
+        assert_eq!(parsed.outer_gap_px, 0.0);
+        assert_eq!(parsed.dynamic_error_gap_px, 0.0);
+        assert!(parsed.inner_enabled);
+        assert!(parsed.outline_enabled);
+        assert!(!parsed.outer_enabled);
+        assert!(!parsed.circle_enabled);
+        assert_eq!(parsed.circle_thickness_px, 2.0);
+        assert_eq!(parsed.outline_thickness_px, 1.0);
+        assert_eq!(parsed.dot_opacity, 1.0);
+    }
+
+    #[test]
+    fn old_crosshair_config_preserves_circle_and_migrates_legacy_inner_arms() {
+        let old_circle = r#"{
+            "dot": false,
+            "length_px": 0.0,
+            "thickness_px": 3.0,
+            "center_gap_px": 2.0,
+            "circle_radius_px": 14.0,
+            "outline_opacity": 0.75,
+            "color": [0.0, 1.0, 1.0, 1.0]
+        }"#;
+        let parsed: CrosshairBuilderConfig = serde_json::from_str(old_circle).unwrap();
+        assert!(!parsed.inner_enabled);
+        assert!(parsed.circle_enabled);
+        assert_eq!(parsed.circle_radius_px, 14.0);
+        assert_eq!(parsed.circle_thickness_px, 3.0);
+        assert!(parsed.outline_enabled);
+        assert_eq!(parsed.outline_opacity, 0.75);
+
+        let legacy_inner = r#"{
+            "length_px": 8.0,
+            "thickness_px": 2.0,
+            "center_gap_px": 5.0,
+            "inner_length_px": 4.0,
+            "inner_thickness_px": 1.0,
+            "inner_gap_px": 2.0
+        }"#;
+        let migrated: CrosshairBuilderConfig = serde_json::from_str(legacy_inner).unwrap();
+        assert!(migrated.inner_enabled);
+        assert_eq!(migrated.length_px, 4.0);
+        assert_eq!(migrated.thickness_px, 1.0);
+        assert_eq!(migrated.center_gap_px, 2.0);
+        assert_eq!(migrated.inner_length_px, 0.0);
     }
 }

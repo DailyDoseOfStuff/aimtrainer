@@ -5,8 +5,13 @@
 //! Aim Lab-aligned schemas and KovaaK's-inspired presets are clean-room implementations
 //! documented in `docs/CLEAN_ROOM_PROVENANCE.md`.
 
+pub mod benchmarks;
 pub mod camera;
+pub mod dsp;
+pub mod formats;
 pub mod hit;
+pub mod physics;
+pub mod replay;
 pub mod scenario;
 pub mod sens_finder;
 pub mod sensitivity;

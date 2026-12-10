@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+use crate::dsp::{
+    count_submovements, detect_clutch_resets, overshoot_magnitude_deg, path_efficiency, sparc,
+    tracking_lag_and_gain, tremor_6_14hz_rms,
+};
 
 pub const TELEMETRY_CAPACITY: usize = 8192;
+pub const KINEMATIC_SAMPLE_CAPACITY: usize = 512;
 
 #[derive(Debug, Clone)]
 struct FixedRing {
@@ -200,6 +207,259 @@ pub struct LatencySummary {
     pub input_proc_max_us: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct KinematicSample {
+    pub delta_yaw_deg: f64,
+    pub delta_pitch_deg: f64,
+    pub is_hit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct DirectionalBias {
+    pub left_count: u64,
+    pub right_count: u64,
+    pub up_count: u64,
+    pub down_count: u64,
+    pub mean_yaw_deg: f64,
+    pub mean_pitch_deg: f64,
+    /// Normalized left/right bias in `[-1.0, +1.0]` (`-1` = all left, `+1` = all right).
+    pub lr_bias: f64,
+    /// Normalized up/down bias in `[-1.0, +1.0]` (`-1` = all down, `+1` = all up).
+    pub ud_bias: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KinematicInsights {
+    samples: VecDeque<KinematicSample>,
+    pub directional_bias: DirectionalBias,
+    pub overflick_count: u64,
+    pub underflick_count: u64,
+    /// `overflick_count / (overflick_count + underflick_count)` in `[0.0, 1.0]`.
+    pub overflick_underflick_ratio: f64,
+    pub trailing_count: u64,
+    pub overcorrecting_count: u64,
+    /// `trailing_count / (trailing_count + overcorrecting_count)` in `[0.0, 1.0]`.
+    pub trailing_overcorrecting_ratio: f64,
+    pub sparc: f64,
+    pub path_efficiency: f64,
+    pub overshoot_deg: f64,
+    pub tracking_lag_ms: f64,
+    pub tracking_gain: f64,
+    pub tremor_rms: f64,
+    pub submovements_per_flick: f64,
+    pub clutch_resets: usize,
+}
+
+impl Default for KinematicInsights {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KinematicInsights {
+    pub fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(KINEMATIC_SAMPLE_CAPACITY),
+            directional_bias: DirectionalBias::default(),
+            overflick_count: 0,
+            underflick_count: 0,
+            overflick_underflick_ratio: 0.0,
+            trailing_count: 0,
+            overcorrecting_count: 0,
+            trailing_overcorrecting_ratio: 0.0,
+            sparc: 0.0,
+            path_efficiency: 0.0,
+            overshoot_deg: 0.0,
+            tracking_lag_ms: 0.0,
+            tracking_gain: 0.0,
+            tremor_rms: 0.0,
+            submovements_per_flick: 0.0,
+            clutch_resets: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.directional_bias = DirectionalBias::default();
+        self.overflick_count = 0;
+        self.underflick_count = 0;
+        self.overflick_underflick_ratio = 0.0;
+        self.trailing_count = 0;
+        self.overcorrecting_count = 0;
+        self.trailing_overcorrecting_ratio = 0.0;
+        self.sparc = 0.0;
+        self.path_efficiency = 0.0;
+        self.overshoot_deg = 0.0;
+        self.tracking_lag_ms = 0.0;
+        self.tracking_gain = 0.0;
+        self.tremor_rms = 0.0;
+        self.submovements_per_flick = 0.0;
+        self.clutch_resets = 0;
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn samples(&self) -> &VecDeque<KinematicSample> {
+        &self.samples
+    }
+
+    pub fn record_sample(&mut self, delta_yaw_deg: f64, delta_pitch_deg: f64, is_hit: bool) {
+        let yaw = if delta_yaw_deg.is_finite() {
+            delta_yaw_deg
+        } else {
+            0.0
+        };
+        let pitch = if delta_pitch_deg.is_finite() {
+            delta_pitch_deg
+        } else {
+            0.0
+        };
+        if self.samples.len() >= KINEMATIC_SAMPLE_CAPACITY {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(KinematicSample {
+            delta_yaw_deg: yaw,
+            delta_pitch_deg: pitch,
+            is_hit,
+        });
+        self.recompute_directional_bias();
+    }
+
+    /// Records a flick hit/miss sample with signed radial flick error (`> 0` overflick, `< 0` underflick).
+    pub fn record_flick_sample(
+        &mut self,
+        delta_yaw_deg: f64,
+        delta_pitch_deg: f64,
+        is_hit: bool,
+        flick_error_deg: f64,
+    ) {
+        self.record_sample(delta_yaw_deg, delta_pitch_deg, is_hit);
+        if flick_error_deg.is_finite() {
+            if flick_error_deg > 1e-6 {
+                self.overflick_count += 1;
+            } else if flick_error_deg < -1e-6 {
+                self.underflick_count += 1;
+            }
+        }
+        let total = self.overflick_count + self.underflick_count;
+        self.overflick_underflick_ratio = if total > 0 {
+            self.overflick_count as f64 / total as f64
+        } else {
+            0.0
+        };
+    }
+
+    /// Records a tracking sample with signed along-velocity error (`< 0` trailing, `> 0` over-correcting).
+    pub fn record_tracking_sample(
+        &mut self,
+        delta_yaw_deg: f64,
+        delta_pitch_deg: f64,
+        is_hit: bool,
+        along_track_error_deg: f64,
+    ) {
+        self.record_sample(delta_yaw_deg, delta_pitch_deg, is_hit);
+        if along_track_error_deg.is_finite() {
+            if along_track_error_deg < -1e-6 {
+                self.trailing_count += 1;
+            } else if along_track_error_deg > 1e-6 {
+                self.overcorrecting_count += 1;
+            }
+        }
+        let total = self.trailing_count + self.overcorrecting_count;
+        self.trailing_overcorrecting_ratio = if total > 0 {
+            self.trailing_count as f64 / total as f64
+        } else {
+            0.0
+        };
+    }
+
+    pub fn evaluate_flick_trajectory(
+        &mut self,
+        path_angles_deg: &[[f64; 2]],
+        speed_deg_s: &[f64],
+        target_center_deg: [f64; 2],
+        target_radius_deg: f64,
+        sample_rate_hz: f64,
+    ) {
+        self.sparc = sparc(speed_deg_s, sample_rate_hz);
+        self.path_efficiency = path_efficiency(path_angles_deg);
+        self.overshoot_deg =
+            overshoot_magnitude_deg(path_angles_deg, target_center_deg, target_radius_deg);
+        self.tremor_rms = tremor_6_14hz_rms(speed_deg_s, sample_rate_hz);
+        self.submovements_per_flick = count_submovements(speed_deg_s, sample_rate_hz) as f64;
+    }
+
+    pub fn evaluate_tracking_trace(
+        &mut self,
+        crosshair_vel: &[f64],
+        target_vel: &[f64],
+        speed_deg_s: &[f64],
+        error_deg: &[f64],
+        sample_rate_hz: f64,
+    ) {
+        let (lag_ms, gain) = tracking_lag_and_gain(crosshair_vel, target_vel, sample_rate_hz);
+        self.tracking_lag_ms = lag_ms;
+        self.tracking_gain = gain;
+        self.tremor_rms = tremor_6_14hz_rms(speed_deg_s, sample_rate_hz);
+        let dt_s = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            1.0 / sample_rate_hz
+        } else {
+            0.0
+        };
+        self.clutch_resets = detect_clutch_resets(speed_deg_s, error_deg, dt_s);
+    }
+
+    fn recompute_directional_bias(&mut self) {
+        if self.samples.is_empty() {
+            self.directional_bias = DirectionalBias::default();
+            return;
+        }
+        let mut left = 0_u64;
+        let mut right = 0_u64;
+        let mut up = 0_u64;
+        let mut down = 0_u64;
+        let mut sum_yaw = 0.0_f64;
+        let mut sum_pitch = 0.0_f64;
+        for s in &self.samples {
+            if s.delta_yaw_deg < -1e-6 {
+                left += 1;
+            } else if s.delta_yaw_deg > 1e-6 {
+                right += 1;
+            }
+            if s.delta_pitch_deg > 1e-6 {
+                up += 1;
+            } else if s.delta_pitch_deg < -1e-6 {
+                down += 1;
+            }
+            sum_yaw += s.delta_yaw_deg;
+            sum_pitch += s.delta_pitch_deg;
+        }
+        let n = self.samples.len() as f64;
+        let lr_total = left + right;
+        let ud_total = up + down;
+        self.directional_bias = DirectionalBias {
+            left_count: left,
+            right_count: right,
+            up_count: up,
+            down_count: down,
+            mean_yaw_deg: sum_yaw / n,
+            mean_pitch_deg: sum_pitch / n,
+            lr_bias: if lr_total > 0 {
+                (right as f64 - left as f64) / lr_total as f64
+            } else {
+                0.0
+            },
+            ud_bias: if ud_total > 0 {
+                (up as f64 - down as f64) / ud_total as f64
+            } else {
+                0.0
+            },
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,5 +571,36 @@ mod tests {
         let json = serde_json::to_string(&mem).unwrap();
         let parsed: MemoryTelemetry = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, mem);
+    }
+
+    #[test]
+    fn kinematic_insights_caps_at_512_and_computes_biases_and_metrics() {
+        let mut ki = KinematicInsights::new();
+        for i in 0..600 {
+            let yaw = if i % 4 == 0 { -0.5 } else { 1.0 };
+            let pitch = if i % 2 == 0 { 0.4 } else { -0.2 };
+            let err = if i % 3 == 0 { -0.5 } else { 0.8 };
+            ki.record_flick_sample(yaw, pitch, i % 2 == 0, err);
+        }
+        assert_eq!(ki.sample_count(), KINEMATIC_SAMPLE_CAPACITY);
+        assert!(ki.directional_bias.lr_bias > 0.0);
+        assert_eq!(ki.directional_bias.ud_bias, 0.0);
+        assert!(ki.directional_bias.mean_pitch_deg > 0.0);
+        assert!((ki.overflick_underflick_ratio - (400.0 / 600.0)).abs() < 1e-9);
+
+        ki.record_tracking_sample(0.2, 0.0, false, -1.0);
+        ki.record_tracking_sample(0.2, 0.0, false, -1.0);
+        ki.record_tracking_sample(-0.1, 0.0, false, 0.5);
+        assert!((ki.trailing_overcorrecting_ratio - (2.0 / 3.0)).abs() < 1e-9);
+
+        let path = [[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]];
+        let speed: Vec<f64> = (0..200)
+            .map(|i| 60.0 * (std::f64::consts::PI * (i as f64) / 199.0).sin())
+            .collect();
+        ki.evaluate_flick_trajectory(&path, &speed, [10.0, 0.0], 1.0, 1000.0);
+        assert!(ki.sparc < -1.0);
+        assert!((ki.path_efficiency - 1.0).abs() < 1e-12);
+        assert_eq!(ki.overshoot_deg, 0.0);
+        assert!(ki.submovements_per_flick >= 1.0);
     }
 }

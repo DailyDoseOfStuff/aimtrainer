@@ -23,10 +23,10 @@ Full findings, provenance boundaries, and per-map specifications are documented 
 Workspace structure (`edition = "2024"`, `resolver = "3"`):
 
 ### `crates/aim_core` (Zero-GPU Deterministic Core)
-- **18 Training Scenarios (`scenario.rs`)**:
-  - **Flick**: `gridshot`, `flick`, `microshot`, `sixshot`, `spidershot`, `1w1t` (`OneWallOneTarget`), `motionshot`, `headshot`, `blinkshot`
-  - **Track**: `tracking`, `controlstrafes`, `smooth_pill`, `strafetrack`, `spheretrack`, `speedtrack`
-  - **Switch**: `multiclick`, `target_switch`, `switchtrack`
+- **34 Training Scenarios (`scenario.rs`)**:
+  - **Flick**: `gridshot`, `flick`, `microshot`, `sixshot`, `spidershot`, `1w1t` (`OneWallOneTarget`), `motionshot`, `headshot`, `blinkshot`, `wide_wall`, `pasu`, `popcorn`, `bounce180`, `valorant_head_peek`, `cs2_angle_hold`, `reflex_flick`, `decisionshot`, `audiospatial`
+  - **Track**: `tracking`, `controlstrafes`, `smooth_pill`, `strafetrack`, `spheretrack`, `speedtrack`, `centering`, `close_fast_strafes`, `air_aether`, `ground_plaza`
+  - **Switch**: `multiclick`, `target_switch`, `switchtrack`, `pokeball`, `vox_target_switch`, `kin_ts`
 - **Mode-Dependent Depth (`ArenaDepthConfig`)**: Every `ScenarioKind` configures distinct `nominal_distance_m`, `depth_range_m`, `target_radius`, and `[arena_bounds_min, arena_bounds_max]` (`-12 m` to `-36 m` Z-depth).
 - **Bounded 3D `RandomPath`**: Targets sample interior waypoints inside configured `[bounds_min, bounds_max]` volumes, steer smoothly via `steering_rate`, and clamp/reflect inward on all three axes (`x`, `y`, `z`) on boundary contact.
 - **Two-Phase Bayesian AI Sensitivity Finder (`sens_finder.rs`)**:
@@ -91,6 +91,6 @@ cargo test --manifest-path e2e/Cargo.toml -- --test-threads=1
 ```
 
 ### Verified Test Suite Coverage
-- **Workspace unit tests (`cargo test --workspace`)**: 103 passed (`aim_core`: 42, `aim_render`: 18, `aim_app`: 43)
-- **E2E suite (`e2e`)**: 120 passed (`tier1_features`: 53, `tier2_boundaries`: 39, `tier3_pairwise`: 16, `tier4_realworld`: 9, `tier5_aimlabs_parity`: 3)
+- **Workspace unit tests (`cargo test --workspace`)**: 153 passed (`aim_app`: 54, `aim_core`: 75, `aim_render`: 24)
+- **E2E suite (`e2e`)**: 138 passed (`aimtrainer_e2e` lib: 17, `tier1_features`: 53, `tier2_boundaries`: 39, `tier3_pairwise`: 16, `tier4_realworld`: 9, `tier5_aimlabs_parity`: 4)
 

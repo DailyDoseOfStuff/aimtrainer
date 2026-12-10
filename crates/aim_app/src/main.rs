@@ -3,10 +3,12 @@ mod audio;
 mod config;
 mod menu;
 mod monitor;
+mod pacing;
+mod raw_input;
 mod scripted;
 mod theme;
 
-use crate::config::{CliMode, help_text, parse_and_load};
+use crate::config::{CliMode, help_text, parse_and_load_interactive};
 use aim_core::camera::{Camera, focal_length_zoom_scale};
 use aim_core::sensitivity::{APP_YAW_DEG_PER_COUNT, GameId, SensitivityConfig};
 use glam::DVec3;
@@ -131,7 +133,7 @@ fn build_eval_sens_json(
 }
 
 fn run_cli(args: &[String]) -> Result<(), String> {
-    let cfg = parse_and_load(args).map_err(|e| e.to_string())?;
+    let cfg = parse_and_load_interactive(args).map_err(|e| e.to_string())?;
     match cfg.mode {
         CliMode::Help => {
             println!("{}", help_text());
@@ -162,6 +164,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::parse_and_load;
     use aim_core::sensitivity::AIMLAB_YAW_DEG_PER_COUNT;
 
     #[test]

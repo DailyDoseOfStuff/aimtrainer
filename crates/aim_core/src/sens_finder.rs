@@ -3,6 +3,7 @@
 
 use crate::scenario::{ScenarioKind, ScorecardMetrics, SessionStats};
 use crate::sensitivity::SensitivityConfig;
+use crate::telemetry::KinematicInsights;
 use serde::{Deserialize, Serialize};
 
 const MIN_MULT: f64 = 0.25;
@@ -10,6 +11,9 @@ const MAX_MULT: f64 = 4.0;
 const MIN_CM_PER_360: f64 = 5.0;
 const MAX_CM_PER_360: f64 = 160.0;
 const GRID_N: usize = 81;
+const MAX_N: usize = 24;
+const SIGMA_0_SQ: f64 = 0.08 * 0.08;
+const ALPHA_JUMP: f64 = 0.35;
 
 pub const FINDER_MODE_CYCLE: [ScenarioKind; 4] = [
     ScenarioKind::OneWallOneTarget,
@@ -127,7 +131,7 @@ impl SensFinderSession {
         Self {
             config,
             base_sens_cfg,
-            trials: Vec::with_capacity(PHASE1_SAFETY_MAX_ROUNDS),
+            trials: Vec::with_capacity(TOTAL_SAFETY_MAX_ROUNDS),
             current_round: 0,
             current_multiplier: initial_mult,
             last_rationale: format!(
@@ -224,6 +228,15 @@ impl SensFinderSession {
     }
 
     pub fn record_trial(&mut self, stats: &SessionStats, scorecard: &ScorecardMetrics) {
+        self.record_trial_with_insights(stats, scorecard, None);
+    }
+
+    pub fn record_trial_with_insights(
+        &mut self,
+        stats: &SessionStats,
+        scorecard: &ScorecardMetrics,
+        insights: Option<&KinematicInsights>,
+    ) {
         if matches!(
             self.phase,
             SensFinderPhase::Phase1Prompt | SensFinderPhase::Complete
@@ -235,7 +248,7 @@ impl SensFinderSession {
         let actual_mult = clamp_multiplier(&self.base_sens_cfg, self.current_multiplier);
         let trial_cfg = self.sens_config_for_multiplier(actual_mult);
         let (fitness_score, bias, overshoot_ratio, undershoot_ratio, weight) =
-            evaluate_trial(stats, scorecard, scenario_kind.is_tracking());
+            evaluate_trial_with_insights(stats, scorecard, insights, scenario_kind.is_tracking());
 
         let trial = SensTrialResult {
             round_index: self.current_round + 1,
@@ -324,81 +337,146 @@ impl SensFinderSession {
             };
         }
 
-        let ln_lo = lo.ln();
-        let ln_hi = hi.ln();
-        let best_fitness = self
-            .trials
-            .iter()
-            .map(|t| t.fitness_score)
-            .fold(0.0_f64, f64::max);
-
-        let mut grid_ln = [0.0_f64; GRID_N];
-        let mut p = [1.0 / GRID_N as f64; GRID_N];
-        for (k, slot) in grid_ln.iter_mut().enumerate() {
-            *slot = ln_lo + (k as f64 / (GRID_N - 1) as f64) * (ln_hi - ln_lo);
-        }
-
-        for t in &self.trials {
-            let m_t = clamp_multiplier(&self.base_sens_cfg, t.multiplier);
-            let m_implied = clamp_multiplier(&self.base_sens_cfg, m_t * (-0.34 * t.bias).exp());
-            let ln_m_t = m_t.ln();
-            let ln_m_implied = m_implied.ln();
-            let sigma_obs = (0.22 / t.weight.max(0.05).sqrt()).clamp(0.16, 0.75);
-            let score_gap = ((best_fitness - t.fitness_score) / 25.0).max(0.0);
-
-            for k in 0..GRID_N {
-                let d_like = (grid_ln[k] - ln_m_implied) / sigma_obs;
-                let likelihood = (-0.5 * d_like * d_like).exp();
-                let d_pen = (grid_ln[k] - ln_m_t) / 0.14;
-                let penalty = (-0.30 * score_gap * (-d_pen * d_pen).exp()).exp();
-                p[k] *= likelihood * penalty;
-            }
-
-            let sum_p: f64 = p.iter().sum();
-            if sum_p > 0.0 && sum_p.is_finite() {
-                for val in &mut p {
-                    *val /= sum_p;
-                }
-            } else {
-                p.fill(1.0 / GRID_N as f64);
-            }
-        }
-
-        let mu: f64 = grid_ln.iter().zip(p.iter()).map(|(x, w)| x * w).sum();
-        let rec_mult = clamp_multiplier(&self.base_sens_cfg, mu.exp());
-        let var: f64 = grid_ln
-            .iter()
-            .zip(p.iter())
-            .map(|(x, w)| {
-                let d = x - mu;
-                w * d * d
-            })
-            .sum();
-        let sigma_post = var.max(0.0).sqrt();
-
+        let eval = self.eval_h4_model(lo, hi);
         let diversity = (distinct_modes as f64 / FINDER_MODE_CYCLE.len() as f64).clamp(0.25, 1.0);
-        let concentration = (1.0 - (sigma_post / 0.36).powi(2)).clamp(0.0, 1.0);
+        let concentration = (1.0 - (eval.sigma_post / 0.36).powi(2)).clamp(0.0, 1.0);
         let sample_evidence = 1.0 - (-0.48 * self.trials.len() as f64).exp();
         let confidence_pct = (100.0 * diversity * (0.68 * concentration + 0.32 * sample_evidence))
             .clamp(15.0, PHASE2_CONFIDENCE_TARGET_MAX);
 
         PosteriorSummary {
-            rec_mult,
-            sigma_post,
+            rec_mult: eval.rec_mult,
+            sigma_post: eval.sigma_post,
             confidence_pct,
             distinct_modes,
+        }
+    }
+
+    fn eval_h4_model(&self, lo: f64, hi: f64) -> H4ModelEval {
+        let base_cm = safe_base_cm(&self.base_sens_cfg);
+        let u_from_mult = |m: f64| (base_cm / m.max(1e-6)).ln();
+        let mult_from_u = |u: f64| base_cm / u.exp();
+
+        let u_min = u_from_mult(hi);
+        let u_max = u_from_mult(lo);
+
+        let start_idx = self.trials.len().saturating_sub(MAX_N);
+        let slice = &self.trials[start_idx..];
+        let n = slice.len();
+
+        let mut u_obs = [0.0_f64; MAX_N];
+        let mut y_u = [0.0_f64; MAX_N];
+        let mut y_g = [0.0_f64; MAX_N];
+        let mut noise_var = [0.0_f64; MAX_N];
+
+        // Kalman filter in log(cm/360) space with heteroscedastic jump noise
+        let mut u_kf = u_from_mult(clamp_multiplier(&self.base_sens_cfg, 1.0));
+        let mut p_kf = 0.36_f64.powi(2);
+
+        let mut y_u_sum = 0.0_f64;
+        for (i, t) in slice.iter().enumerate() {
+            let m_t = clamp_multiplier(&self.base_sens_cfg, t.multiplier);
+            u_obs[i] = u_from_mult(m_t);
+            let delta_u = if i == 0 { 0.0 } else { u_obs[i] - u_obs[i - 1] };
+            let het_sq = SIGMA_0_SQ + ALPHA_JUMP * delta_u * delta_u;
+            let r_i = (0.025 / t.weight.max(0.05)) + het_sq;
+            noise_var[i] = r_i;
+            y_u[i] = (t.fitness_score / 100.0).clamp(0.0, 1.0);
+            y_g[i] = t.bias.clamp(-1.0, 1.0);
+            y_u_sum += y_u[i];
+
+            let u_implied = (u_obs[i] + 0.34 * y_g[i]).clamp(u_min, u_max);
+            let p_pred = p_kf + 0.00005;
+            let k_gain = p_pred / (p_pred + r_i);
+            u_kf = (u_kf + k_gain * (u_implied - u_kf)).clamp(u_min, u_max);
+            p_kf = (1.0 - k_gain) * p_pred;
+        }
+        let mean_y_u = if n > 0 { y_u_sum / n as f64 } else { 0.5 };
+
+        // Dual Gaussian Process (utility + balance) via in-place Cholesky-Banachiewicz
+        let gp_u = Gp1d::fit(
+            &u_obs[..n],
+            &y_u[..n],
+            &noise_var[..n],
+            mean_y_u,
+            0.35,
+            0.40,
+        );
+        let gp_g = Gp1d::fit(&u_obs[..n], &y_g[..n], &noise_var[..n], 0.0, 0.60, 0.45);
+
+        let mut u_grid = [0.0_f64; GRID_N];
+        let mut mu_u_grid = [0.0_f64; GRID_N];
+        let mut sigma_u_grid = [0.0_f64; GRID_N];
+        let mut mu_g_grid = [0.0_f64; GRID_N];
+        let mut sigma_g_grid = [0.0_f64; GRID_N];
+        let mut log_p = [0.0_f64; GRID_N];
+
+        let sigma_kf = p_kf.max(1e-6).sqrt();
+        let has_signal = slice.iter().any(|t| t.fitness_score > 1.0);
+        let temp = if has_signal { 0.25 } else { 10.0 };
+        let mut max_log_p = f64::NEG_INFINITY;
+
+        for k in 0..GRID_N {
+            let u = u_min + (k as f64 / (GRID_N - 1) as f64) * (u_max - u_min);
+            u_grid[k] = u;
+            let (mu_u, sig_u) = gp_u.predict(u);
+            let (mu_g, sig_g) = gp_g.predict(u);
+            mu_u_grid[k] = mu_u;
+            sigma_u_grid[k] = sig_u;
+            mu_g_grid[k] = mu_g;
+            sigma_g_grid[k] = sig_g;
+
+            let d_kf = (u - u_kf) / sigma_kf;
+            let lp = -0.5 * d_kf * d_kf + (0.75 * mu_u - 1.85 * mu_g * mu_g) / temp;
+            log_p[k] = lp;
+            if lp > max_log_p {
+                max_log_p = lp;
+            }
+        }
+
+        let mut p = [1.0 / GRID_N as f64; GRID_N];
+        let mut sum_p = 0.0_f64;
+        for k in 0..GRID_N {
+            let w = (log_p[k] - max_log_p).exp();
+            p[k] = w;
+            sum_p += w;
+        }
+        if sum_p > 0.0 && sum_p.is_finite() {
+            for val in &mut p {
+                *val /= sum_p;
+            }
+        } else {
+            p.fill(1.0 / GRID_N as f64);
+        }
+
+        let mu_post_u: f64 = u_grid.iter().zip(p.iter()).map(|(u, w)| u * w).sum();
+        let var_post: f64 = u_grid
+            .iter()
+            .zip(p.iter())
+            .map(|(u, w)| {
+                let d = u - mu_post_u;
+                w * d * d
+            })
+            .sum();
+        let sigma_post = var_post.max(0.0).sqrt();
+        let rec_mult = clamp_multiplier(&self.base_sens_cfg, mult_from_u(mu_post_u));
+
+        H4ModelEval {
+            rec_mult,
+            sigma_post,
+            mu_post_u,
+            u_grid,
+            mu_u_grid,
+            sigma_u_grid,
+            mu_g_grid,
+            sigma_g_grid,
         }
     }
 
     fn choose_next_multiplier(&self, posterior: PosteriorSummary) -> (f64, String) {
         let prev = self.trials.last().expect("trials non-empty");
         let rec_mult = posterior.rec_mult;
-        let sigma = posterior.sigma_post.max(0.05);
-
-        let slower = rec_mult * (-0.85 * sigma).exp();
-        let faster = rec_mult * (0.85 * sigma).exp();
-        let tight_slower = rec_mult * (-0.45 * sigma).exp();
-        let tight_faster = rec_mult * (0.45 * sigma).exp();
+        let (lo, hi) = multiplier_bounds(&self.base_sens_cfg);
 
         let min_rel_sep = if self.phase == SensFinderPhase::Phase2Refinement {
             0.025
@@ -406,44 +484,88 @@ impl SensFinderSession {
             0.045
         };
 
-        let candidates: [f64; 5] =
-            if self.phase == SensFinderPhase::Phase1Discovery && self.trials.len() == 1 {
-                if prev.bias > 0.12 {
-                    [
-                        prev.multiplier * 0.72,
-                        slower,
-                        tight_slower,
-                        faster,
-                        rec_mult,
-                    ]
-                } else if prev.bias < -0.12 {
-                    [
-                        prev.multiplier * 1.35,
-                        faster,
-                        tight_faster,
-                        slower,
-                        rec_mult,
-                    ]
-                } else {
-                    [
-                        slower,
-                        faster,
-                        prev.multiplier * 0.78,
-                        tight_slower,
-                        tight_faster,
-                    ]
-                }
-            } else if prev.bias > 0.05 {
-                [slower, rec_mult, tight_slower, faster, tight_faster]
-            } else if prev.bias < -0.05 {
-                [faster, rec_mult, tight_faster, slower, tight_slower]
-            } else if self.current_round.is_multiple_of(2) {
-                [slower, faster, rec_mult, tight_slower, tight_faster]
+        let next_mult = if (hi - lo).abs() <= 1e-12 {
+            lo
+        } else if self.phase == SensFinderPhase::Phase1Discovery && self.trials.len() == 1 {
+            let sigma = posterior.sigma_post.max(0.05);
+            let slower = rec_mult * (-0.85 * sigma).exp();
+            let faster = rec_mult * (0.85 * sigma).exp();
+            let tight_slower = rec_mult * (-0.45 * sigma).exp();
+            let tight_faster = rec_mult * (0.45 * sigma).exp();
+            let candidates = if prev.bias > 0.12 {
+                [
+                    prev.multiplier * 0.72,
+                    slower,
+                    tight_slower,
+                    faster,
+                    rec_mult,
+                ]
+            } else if prev.bias < -0.12 {
+                [
+                    prev.multiplier * 1.35,
+                    faster,
+                    tight_faster,
+                    slower,
+                    rec_mult,
+                ]
             } else {
-                [faster, slower, rec_mult, tight_faster, tight_slower]
+                [
+                    slower,
+                    faster,
+                    prev.multiplier * 0.78,
+                    tight_slower,
+                    tight_faster,
+                ]
             };
+            self.pick_distinct_candidate(&candidates, rec_mult, min_rel_sep)
+        } else {
+            // Trust-Region UCB acquisition:
+            // argmax [0.75 * mu_u - 1.85 * mu_g^2 + beta_t * (0.5 * sigma_u + 0.5 * sigma_g)]
+            let eval = self.eval_h4_model(lo, hi);
+            let base_cm = safe_base_cm(&self.base_sens_cfg);
+            let remaining = TOTAL_SAFETY_MAX_ROUNDS.saturating_sub(self.trials.len());
+            let beta_base = 1.4 / (1.0 + 0.12 * self.trials.len() as f64);
+            let damping = if remaining <= 7 {
+                (remaining as f64 / 7.0).clamp(0.20, 1.0)
+            } else {
+                1.0
+            };
+            let beta_t = beta_base * damping;
+            let tr_radius = 0.42 * damping.max(0.25);
 
-        let next_mult = self.pick_distinct_candidate(&candidates, rec_mult, min_rel_sep);
+            let mut best_mult: Option<f64> = None;
+            let mut best_acq = f64::NEG_INFINITY;
+            for k in 0..GRID_N {
+                let u = eval.u_grid[k];
+                let mult = clamp_multiplier(&self.base_sens_cfg, base_cm / u.exp());
+                if self.is_too_close(mult, min_rel_sep) {
+                    continue;
+                }
+                let mu_u = eval.mu_u_grid[k];
+                let mu_g = eval.mu_g_grid[k];
+                let sig_u = eval.sigma_u_grid[k];
+                let sig_g = eval.sigma_g_grid[k];
+                let tr_penalty = if remaining <= 7 {
+                    let dist = (u - eval.mu_post_u).abs();
+                    if dist > tr_radius {
+                        2.0 * (dist - tr_radius)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let acq = 0.75 * mu_u - 1.85 * mu_g * mu_g + beta_t * (0.5 * sig_u + 0.5 * sig_g)
+                    - tr_penalty;
+                if acq > best_acq {
+                    best_acq = acq;
+                    best_mult = Some(mult);
+                }
+            }
+            best_mult
+                .unwrap_or_else(|| self.avoid_duplicate_multiplier(rec_mult, rec_mult, min_rel_sep))
+        };
+
         let next_cfg = self.sens_config_for_multiplier(next_mult);
         let next_kind = self.current_scenario_kind();
 
@@ -649,6 +771,209 @@ impl SensFinderSession {
             diagnosis,
         }
     }
+}
+
+struct H4ModelEval {
+    rec_mult: f64,
+    sigma_post: f64,
+    mu_post_u: f64,
+    u_grid: [f64; GRID_N],
+    mu_u_grid: [f64; GRID_N],
+    sigma_u_grid: [f64; GRID_N],
+    mu_g_grid: [f64; GRID_N],
+    sigma_g_grid: [f64; GRID_N],
+}
+
+struct Gp1d {
+    n: usize,
+    x: [f64; MAX_N],
+    alpha: [f64; MAX_N],
+    l: [f64; MAX_N * MAX_N],
+    mean: f64,
+    sf_sq: f64,
+    ell: f64,
+    valid: bool,
+}
+
+impl Gp1d {
+    fn fit(xs: &[f64], ys: &[f64], noise_vars: &[f64], prior_mean: f64, sf: f64, ell: f64) -> Self {
+        let n = xs.len().min(MAX_N);
+        let sf_sq = sf * sf;
+        let mut gp = Self {
+            n,
+            x: [0.0; MAX_N],
+            alpha: [0.0; MAX_N],
+            l: [0.0; MAX_N * MAX_N],
+            mean: prior_mean,
+            sf_sq,
+            ell,
+            valid: false,
+        };
+        if n == 0 {
+            return gp;
+        }
+        gp.x[..n].copy_from_slice(&xs[..n]);
+
+        for i in 0..n {
+            for j in 0..=i {
+                let d = (xs[i] - xs[j]) / ell;
+                let mut k_ij = sf_sq * (-0.5 * d * d).exp();
+                if i == j {
+                    k_ij += noise_vars[i].max(1e-6) + 1e-6;
+                }
+                gp.l[i * n + j] = k_ij;
+                gp.l[j * n + i] = k_ij;
+            }
+        }
+
+        if !cholesky_banachiewicz(&mut gp.l, n) {
+            return gp;
+        }
+        let mut centered = [0.0_f64; MAX_N];
+        for i in 0..n {
+            centered[i] = ys[i] - prior_mean;
+        }
+        solve_cholesky_rhs(&gp.l, n, &centered[..n], &mut gp.alpha[..n]);
+        gp.valid = true;
+        gp
+    }
+
+    fn predict(&self, x_star: f64) -> (f64, f64) {
+        if !self.valid || self.n == 0 {
+            return (self.mean, self.sf_sq.sqrt());
+        }
+        let mut k_star = [0.0_f64; MAX_N];
+        let mut dot = 0.0_f64;
+        for (i, slot) in k_star.iter_mut().enumerate().take(self.n) {
+            let d = (x_star - self.x[i]) / self.ell;
+            let kv = self.sf_sq * (-0.5 * d * d).exp();
+            *slot = kv;
+            dot += kv * self.alpha[i];
+        }
+        let mut v = [0.0_f64; MAX_N];
+        solve_cholesky_lower(&self.l, self.n, &k_star[..self.n], &mut v[..self.n]);
+        let v_sq: f64 = v[..self.n].iter().map(|z| z * z).sum();
+        let var = (self.sf_sq - v_sq).max(1e-6);
+        (self.mean + dot, var.sqrt())
+    }
+}
+
+/// In-place Cholesky-Banachiewicz factorization (`A = L * L^T`) stored in lower triangle of `mat`.
+fn cholesky_banachiewicz(mat: &mut [f64; MAX_N * MAX_N], n: usize) -> bool {
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = mat[i * n + j];
+            for k in 0..j {
+                sum -= mat[i * n + k] * mat[j * n + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-12 {
+                    return false;
+                }
+                mat[i * n + i] = sum.sqrt();
+            } else {
+                let diag = mat[j * n + j];
+                if !diag.is_finite() || diag <= 1e-12 {
+                    return false;
+                }
+                mat[i * n + j] = sum / diag;
+            }
+        }
+    }
+    true
+}
+
+fn solve_cholesky_lower(l: &[f64; MAX_N * MAX_N], n: usize, rhs: &[f64], out: &mut [f64]) {
+    for i in 0..n {
+        let mut sum = rhs[i];
+        for k in 0..i {
+            sum -= l[i * n + k] * out[k];
+        }
+        out[i] = sum / l[i * n + i];
+    }
+}
+
+fn solve_cholesky_rhs(l: &[f64; MAX_N * MAX_N], n: usize, rhs: &[f64], out: &mut [f64]) {
+    let mut z = [0.0_f64; MAX_N];
+    solve_cholesky_lower(l, n, rhs, &mut z[..n]);
+    for i in (0..n).rev() {
+        let mut sum = z[i];
+        for k in (i + 1)..n {
+            sum -= l[k * n + i] * out[k];
+        }
+        out[i] = sum / l[i * n + i];
+    }
+}
+
+fn safe_base_cm(base: &SensitivityConfig) -> f64 {
+    let cm = base.cm_per_360();
+    if cm.is_finite() && cm > 0.0 { cm } else { 35.0 }
+}
+
+fn evaluate_trial_with_insights(
+    stats: &SessionStats,
+    scorecard: &ScorecardMetrics,
+    insights: Option<&KinematicInsights>,
+    is_tracking: bool,
+) -> (f64, f64, f64, f64, f64) {
+    let (fitness, base_bias, overshoot_ratio, undershoot_ratio, weight) =
+        evaluate_trial(stats, scorecard, is_tracking);
+
+    let Some(ki) = insights else {
+        return (
+            fitness,
+            base_bias,
+            overshoot_ratio,
+            undershoot_ratio,
+            weight,
+        );
+    };
+    if stats.shots == 0 {
+        return (
+            fitness,
+            base_bias,
+            overshoot_ratio,
+            undershoot_ratio,
+            weight,
+        );
+    }
+
+    // High-Sens signature: overshoot_ratio > 1.05, submovements >= 3, tremor_rms
+    let ou_ratio = if scorecard.flick_error.undershoots > 0 {
+        scorecard.flick_error.overshoots as f64 / scorecard.flick_error.undershoots as f64
+    } else if scorecard.flick_error.overshoots > 0 {
+        2.0
+    } else {
+        0.0
+    };
+    let over_sig = if ou_ratio > 1.05 {
+        ((ou_ratio - 1.05) * 0.45).clamp(0.0, 0.5)
+    } else {
+        0.0
+    } + (sanitize(ki.overshoot_deg) / 3.0).clamp(0.0, 0.35);
+    let submov_sig = if ki.submovements_per_flick >= 3.0 {
+        ((ki.submovements_per_flick - 2.0) * 0.22).clamp(0.0, 0.45)
+    } else {
+        0.0
+    };
+    let tremor_sig = ((sanitize(ki.tremor_rms) - 1.5).max(0.0) / 8.0).clamp(0.0, 0.35);
+    let high_sig = (over_sig + submov_sig + tremor_sig).clamp(0.0, 1.0);
+
+    // Low-Sens signature: undershoot_ratio, tracking_lag_ms, prolonged MT, clutch_resets
+    let lag_sig = ((sanitize(ki.tracking_lag_ms) - 80.0).max(0.0) / 160.0).clamp(0.0, 0.45);
+    let mt_sig = ((sanitize(scorecard.flick_error.mean_shot_time_ms) - 450.0).max(0.0) / 500.0)
+        .clamp(0.0, 0.35);
+    let clutch_sig = (ki.clutch_resets as f64 * 0.25).clamp(0.0, 0.50);
+    let low_sig = (0.45 * undershoot_ratio + lag_sig + mt_sig + clutch_sig).clamp(0.0, 1.0);
+
+    let blended_bias = (0.55 * base_bias + 0.45 * (high_sig - low_sig)).clamp(-1.0, 1.0);
+    (
+        fitness,
+        blended_bias,
+        overshoot_ratio,
+        undershoot_ratio,
+        weight,
+    )
 }
 
 fn evaluate_trial(
@@ -1245,5 +1570,110 @@ mod tests {
         }
         assert_eq!(finder.phase(), SensFinderPhase::Complete);
         assert_eq!(finder.trials.len(), TOTAL_SAFETY_MAX_ROUNDS);
+    }
+
+    #[test]
+    fn cholesky_banachiewicz_solves_spd_linear_system() {
+        let mut mat = [0.0_f64; MAX_N * MAX_N];
+        // 3x3 SPD: [[4, 12, -16], [12, 37, -43], [-16, -43, 98]]
+        let vals = [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0];
+        mat[..9].copy_from_slice(&vals);
+        assert!(cholesky_banachiewicz(&mut mat, 3));
+        let rhs = [1.0, 2.0, 3.0];
+        let mut out = [0.0_f64; 3];
+        solve_cholesky_rhs(&mat, 3, &rhs, &mut out);
+        // Check A * out == rhs
+        for r in 0..3 {
+            let dot = vals[r * 3] * out[0] + vals[r * 3 + 1] * out[1] + vals[r * 3 + 2] * out[2];
+            assert!((dot - rhs[r]).abs() < 1e-9, "row {r}: {dot} vs {}", rhs[r]);
+        }
+    }
+
+    #[test]
+    fn h4_kalman_gp_converges_for_wrist_hybrid_and_arm_without_downward_collapse() {
+        // Start everyone from Hybrid 35 cm/360 (Valorant 0.4664 @ 800 DPI)
+        let base =
+            SensitivityConfig::try_new(GameId::Valorant, 0.4664, 800.0, 103.0, false).unwrap();
+
+        let simulate_cm = |kind: ScenarioKind,
+                           cur_cm: f64,
+                           target_cm: f64|
+         -> (SessionStats, ScorecardMetrics, KinematicInsights) {
+            let u_cur = cur_cm.ln();
+            let u_opt = target_cm.ln();
+            let du = u_cur - u_opt; // < 0 => too fast (High-Sens); > 0 => too slow (Low-Sens)
+            let dist = du.abs();
+
+            let mut ki = KinematicInsights::new();
+            if du < -0.05 {
+                // High-Sens signature: overshoot, >= 3 submovements, tremor
+                ki.overshoot_deg = (dist * 3.2).clamp(0.1, 3.5);
+                ki.submovements_per_flick = 3.0 + (dist * 3.0).min(2.5);
+                ki.tremor_rms = 2.0 + dist * 6.0;
+            } else if du > 0.05 {
+                // Low-Sens signature: lag, clutch resets
+                ki.tracking_lag_ms = 90.0 + dist * 160.0;
+                ki.clutch_resets = if dist > 0.15 { 2 } else { 1 };
+                ki.submovements_per_flick = 1.5;
+            } else {
+                ki.submovements_per_flick = 1.2;
+            }
+
+            if kind.is_tracking() {
+                let otr = (0.88 - dist * 0.55).clamp(0.20, 0.96);
+                let smooth = if du < 0.0 {
+                    (0.86 - dist * 0.85).clamp(0.25, 0.94)
+                } else {
+                    (0.86 - dist * 0.25).clamp(0.55, 0.92)
+                };
+                let (s, sc) = make_track_result(otr, smooth);
+                (s, sc, ki)
+            } else {
+                let acc = (94.0 - dist * 50.0).clamp(40.0, 98.0);
+                let kps = (2.3 - dist * 1.2).clamp(0.8, 2.5);
+                let overshoots = if du < -0.05 { 24 } else { 3 };
+                let undershoots = if du > 0.05 { 24 } else { 3 };
+                let mean_err = -du * 2.5;
+                let (mut s, mut sc) =
+                    make_click_result(acc, kps, overshoots, undershoots, mean_err, dist * 3.0);
+                if du > 0.05 {
+                    sc.flick_error.mean_shot_time_ms = 480.0 + dist * 300.0;
+                } else {
+                    sc.flick_error.mean_shot_time_ms = 310.0;
+                }
+                s.elapsed_secs = 12.0;
+                (s, sc, ki)
+            }
+        };
+
+        for (label, target_cm) in [("Wrist", 22.0_f64), ("Hybrid", 35.0_f64), ("Arm", 54.0_f64)] {
+            let mut finder = SensFinderSession::new(SensFinderConfig::default(), base);
+            while finder.phase() == SensFinderPhase::Phase1Discovery {
+                let cur_cm = finder.current_sens_config().cm_per_360();
+                let (s, sc, ki) = simulate_cm(finder.current_scenario_kind(), cur_cm, target_cm);
+                finder.record_trial_with_insights(&s, &sc, Some(&ki));
+            }
+            finder.continue_phase2();
+            while !finder.is_complete() {
+                let cur_cm = finder.current_sens_config().cm_per_360();
+                let (s, sc, ki) = simulate_cm(finder.current_scenario_kind(), cur_cm, target_cm);
+                finder.record_trial_with_insights(&s, &sc, Some(&ki));
+            }
+
+            let rec = finder.recommend();
+            let rel_err = (rec.recommended_cm_per_360 - target_cm).abs() / target_cm;
+            assert!(
+                rel_err <= 0.16,
+                "{label} (~{target_cm} cm/360) converged to {:.2} cm/360 (rel_err={:.3})",
+                rec.recommended_cm_per_360,
+                rel_err
+            );
+            // Zero downward collapse (recommended cm/360 must stay well above min bound)
+            assert!(
+                rec.recommended_cm_per_360 >= 15.0,
+                "{label} collapsed downward to {:.2} cm/360",
+                rec.recommended_cm_per_360
+            );
+        }
     }
 }

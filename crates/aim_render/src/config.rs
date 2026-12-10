@@ -82,24 +82,153 @@ impl Default for CrosshairStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct CrosshairBuilderConfig {
-    #[serde(default)]
     pub dot: bool,
-    #[serde(default = "default_dot_size_px")]
     pub dot_size_px: f32,
-    #[serde(default = "default_ch_length_px")]
+    pub dot_opacity: f32,
+    pub inner_enabled: bool,
     pub length_px: f32,
-    #[serde(default = "default_ch_thickness_px")]
     pub thickness_px: f32,
-    #[serde(default = "default_ch_gap_px")]
     pub center_gap_px: f32,
-    #[serde(default)]
-    pub circle_radius_px: f32,
-    #[serde(default)]
+    pub t_style: bool,
+    pub outer_enabled: bool,
+    pub outer_length_px: f32,
+    pub outer_thickness_px: f32,
+    pub outer_gap_px: f32,
+    pub outline_enabled: bool,
+    pub outline_thickness_px: f32,
     pub outline_opacity: f32,
-    #[serde(default = "default_ch_color")]
+    pub circle_enabled: bool,
+    pub circle_radius_px: f32,
+    pub circle_thickness_px: f32,
     pub color: [f32; 4],
+    pub dynamic_error_gap_px: f32,
+    #[serde(skip_serializing)]
+    pub inner_length_px: f32,
+    #[serde(skip_serializing)]
+    pub inner_thickness_px: f32,
+    #[serde(skip_serializing)]
+    pub inner_gap_px: f32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawCrosshairBuilderConfig {
+    dot: Option<bool>,
+    dot_size_px: Option<f32>,
+    dot_opacity: Option<f32>,
+    inner_enabled: Option<bool>,
+    length_px: Option<f32>,
+    thickness_px: Option<f32>,
+    center_gap_px: Option<f32>,
+    t_style: Option<bool>,
+    outer_enabled: Option<bool>,
+    outer_length_px: Option<f32>,
+    outer_thickness_px: Option<f32>,
+    outer_gap_px: Option<f32>,
+    outline_enabled: Option<bool>,
+    outline_thickness_px: Option<f32>,
+    outline_opacity: Option<f32>,
+    circle_enabled: Option<bool>,
+    circle_radius_px: Option<f32>,
+    circle_thickness_px: Option<f32>,
+    color: Option<[f32; 4]>,
+    dynamic_error_gap_px: Option<f32>,
+    inner_length_px: Option<f32>,
+    inner_thickness_px: Option<f32>,
+    inner_gap_px: Option<f32>,
+}
+
+impl<'de> Deserialize<'de> for CrosshairBuilderConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawCrosshairBuilderConfig::deserialize(deserializer)?;
+        let def = Self::default();
+        let sanitize = |v: Option<f32>, fallback: f32| -> f32 {
+            match v {
+                Some(x) if x.is_finite() => x,
+                _ => fallback,
+            }
+        };
+
+        let mut length_px = sanitize(raw.length_px, def.length_px).max(0.0).round();
+        let mut thickness_px = sanitize(raw.thickness_px, def.thickness_px).clamp(0.5, 16.0);
+        thickness_px = (thickness_px * 2.0).round() * 0.5;
+        let mut center_gap_px = sanitize(raw.center_gap_px, def.center_gap_px)
+            .clamp(-20.0, 64.0)
+            .round();
+
+        // C3 migration: legacy configs with inner_length_px > 0 copy into base inner lines.
+        let legacy_inner_len = sanitize(raw.inner_length_px, 0.0).max(0.0).round();
+        if legacy_inner_len > 0.0 {
+            length_px = legacy_inner_len;
+            let legacy_inner_t = sanitize(raw.inner_thickness_px, thickness_px);
+            if legacy_inner_t > 0.0 {
+                thickness_px = (legacy_inner_t.clamp(0.5, 16.0) * 2.0).round() * 0.5;
+            }
+            center_gap_px = sanitize(raw.inner_gap_px, center_gap_px)
+                .clamp(-20.0, 64.0)
+                .round();
+        }
+
+        let outer_length_px = sanitize(raw.outer_length_px, def.outer_length_px)
+            .max(0.0)
+            .round();
+        let outer_thickness_px = {
+            let t = sanitize(raw.outer_thickness_px, def.outer_thickness_px);
+            if t > 0.0 {
+                (t.clamp(0.5, 16.0) * 2.0).round() * 0.5
+            } else {
+                0.0
+            }
+        };
+        let outer_gap_px = sanitize(raw.outer_gap_px, def.outer_gap_px)
+            .clamp(-20.0, 64.0)
+            .round();
+
+        let outline_opacity = sanitize(raw.outline_opacity, def.outline_opacity).clamp(0.0, 1.0);
+        let outline_thickness_px = sanitize(raw.outline_thickness_px, def.outline_thickness_px)
+            .clamp(1.0, 4.0)
+            .round();
+        let circle_radius_px = sanitize(raw.circle_radius_px, def.circle_radius_px)
+            .max(0.0)
+            .round();
+        let circle_thickness_px = raw
+            .circle_thickness_px
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(thickness_px)
+            .clamp(1.0, 6.0)
+            .round();
+
+        Ok(Self {
+            dot: raw.dot.unwrap_or(def.dot),
+            dot_size_px: sanitize(raw.dot_size_px, def.dot_size_px)
+                .clamp(1.0, 24.0)
+                .round(),
+            dot_opacity: sanitize(raw.dot_opacity, def.dot_opacity).clamp(0.0, 1.0),
+            inner_enabled: raw.inner_enabled.unwrap_or(length_px > 0.0),
+            length_px,
+            thickness_px,
+            center_gap_px,
+            t_style: raw.t_style.unwrap_or(def.t_style),
+            outer_enabled: raw.outer_enabled.unwrap_or(outer_length_px > 0.0),
+            outer_length_px,
+            outer_thickness_px,
+            outer_gap_px,
+            outline_enabled: raw.outline_enabled.unwrap_or(outline_opacity > 0.001),
+            outline_thickness_px,
+            outline_opacity,
+            circle_enabled: raw.circle_enabled.unwrap_or(circle_radius_px > 0.5),
+            circle_radius_px,
+            circle_thickness_px,
+            color: raw.color.unwrap_or(def.color),
+            dynamic_error_gap_px: sanitize(raw.dynamic_error_gap_px, def.dynamic_error_gap_px)
+                .max(0.0)
+                .round(),
+            inner_length_px: 0.0,
+            inner_thickness_px: 0.0,
+            inner_gap_px: 0.0,
+        })
+    }
 }
 
 fn default_dot_size_px() -> f32 {
@@ -123,12 +252,27 @@ impl Default for CrosshairBuilderConfig {
         Self {
             dot: false,
             dot_size_px: default_dot_size_px(),
+            dot_opacity: 1.0,
+            inner_enabled: true,
             length_px: default_ch_length_px(),
             thickness_px: default_ch_thickness_px(),
             center_gap_px: default_ch_gap_px(),
-            circle_radius_px: 0.0,
+            t_style: false,
+            outer_enabled: false,
+            outer_length_px: 0.0,
+            outer_thickness_px: 0.0,
+            outer_gap_px: 0.0,
+            outline_enabled: false,
+            outline_thickness_px: 1.0,
             outline_opacity: 0.0,
+            circle_enabled: false,
+            circle_radius_px: 0.0,
+            circle_thickness_px: 2.0,
             color: default_ch_color(),
+            dynamic_error_gap_px: 0.0,
+            inner_length_px: 0.0,
+            inner_thickness_px: 0.0,
+            inner_gap_px: 0.0,
         }
     }
 }
@@ -138,14 +282,332 @@ impl From<CrosshairStyle> for CrosshairBuilderConfig {
         Self {
             dot: s.dot,
             dot_size_px: s.thickness_px,
+            inner_enabled: s.size_px > 0.0,
             length_px: s.size_px,
             thickness_px: s.thickness_px,
             center_gap_px: s.gap_px,
-            circle_radius_px: 0.0,
-            outline_opacity: 0.0,
             color: s.color,
+            circle_thickness_px: s.thickness_px.max(1.0),
+            ..Self::default()
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrosshairQuadSpec {
+    pub cx: f32,
+    pub cy: f32,
+    pub half_w: f32,
+    pub half_h: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrosshairCircleSpec {
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+    pub half_thick: f32,
+    pub outline_thickness: f32,
+    pub outline_opacity: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CrosshairDotSpec {
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+    pub outline_thickness: f32,
+    pub outline_opacity: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CrosshairGeometry {
+    pub quads: Vec<CrosshairQuadSpec>,
+    pub circle: Option<CrosshairCircleSpec>,
+    pub dot: Option<CrosshairDotSpec>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_arm_quads(
+    quads: &mut Vec<CrosshairQuadSpec>,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    arm_len_px: f32,
+    thickness_px: f32,
+    gap_px: f32,
+    t_style: bool,
+    outline_op: f32,
+    outline_t_px: f32,
+    color: [f32; 4],
+) {
+    if !arm_len_px.is_finite() || arm_len_px <= 0.0 {
+        return;
+    }
+    let half_thick = (thickness_px * 0.5 * scale).max(0.5 * scale.min(1.0));
+    let half_len = arm_len_px * 0.5 * scale;
+    let offset = gap_px * scale + half_len;
+
+    let mut arm_rects = Vec::with_capacity(4);
+    arm_rects.push([cx - offset, cy, half_len, half_thick]);
+    arm_rects.push([cx + offset, cy, half_len, half_thick]);
+    if !t_style {
+        arm_rects.push([cx, cy - offset, half_thick, half_len]);
+    }
+    arm_rects.push([cx, cy + offset, half_thick, half_len]);
+
+    if outline_op > 0.001 {
+        let pad = outline_t_px * scale;
+        let outline_col = [0.0, 0.0, 0.0, outline_op * color[3].clamp(0.0, 1.0)];
+        for rect in &arm_rects {
+            quads.push(CrosshairQuadSpec {
+                cx: rect[0],
+                cy: rect[1],
+                half_w: rect[2] + pad,
+                half_h: rect[3] + pad,
+                color: outline_col,
+            });
+        }
+    }
+    for rect in arm_rects {
+        quads.push(CrosshairQuadSpec {
+            cx: rect[0],
+            cy: rect[1],
+            half_w: rect[2],
+            half_h: rect[3],
+            color,
+        });
+    }
+}
+
+/// Computes pixel-exact crosshair geometry shared by the GPU overlay and egui preview.
+pub fn build_crosshair_geometry(
+    ch: CrosshairBuilderConfig,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+) -> CrosshairGeometry {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let sanitize_nonneg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let sanitize_gap = |v: f32| {
+        if v.is_finite() {
+            v.clamp(-20.0, 64.0)
+        } else {
+            0.0
+        }
+    };
+
+    let base_thick = if ch.thickness_px.is_finite() && ch.thickness_px > 0.0 {
+        ch.thickness_px
+    } else {
+        2.0
+    };
+    let outline_op = if ch.outline_enabled && ch.outline_opacity.is_finite() {
+        ch.outline_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let outline_t = if ch.outline_thickness_px.is_finite() && ch.outline_thickness_px > 0.0 {
+        ch.outline_thickness_px.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let bloom = sanitize_nonneg(ch.dynamic_error_gap_px);
+    let color = [
+        ch.color[0].clamp(0.0, 1.0),
+        ch.color[1].clamp(0.0, 1.0),
+        ch.color[2].clamp(0.0, 1.0),
+        ch.color[3].clamp(0.0, 1.0),
+    ];
+
+    let mut geom = CrosshairGeometry::default();
+
+    let legacy_inner_len = sanitize_nonneg(ch.inner_length_px);
+    if legacy_inner_len > 0.0 {
+        let inner_thick = if ch.inner_thickness_px.is_finite() && ch.inner_thickness_px > 0.0 {
+            ch.inner_thickness_px
+        } else {
+            base_thick
+        };
+        let inner_gap = sanitize_gap(ch.inner_gap_px) + bloom;
+        push_arm_quads(
+            &mut geom.quads,
+            cx,
+            cy,
+            scale,
+            legacy_inner_len,
+            inner_thick,
+            inner_gap,
+            ch.t_style,
+            outline_op,
+            outline_t,
+            color,
+        );
+    } else if ch.inner_enabled {
+        let arm_len = sanitize_nonneg(ch.length_px);
+        let base_gap = sanitize_gap(ch.center_gap_px) + bloom;
+        push_arm_quads(
+            &mut geom.quads,
+            cx,
+            cy,
+            scale,
+            arm_len,
+            base_thick,
+            base_gap,
+            ch.t_style,
+            outline_op,
+            outline_t,
+            color,
+        );
+    }
+
+    if ch.outer_enabled {
+        let outer_len = sanitize_nonneg(ch.outer_length_px);
+        if outer_len > 0.0 {
+            let outer_thick = if ch.outer_thickness_px.is_finite() && ch.outer_thickness_px > 0.0 {
+                ch.outer_thickness_px
+            } else {
+                base_thick
+            };
+            let outer_gap = sanitize_gap(ch.outer_gap_px) + bloom;
+            push_arm_quads(
+                &mut geom.quads,
+                cx,
+                cy,
+                scale,
+                outer_len,
+                outer_thick,
+                outer_gap,
+                ch.t_style,
+                outline_op,
+                outline_t,
+                color,
+            );
+        }
+    }
+
+    if ch.circle_enabled && ch.circle_radius_px.is_finite() && ch.circle_radius_px > 0.5 {
+        let circle_t = if ch.circle_thickness_px.is_finite() && ch.circle_thickness_px > 0.0 {
+            ch.circle_thickness_px
+        } else {
+            base_thick
+        };
+        geom.circle = Some(CrosshairCircleSpec {
+            cx,
+            cy,
+            radius: ch.circle_radius_px * scale,
+            half_thick: (circle_t * 0.5 * scale).max(0.5 * scale.min(1.0)),
+            outline_thickness: outline_t * scale,
+            outline_opacity: outline_op,
+            color,
+        });
+    }
+
+    if ch.dot {
+        let dot_size = if ch.dot_size_px.is_finite() && ch.dot_size_px > 0.0 {
+            ch.dot_size_px
+        } else {
+            base_thick.max(1.0)
+        };
+        let dot_op = if ch.dot_opacity.is_finite() {
+            ch.dot_opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if dot_op > 0.001 {
+            geom.dot = Some(CrosshairDotSpec {
+                cx,
+                cy,
+                radius: (dot_size * 0.5 * scale).max(0.5 * scale.min(1.0)),
+                outline_thickness: outline_t * scale,
+                outline_opacity: outline_op,
+                color: [color[0], color[1], color[2], color[3] * dot_op],
+            });
+        }
+    }
+
+    geom
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HitmarkerState {
+    pub alpha: f32,
+    pub color: [f32; 4],
+    pub scale: f32,
+}
+
+impl Default for HitmarkerState {
+    fn default() -> Self {
+        Self {
+            alpha: 0.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShotVisionOverlay {
+    pub screen_norm: [f32; 2],
+    pub style: u8,
+    pub color: [f32; 4],
+}
+
+impl Default for ShotVisionOverlay {
+    fn default() -> Self {
+        Self {
+            screen_norm: [0.5, 0.5],
+            style: 0,
+            color: [0.25, 0.95, 1.0, 0.95],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeaponHand {
+    #[default]
+    Right,
+    Left,
+}
+
+impl WeaponHand {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Right => Self::Left,
+            Self::Left => Self::Right,
+        }
+    }
+
+    pub fn sign_x(self) -> f32 {
+        match self {
+            Self::Right => 1.0,
+            Self::Left => -1.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Right => "Right",
+            Self::Left => "Left",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct WeaponViewmodelState {
+    pub visible: bool,
+    pub hand: WeaponHand,
+    pub recoil: f32,
+    pub sway: [f32; 2],
+    pub ads_blend: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -170,6 +632,10 @@ pub struct ArenaTargetCosmetics {
     pub wall_tint: [f32; 4],
     #[serde(default = "default_tint_one")]
     pub sky_tint: [f32; 4],
+    #[serde(default)]
+    pub weapon_hand: WeaponHand,
+    #[serde(default = "default_true_bool")]
+    pub show_weapon: bool,
 }
 
 fn default_target_color() -> [f32; 4] {
@@ -193,6 +659,9 @@ fn default_healthbar_opacity() -> f32 {
 fn default_tint_one() -> [f32; 4] {
     [1.0, 1.0, 1.0, 1.0]
 }
+fn default_true_bool() -> bool {
+    true
+}
 
 impl Default for ArenaTargetCosmetics {
     fn default() -> Self {
@@ -207,6 +676,8 @@ impl Default for ArenaTargetCosmetics {
             floor_tint: default_tint_one(),
             wall_tint: default_tint_one(),
             sky_tint: default_tint_one(),
+            weapon_hand: WeaponHand::Right,
+            show_weapon: true,
         }
     }
 }
@@ -251,13 +722,17 @@ impl TargetRenderInstance {
         target: &TargetState,
         cosmetics: &ArenaTargetCosmetics,
     ) -> Option<Self> {
-        let Collider::Sphere { center, radius } = target.collider else {
-            return None;
+        let (center, radius) = match target.collider {
+            Collider::Sphere { center, radius } => (center, radius),
+            Collider::Capsule { a, b, radius } => ((a + b) * 0.5, radius),
+            Collider::Aabb { .. } => return None,
         };
         if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return None;
         }
-        let base_color = if target.is_anchor {
+        let base_color = if let Some(tint) = target.mesh_tint {
+            [tint[0], tint[1], tint[2]]
+        } else if target.is_anchor {
             [0.24, 0.74, 0.98]
         } else {
             [
@@ -316,6 +791,7 @@ pub enum TargetMeshKind {
     #[default]
     Sphere = 0,
     Humanoid = 1,
+    Pill = 2,
 }
 
 #[repr(C)]
@@ -325,6 +801,10 @@ pub struct TargetComputeMeta {
     pub yaw_bits: u32,
     pub head_flash_bits: u32,
     pub health_ratio_bits: u32,
+    pub pill_half_len_bits: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -389,11 +869,18 @@ pub struct FrameEffects<'a> {
     pub target_yaws_rad: &'a [f32],
     pub target_head_flashes: &'a [f32],
     pub target_health_ratios: &'a [f32],
+    pub target_pill_half_lengths: &'a [f32],
     pub impulses: &'a [HitEffectEvent],
     pub crosshair_override: Option<CrosshairBuilderConfig>,
     pub cosmetics_override: Option<ArenaTargetCosmetics>,
     pub post_processing_fx: Option<bool>,
     pub arena_bounds: Option<([f32; 3], [f32; 3])>,
+    pub world_brushes: Option<&'a [aim_core::formats::BrushMesh]>,
+    pub hitmarker: Option<HitmarkerState>,
+    pub shot_vision: Option<ShotVisionOverlay>,
+    pub viewmodel: Option<WeaponViewmodelState>,
+    pub ui_max_hz: Option<u32>,
+    pub ui_force_refresh: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -465,5 +952,31 @@ impl std::error::Error for RenderError {
             Self::RequestDevice(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DVec3;
+
+    #[test]
+    fn target_render_instance_accepts_capsule_collider() {
+        let ts = TargetState {
+            id: 42,
+            collider: Collider::Capsule {
+                a: DVec3::new(1.0, 1.0, -8.0),
+                b: DVec3::new(1.0, 2.0, -8.0),
+                radius: 0.3,
+            },
+            hit_flash_secs: HIT_FLASH_DURATION_SECS * 0.25,
+            ..TargetState::default()
+        };
+        let inst = TargetRenderInstance::from_target_state(&ts).expect("capsule should map");
+        assert!((inst.center_radius[0] - 1.0).abs() < 1e-6);
+        assert!((inst.center_radius[1] - 1.5).abs() < 1e-6);
+        assert!((inst.center_radius[2] - (-8.0)).abs() < 1e-6);
+        assert!((inst.center_radius[3] - 0.3).abs() < 1e-6);
+        assert!((inst.color_flash[3] - 0.25).abs() < 1e-5);
     }
 }

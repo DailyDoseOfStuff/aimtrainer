@@ -10,10 +10,12 @@ pub mod renderer;
 pub mod ui;
 
 pub use config::{
-    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, CrosshairStyle, FrameEffects,
-    HitEffectEvent, HitEffectKind, LowLatencyRenderOptions, OffscreenEffectStep,
+    ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, CrosshairCircleSpec,
+    CrosshairDotSpec, CrosshairGeometry, CrosshairQuadSpec, CrosshairStyle, FrameEffects,
+    HitEffectEvent, HitEffectKind, HitmarkerState, LowLatencyRenderOptions, OffscreenEffectStep,
     OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot, RenderTimings,
-    RendererConfig, TargetComputeMeta, TargetMeshKind, TargetRenderInstance, VramStats,
+    RendererConfig, ShotVisionOverlay, TargetComputeMeta, TargetMeshKind, TargetRenderInstance,
+    VramStats, WeaponHand, WeaponViewmodelState, build_crosshair_geometry,
 };
 pub use memory::{ProcessMemoryStats, query_process_memory_stats};
 pub use renderer::Renderer;
