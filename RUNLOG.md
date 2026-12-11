@@ -29,3 +29,16 @@
 - Fix: drill HUD ignored HUD mode; Minimal now drops the key-hint line.
 - Can't judge without seeing it: spacing, clipping or wrapping on his screen sizes; which menus/selects he finds broken. Needs his specifics or screenshots.
 - Checks: aim_core tests pass; aim_app 62 pass (raw-input test skipped, Windows-only); workspace clippy same 15 pre-existing Windows-only errors.
+
+## Round 3a: Valorant peek plan (Dec 11, cloud)
+
+Source: user's Gemini plan (design input only). Skipped: local REA of game/Aimlabs/KovaaK's files, named maps, agent/ability names. All plan numbers are unverified placeholders in `profiles/valorant.json`.
+
+- Profile data: `tick_hz` 128, `movement.decay` [3.3, 28.6] (release curve v0*e^-kt - c*t), run 5.40, deadzone `still_speed` 1.485, hitbox head r 0.13 @ 1.64 (crouched 1.20), body r 0.34 to 1.50, `peek.styles` (jiggle, shoulder, tight, wide, ferrari, crouch_swing, contact_walk: exposure, hold, speed, crouch, bait, mix weight), `ref_reaction` 0.2, `bait_share` 0.65. Older saved profiles without `peek` fall back to the built-in data; without `decay` they keep the old linear brake (reset profile to get it).
+- `aim_core::peek`: corner sightline solver (tangent point, lane position for a wanted body width, shoulder bait keeps head hidden), hold gap `atan(v*(RT+delay)/d)`.
+- `movement`: release decay curve, `Mover::on_floor` (bots on ledges).
+- `drills/` split into `mod.rs` + `peeks.rs`. Fixed-step sim (128 Hz accumulator) when the profile sets `tick_hz`. Bots now: crouch, per-pose hitbox heights, edge-aware visibility (a shoulder past a corner counts), pose ring buffer for synthetic view delay.
+- New Valorant drills: defender_hold (M1, weighted mix), corridor_peek (M2), wall_peek (M3, deadzone shots counted as moving shots), slice_the_pie (M4, 4-6 holders, "seen by 2+ angles"), peekers_advantage (M5, 0-80 ms view delay, bot clock on real pose, hold-gap error), bait_punish (M6, 65% baits, false-positive %), elevation_pre_aim (M8, +1.8/+3.8 ledges). pre_aim_walk = M7: now also grades head-plane error, floor %, chest %, corner-glue RMS.
+- Replaced: angle_hold (superseded by defender_hold + corridor_peek). Its old history entry is ignored.
+- Cut/simplified: Mode 9 utility (optional) not built; head-height trim strip not rendered (needs a render colour); hitbox is head sphere + one body capsule (no separate leg capsule); peek bots move kinematically along a lane; holders react on the peeker's head/body centre, not a shoulder edge; bots "shoot" as an instant death after their reaction.
+- Tests: aim_core 113 pass (new: decay curve, tangent solver x5, fixed step, shoulder bait, bot reaction, false positive, crouch, view delay, holder cover, two-angle flag, ledges, placement grading). aim_app 62 pass (raw-input Windows test skipped). Clippy aim_core clean; workspace still the 15 pre-existing Windows-only errors.

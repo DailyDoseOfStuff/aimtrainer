@@ -817,7 +817,8 @@ pub fn help_text() -> &'static str {
        --scripted-run                Run real GPU window with deterministic scripted input\n\
        --drill <slug>                With --scripted-run: play a Valorant/Overwatch drill by autopilot and\n\
                                      print its metrics JSON to stdout (default profiles; no files written).\n\
-                                     Valorant: angle_hold|counter_strafe_click|micro_flick|jiggle_duel|pre_aim_walk|multi_tap\n\
+                                     Valorant: defender_hold|corridor_peek|wall_peek|slice_the_pie|peekers_advantage|bait_punish|\n\
+                                     counter_strafe_click|micro_flick|jiggle_duel|pre_aim_walk|elevation_pre_aim|multi_tap\n\
                                      Overwatch: strafe_track|vertical_track|close_erratic|flick_track|projectile_lead|jump_strafe_duel\n\
        --scripted-profile <aim-hits|mixed|miss-only|sens-sweep|rapid-turn>  Scripted profile (default: aim-hits)\n\
        --list-games                  Print supported game presets and conversion factors as JSON\n\

@@ -4,7 +4,10 @@
 //! (x, z), length <= 1 (zero = no keys). Ground: accelerate toward `wish * run_speed`;
 //! no input decelerates at `run_speed / stop_time`; input opposing the current velocity
 //! (counter-strafe) decelerates at `accel + run_speed / stop_time`. Air: gravity, and
-//! acceleration scaled by `air_control`. `pos` is the feet position; ground is y = 0.
+//! acceleration scaled by `air_control`. `pos` is the feet position; ground is y = `floor`
+//! (0 unless built with `on_floor`).
+//! With `params.decay = [k, c]`, releasing all keys on the ground instead follows
+//! `v(t) = v0 * exp(-k t) - c t` (clamped to 0, never speeding up).
 
 use glam::{DVec2, DVec3};
 
@@ -15,6 +18,10 @@ pub struct Mover {
     pub pos: DVec3,
     pub vel: DVec3,
     pub grounded: bool,
+    /// Passive release in progress: (seconds since keys were released, speed then).
+    pub release: Option<(f64, f64)>,
+    /// Ground height under this mover (m); `new` uses 0.
+    pub floor: f64,
 }
 
 impl Mover {
@@ -23,6 +30,17 @@ impl Mover {
             pos,
             vel: DVec3::ZERO,
             grounded: pos.y <= 0.0,
+            release: None,
+            floor: 0.0,
+        }
+    }
+
+    /// Mover standing on a raised floor at `pos.y` (a ledge or platform).
+    pub fn on_floor(pos: DVec3) -> Self {
+        Self {
+            grounded: true,
+            floor: pos.y,
+            ..Self::new(pos)
         }
     }
 
@@ -42,6 +60,17 @@ impl Mover {
             DVec2::ZERO
         };
         let v = DVec2::new(self.vel.x, self.vel.z);
+        if let (true, Some([k, c])) = (self.grounded && wish == DVec2::ZERO, m.decay) {
+            let (t, v0) = self.release.get_or_insert((0.0, v.length()));
+            *t += dt;
+            let speed = (*v0 * (-k * *t).exp() - c * *t).max(0.0).min(v.length());
+            let v = v.normalize_or_zero() * speed;
+            self.vel.x = v.x;
+            self.vel.z = v.y;
+            self.integrate(dt, jump, m);
+            return;
+        }
+        self.release = None;
         let stop_decel = m.run_speed / m.stop_time;
         let (target, rate) = if wish == DVec2::ZERO {
             (DVec2::ZERO, stop_decel)
@@ -66,7 +95,10 @@ impl Mover {
         };
         self.vel.x = v.x;
         self.vel.z = v.y;
+        self.integrate(dt, jump, m);
+    }
 
+    fn integrate(&mut self, dt: f64, jump: bool, m: &MovementParams) {
         if self.grounded && jump {
             self.vel.y = m.jump_speed;
             self.grounded = false;
@@ -75,8 +107,8 @@ impl Mover {
             self.vel.y -= m.gravity * dt;
         }
         self.pos += self.vel * dt;
-        if self.pos.y <= 0.0 {
-            self.pos.y = 0.0;
+        if self.pos.y <= self.floor {
+            self.pos.y = self.floor;
             if self.vel.y < 0.0 {
                 self.vel.y = 0.0;
             }
@@ -115,6 +147,34 @@ mod tests {
         let release = time_to_still(false);
         let counter = time_to_still(true);
         assert!(counter < release, "counter {counter} release {release}");
+    }
+
+    #[test]
+    fn release_follows_decay_curve() {
+        let p = GameProfile::default_for(Game::Valorant);
+        let m = p.movement;
+        let [k, c] = m.decay.expect("valorant has a decay curve");
+        let mut mv = Mover::new(DVec3::ZERO);
+        let dt = 1.0 / 128.0;
+        for _ in 0..256 {
+            mv.step(dt, DVec2::X, false, &m);
+        }
+        let v0 = mv.horizontal_speed();
+        let mut t = 0.0;
+        for _ in 0..8 {
+            mv.step(dt, DVec2::ZERO, false, &m);
+            t += dt;
+        }
+        let want = v0 * (-k * t).exp() - c * t;
+        assert!((mv.horizontal_speed() - want).abs() < 1e-9);
+        while mv.horizontal_speed() > 0.0 {
+            mv.step(dt, DVec2::ZERO, false, &m);
+            t += dt;
+        }
+        assert!((0.10..0.16).contains(&t), "stopped after {t}");
+        // Pressing a key again ends the release.
+        mv.step(dt, DVec2::X, false, &m);
+        assert!(mv.release.is_none());
     }
 
     #[test]

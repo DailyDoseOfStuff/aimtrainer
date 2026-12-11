@@ -67,6 +67,10 @@ pub struct MovementParams {
     pub gravity: f64,
     /// 0..=1 fraction of ground accel available in the air.
     pub air_control: f64,
+    /// Optional passive release curve `[k, c]`: with no keys held the speed follows
+    /// `v(t) = v0 * exp(-k t) - c t` (clamped to 0) instead of the linear `stop_time` brake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay: Option<[f64; 2]>,
 }
 
 /// Target hitbox: head sphere + body capsule, heights from the feet (m).
@@ -76,6 +80,46 @@ pub struct Hitbox {
     pub head_y: f64,
     pub body_radius: f64,
     pub body_height: f64,
+    /// Head centre while crouched (m). `None` = bots never crouch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crouch_head_y: Option<f64>,
+}
+
+/// One corner-peek style for the peek drills. Every number is an unverified placeholder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeekStyle {
+    pub name: String,
+    /// Body width visible past the corner sightline at full exposure, min..max (m).
+    pub exposure: [f64; 2],
+    /// Time held at full exposure before retreating, min..max (s). `[0, 0]` = stays out.
+    pub hold: [f64; 2],
+    /// Lane speed while swinging out and back (m/s).
+    pub speed: f64,
+    /// Crouches once fully out.
+    #[serde(default)]
+    pub crouch: bool,
+    /// Bait: never shoots back and should not be shot (head kept hidden or info only).
+    #[serde(default)]
+    pub bait: bool,
+    /// Weight in the mixed defender hold (0 = not in that mix).
+    #[serde(default)]
+    pub weight: f64,
+}
+
+/// Peek-drill data (bot styles and grading references). Placeholders, our own numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeekParams {
+    pub styles: Vec<PeekStyle>,
+    /// Human reaction used for the ideal hold gap `v * (reaction + delay)` (s).
+    pub ref_reaction: f64,
+    /// Share of baits in bait-and-punish (0..=1).
+    pub bait_share: f64,
+}
+
+impl PeekParams {
+    pub fn style(&self, name: &str) -> Option<usize> {
+        self.styles.iter().position(|s| s.name == name)
+    }
 }
 
 /// Valorant-style penalty: faster than `still_speed` (m/s) = shot gets random spread.
@@ -117,6 +161,12 @@ pub struct GameProfile {
     /// Overwatch projectile drill speed (m/s).
     #[serde(default)]
     pub projectile_speed: Option<f64>,
+    /// Fixed simulation rate for drills (Hz). `None` = step with the frame time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_hz: Option<f64>,
+    /// Peek drill bot styles; `None` = use the built-in default for the game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peek: Option<PeekParams>,
 }
 
 fn pos(name: &str, v: f64) -> Result<(), String> {
@@ -185,7 +235,47 @@ impl GameProfile {
         if let Some(s) = self.projectile_speed {
             pos("projectile_speed", s)?;
         }
+        if let Some(hz) = self.tick_hz {
+            pos("tick_hz", hz)?;
+        }
+        if let Some([k, c]) = m.decay
+            && !(k.is_finite() && k >= 0.0 && c.is_finite() && c >= 0.0 && k + c > 0.0)
+        {
+            return Err("decay [k, c] must be >= 0 and not both 0".into());
+        }
+        for (k, h) in &self.hitboxes {
+            if let Some(y) = h.crouch_head_y {
+                pos(&format!("{k}.crouch_head_y"), y)?;
+            }
+        }
+        if let Some(p) = &self.peek {
+            pos("ref_reaction", p.ref_reaction)?;
+            if !(0.0..=1.0).contains(&p.bait_share) {
+                return Err("bait_share must be 0..=1".into());
+            }
+            if p.styles.is_empty() {
+                return Err("peek.styles is empty".into());
+            }
+            for st in &p.styles {
+                let ok = |r: [f64; 2]| r[0].is_finite() && r[0] >= 0.0 && r[1] >= r[0];
+                if !(ok(st.exposure) && ok(st.hold) && st.exposure[1] > 0.0) {
+                    return Err(format!("peek style '{}' needs 0 <= min <= max", st.name));
+                }
+                pos(&format!("{}.speed", st.name), st.speed)?;
+                if !(st.weight.is_finite() && st.weight >= 0.0) {
+                    return Err(format!("peek style '{}' weight must be >= 0", st.name));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Peek data from this profile, else the built-in default for the game (older saved
+    /// profiles have none).
+    pub fn peek_params(&self) -> Option<PeekParams> {
+        self.peek
+            .clone()
+            .or_else(|| Self::default_for(self.game).peek)
     }
 
     /// Hitbox of the selected hero class (validated to exist).
@@ -199,6 +289,7 @@ impl GameProfile {
                 head_y: 1.6,
                 body_radius: 0.3,
                 body_height: 1.5,
+                crouch_head_y: None,
             })
     }
 

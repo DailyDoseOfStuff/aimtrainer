@@ -17,6 +17,8 @@
 //! (id, `BotArchetype::Pill`) and head (id + 1, `BotArchetype::Sphere`), sized from the
 //! profile hitbox, so what renders is what is hit-tested.
 
+use std::collections::VecDeque;
+
 use glam::{DVec2, DVec3};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use serde::{Deserialize, Serialize};
@@ -24,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::formats::BrushMesh;
 use crate::hit::{Collider, HitZone, Ray, intersect_aabb, intersect_capsule, intersect_sphere};
 use crate::movement::Mover;
-use crate::profile::{Game, GameProfile, Hitbox};
+use crate::profile::{Game, GameProfile, Hitbox, PeekParams};
 use crate::scenario::{BotArchetype, TargetState};
 
 pub const EYE_HEIGHT: f64 = 1.6;
@@ -38,15 +40,23 @@ const MULTI_TAP_WAVE: usize = 3;
 const MOVING_SPEED: f64 = 1.0;
 const AUTOPILOT_REACTION: f64 = 0.2;
 
+mod peeks;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrillKind {
     // Valorant
-    AngleHold,
+    DefenderHold,
+    CorridorPeek,
+    WallPeek,
+    SliceThePie,
+    PeekersAdvantage,
+    BaitPunish,
     CounterStrafeClick,
     MicroFlick,
     JiggleDuel,
     PreAimWalk,
+    ElevationPreAim,
     MultiTap,
     // Overwatch
     StrafeTrack,
@@ -80,12 +90,18 @@ struct KindInfo {
 const PTS: &str = "points/min (head 2, body 1)";
 
 impl DrillKind {
-    pub const ALL: [DrillKind; 12] = [
-        DrillKind::AngleHold,
+    pub const ALL: [DrillKind; 18] = [
+        DrillKind::DefenderHold,
+        DrillKind::CorridorPeek,
+        DrillKind::WallPeek,
+        DrillKind::SliceThePie,
+        DrillKind::PeekersAdvantage,
+        DrillKind::BaitPunish,
         DrillKind::CounterStrafeClick,
         DrillKind::MicroFlick,
         DrillKind::JiggleDuel,
         DrillKind::PreAimWalk,
+        DrillKind::ElevationPreAim,
         DrillKind::MultiTap,
         DrillKind::StrafeTrack,
         DrillKind::VerticalTrack,
@@ -98,14 +114,64 @@ impl DrillKind {
     fn info(self) -> KindInfo {
         use DrillKind::*;
         let (slug, name, purpose, score_label, target, knob, knob_range, style) = match self {
-            AngleHold => (
-                "angle_hold",
-                "Angle hold",
-                "Hold a gap between two walls; a bot peeks from either side. First shot to the head.",
-                "first-shot head %",
+            DefenderHold => (
+                "defender_hold",
+                "Defender hold",
+                "Hold one corner against a mix of jiggle, shoulder, tight, wide and crouch peeks. Real peeks shoot back.",
+                "real-peek kill %",
                 60.0,
-                "peek exposure (s)",
-                (1.4, 0.4),
+                "bot reaction (s)",
+                (0.6, 0.25),
+                Style::Click,
+            ),
+            CorridorPeek => (
+                "corridor_peek",
+                "Corridor dual-angle",
+                "Two corners face each other across a corridor; peeks come from either side. Reset to the centre.",
+                "real-peek kill %",
+                55.0,
+                "bot reaction (s)",
+                (0.6, 0.25),
+                Style::Click,
+            ),
+            WallPeek => (
+                "wall_peek",
+                "Offensive wall peek",
+                "Peek out from cover against one holder. Stop under the deadzone speed before you shoot.",
+                "duel win %",
+                60.0,
+                "holder reaction (s)",
+                (0.7, 0.25),
+                Style::Click,
+            ),
+            SliceThePie => (
+                "slice_the_pie",
+                "Slice the pie",
+                "Clear 4 to 6 held angles one at a time; being seen by two at once is flagged.",
+                "duel win %",
+                50.0,
+                "holder reaction (s)",
+                (0.7, 0.25),
+                Style::Click,
+            ),
+            PeekersAdvantage => (
+                "peekers_advantage",
+                "Peeker's advantage",
+                "Wide swings with a synthetic view delay. Hold a gap off the corner; the bot reacts on real time.",
+                "real-peek kill %",
+                50.0,
+                "view delay (s)",
+                (0.0, 0.08),
+                Style::Click,
+            ),
+            BaitPunish => (
+                "bait_punish",
+                "Bait and punish",
+                "Most peeks are shoulder or jiggle baits: don't shoot those, kill the committed swings.",
+                "kill % x (1 - false-positive share)",
+                50.0,
+                "bot reaction (s)",
+                (0.6, 0.25),
                 Style::Click,
             ),
             CounterStrafeClick => (
@@ -141,9 +207,19 @@ impl DrillKind {
             PreAimWalk => (
                 "pre_aim_walk",
                 "Pre-aim walk",
-                "Keep your crosshair on the corners: bots step out at head height.",
+                "Keep your crosshair on the corners at head height; bots step out there. Placement is graded.",
                 "pre-aim score (100 - 10 x error deg, kills only)",
                 70.0,
+                "corners",
+                (2.0, 5.0),
+                Style::Click,
+            ),
+            ElevationPreAim => (
+                "elevation_pre_aim",
+                "Elevation pre-aim",
+                "Corners sit on ledges at two heights; pre-aim each ledge's head height before the bot steps out.",
+                "pre-aim score (100 - 10 x error deg, kills only)",
+                60.0,
                 "corners",
                 (2.0, 5.0),
                 Style::Click,
@@ -244,10 +320,11 @@ impl DrillKind {
     }
 
     pub fn game(self) -> Game {
-        if (self as usize) < 6 {
-            Game::Valorant
-        } else {
-            Game::Overwatch
+        use DrillKind::*;
+        match self {
+            StrafeTrack | VerticalTrack | CloseErratic | FlickTrack | ProjectileLead
+            | JumpStrafeDuel => Game::Overwatch,
+            _ => Game::Valorant,
         }
     }
 
@@ -280,15 +357,30 @@ impl DrillKind {
         let t = f64::from(level.clamp(1, MAX_LEVEL) - 1) / f64::from(MAX_LEVEL - 1);
         let (a, b) = self.info().knob_range;
         let v = a + (b - a) * t;
-        if self == DrillKind::PreAimWalk {
-            v.round()
-        } else {
-            v
-        }
+        if self.is_placement() { v.round() } else { v }
     }
 
     fn style(self) -> Style {
         self.info().style
+    }
+
+    /// Bots swing out from behind a corner (peek state machine).
+    fn is_peek(self) -> bool {
+        use DrillKind::*;
+        matches!(
+            self,
+            DefenderHold | CorridorPeek | PeekersAdvantage | BaitPunish
+        )
+    }
+
+    /// The player peeks static holders.
+    fn is_holder(self) -> bool {
+        matches!(self, DrillKind::WallPeek | DrillKind::SliceThePie)
+    }
+
+    /// Crosshair placement is graded against corner head heights.
+    fn is_placement(self) -> bool {
+        matches!(self, DrillKind::PreAimWalk | DrillKind::ElevationPreAim)
     }
 }
 
@@ -338,6 +430,30 @@ pub struct DrillMetrics {
     /// Jump-strafe duel: hit % of shots taken while moving or airborne.
     #[serde(default)]
     pub moving_accuracy_pct: Option<f64>,
+    /// Peek drills: times a bot shot you first.
+    #[serde(default)]
+    pub deaths: Option<u32>,
+    /// Peeker's advantage: mean |crosshair gap off the corner - ideal gap| at first sight.
+    #[serde(default)]
+    pub hold_gap_error_deg: Option<f64>,
+    /// Bait and punish: % of baits you fired at.
+    #[serde(default)]
+    pub false_positive_pct: Option<f64>,
+    /// Slice the pie: rounds in which two or more uncleared angles saw you at once.
+    #[serde(default)]
+    pub multi_exposures: Option<u32>,
+    /// Placement drills: mean |crosshair pitch - corner head height|.
+    #[serde(default)]
+    pub head_plane_error_deg: Option<f64>,
+    /// Placement drills: % of time the crosshair sat below crouched head height (floor).
+    #[serde(default)]
+    pub floor_pct: Option<f64>,
+    /// Placement drills: % of time the crosshair sat at chest height.
+    #[serde(default)]
+    pub chest_pct: Option<f64>,
+    /// Placement drills: RMS angle from crosshair to the nearest corner's head point.
+    #[serde(default)]
+    pub corner_glue_rms_deg: Option<f64>,
 }
 
 impl DrillMetrics {
@@ -363,6 +479,21 @@ impl DrillMetrics {
             ("Vertical error deg", f(self.vertical_error_deg)),
             ("Lead error deg", f(self.lead_error_deg)),
             ("Moving accuracy %", f(self.moving_accuracy_pct)),
+            (
+                "Deaths",
+                self.deaths.map_or("-".to_string(), |v| v.to_string()),
+            ),
+            ("Hold-gap error deg", f(self.hold_gap_error_deg)),
+            ("False positives %", f(self.false_positive_pct)),
+            (
+                "Seen by 2+ angles",
+                self.multi_exposures
+                    .map_or("-".to_string(), |v| v.to_string()),
+            ),
+            ("Head-plane error deg", f(self.head_plane_error_deg)),
+            ("Floor-aim %", f(self.floor_pct)),
+            ("Chest-aim %", f(self.chest_pct)),
+            ("Corner glue RMS deg", f(self.corner_glue_rms_deg)),
         ]
     }
 }
@@ -425,15 +556,24 @@ struct Bot {
     phase: u8,
     /// Hide / strafe-center position.
     home: DVec3,
-    /// Peek point (angle hold x, pre-aim corner).
+    /// Pre-aim corner the bot steps out to.
     aux: DVec3,
-    side: f64,
     dash_timer: f64,
     dash_left: f64,
     dash_ended: bool,
     lost_at: Option<f64>,
     preaim_err: Option<f64>,
     flash: f32,
+    crouch: bool,
+    /// Peek drills: lane state.
+    peek: Option<peeks::PeekRun>,
+    /// When this bot (by real, undelayed position) first saw the player this engagement.
+    seen_at: Option<f64>,
+    /// Pose the player sees and hits (delayed in the peeker's advantage drill).
+    shown: DVec3,
+    shown_crouch: bool,
+    /// Recent (time, feet, crouch) poses for the view delay.
+    hist: VecDeque<(f64, DVec3, bool)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -467,6 +607,19 @@ struct Stats {
     lead_err: Vec<f64>,
     move_shots: u32,
     move_hits: u32,
+    deaths: u32,
+    real_peeks: u32,
+    real_kills: u32,
+    baits: u32,
+    bait_shot: u32,
+    hold_gap_err: Vec<f64>,
+    holder_kills: u32,
+    multi_exposed: u32,
+    place_time: f64,
+    pitch_err: f64,
+    floor_time: f64,
+    chest_time: f64,
+    glue_sq: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -499,6 +652,11 @@ pub struct Drill {
     react_from: Option<f64>,
     /// Angle hold: next shot is the first of this peek.
     first_pending: bool,
+    /// Fixed-step time not yet simulated.
+    acc: f64,
+    peek_params: Option<PeekParams>,
+    /// Slice the pie: this round already flagged two angles seeing the player.
+    multi_flagged: bool,
     stats: Stats,
 }
 
@@ -535,7 +693,6 @@ fn strafe(b: &mut Bot, rng: &mut SmallRng, lo: f64, hi: f64, range: f64) -> bool
     flipped
 }
 
-const ANGLE_HOLD_HIDE_X: f64 = 3.5;
 const JIGGLE_HIDE_X: f64 = 1.0;
 const ERRATIC_MIN: DVec2 = DVec2::new(-5.0, -8.0);
 const ERRATIC_MAX: DVec2 = DVec2::new(5.0, -3.5);
@@ -575,8 +732,12 @@ impl Drill {
             still_since: Some(0.0),
             react_from: None,
             first_pending: false,
+            acc: 0.0,
+            peek_params: None,
+            multi_flagged: false,
             stats: Stats::default(),
         };
+        d.peek_params = d.profile.peek_params();
         d.build_cover();
         d.rebuild_targets();
         d
@@ -590,8 +751,8 @@ impl Drill {
             )
         };
         match self.kind {
-            DrillKind::AngleHold => {
-                self.cover = vec![wall(-6.0, -0.6, -21.0, -19.0), wall(0.6, 6.0, -21.0, -19.0)];
+            k if k.is_peek() || k.is_holder() || k == DrillKind::ElevationPreAim => {
+                self.build_peek_cover();
             }
             DrillKind::JiggleDuel => self.cover = vec![wall(0.5, 6.0, -16.0, -12.0)],
             DrillKind::PreAimWalk => {
@@ -655,11 +816,19 @@ impl Drill {
         self.profile.moving_penalty.is_some()
     }
 
+    /// Head centre height and body capsule height for a standing or crouched bot.
+    fn heights(&self, crouch: bool) -> (f64, f64) {
+        let h = self.hitbox;
+        match h.crouch_head_y {
+            Some(cy) if crouch => (cy, h.body_height * cy / h.head_y),
+            _ => (h.head_y, h.body_height),
+        }
+    }
     fn head(&self, b: &Bot) -> DVec3 {
-        b.mover.pos + DVec3::Y * self.hitbox.head_y
+        b.shown + DVec3::Y * self.heights(b.shown_crouch).0
     }
     fn body_center(&self, b: &Bot) -> DVec3 {
-        b.mover.pos + DVec3::Y * (self.hitbox.body_height * 0.5)
+        b.shown + DVec3::Y * (self.heights(b.shown_crouch).1 * 0.5)
     }
 
     /// Where a projectile fired now meets the bot's body centre at its current velocity.
@@ -682,9 +851,33 @@ impl Drill {
             .any(|&(mn, mx)| intersect_aabb(from, d, mn, mx).is_some_and(|t| t < len - 1e-6))
     }
 
+    /// Any of the head or body centre or their left/right edges (as seen from `from`) is
+    /// in line of sight, so a body edge past a corner counts as visible.
+    fn sees(&self, from: DVec3, feet: DVec3, crouch: bool) -> bool {
+        self.sees_points(from, feet, crouch, true)
+    }
+
+    /// `edges = false`: head or body centre only (a holder noticing a peeker).
+    fn sees_points(&self, from: DVec3, feet: DVec3, crouch: bool, edges: bool) -> bool {
+        let (hy, bh) = self.heights(crouch);
+        let h = self.hitbox;
+        let side = flat(feet - from).perp().normalize_or_zero();
+        let side = DVec3::new(side.x, 0.0, side.y);
+        [
+            (hy, 0.0),
+            (hy, h.head_radius * 0.9),
+            (hy, -h.head_radius * 0.9),
+            (bh * 0.5, 0.0),
+            (bh * 0.6, h.body_radius * 0.9),
+            (bh * 0.6, -h.body_radius * 0.9),
+        ]
+        .iter()
+        .filter(|p| edges || p.1 == 0.0)
+        .any(|&(y, off)| !self.blocked(from, feet + DVec3::Y * y + side * off))
+    }
+
     fn visible(&self, b: &Bot) -> bool {
-        let eye = self.eye();
-        !self.blocked(eye, self.head(b)) || !self.blocked(eye, self.body_center(b))
+        self.sees(self.eye(), b.shown, b.shown_crouch)
     }
 
     /// Nearest bot hit by the ray within `max_t` (cover-aware), radii inflated by `pad`.
@@ -694,11 +887,12 @@ impl Drill {
         for (i, b) in self.bots.iter().enumerate() {
             let head = intersect_sphere(ray.origin, ray.dir, self.head(b), h.head_radius + pad)
                 .map(|t| (HitZone::Head, t));
+            let bh = self.heights(b.shown_crouch).1;
             let body = intersect_capsule(
                 ray.origin,
                 ray.dir,
-                b.mover.pos + DVec3::Y * h.body_radius,
-                b.mover.pos + DVec3::Y * (h.body_height - h.body_radius),
+                b.shown + DVec3::Y * h.body_radius,
+                b.shown + DVec3::Y * (bh - h.body_radius),
                 h.body_radius + pad,
             )
             .map(|t| (HitZone::Body, t));
@@ -730,7 +924,7 @@ impl Drill {
         self.next_id += 2;
         Bot {
             id,
-            mover: Mover::new(feet),
+            mover: Mover::on_floor(feet),
             hp: 1,
             expires: self.elapsed + life,
             visible_since: None,
@@ -742,13 +936,18 @@ impl Drill {
             phase: 0,
             home: feet,
             aux: feet,
-            side: 1.0,
             dash_timer: 0.0,
             dash_left: 0.0,
             dash_ended: false,
             lost_at: None,
             preaim_err: None,
             flash: 0.0,
+            crouch: false,
+            peek: None,
+            seen_at: None,
+            shown: feet,
+            shown_crouch: false,
+            hist: VecDeque::new(),
         }
     }
 
@@ -759,9 +958,22 @@ impl Drill {
             self.stats.overshoot_engagements += 1;
             self.stats.overshoots += u32::from(b.overshot);
         }
-        if b.visible_since.is_some() && self.kind == DrillKind::AngleHold {
+        if b.visible_since.is_some() && self.kind.is_peek() {
             self.stats.peeks += 1;
         }
+        if let Some(run) = &mut b.peek {
+            if run.seen {
+                if run.bait {
+                    self.stats.baits += 1;
+                    self.stats.bait_shot += u32::from(run.shot_at_bait);
+                } else {
+                    self.stats.real_peeks += 1;
+                }
+            }
+            run.seen = false;
+            run.shot_at_bait = false;
+        }
+        b.seen_at = None;
         if b.preaim_err.take().is_some() {
             self.stats.preaim_score.push(0.0); // appeared but not killed
         }
@@ -786,9 +998,25 @@ impl Drill {
             return;
         }
         let dt = dt.min(0.1);
-        self.elapsed += dt;
         self.last_aim = input.aim;
+        match self.profile.tick_hz {
+            Some(hz) => {
+                let h = 1.0 / hz;
+                self.acc += dt;
+                while self.acc >= h && !self.is_finished() {
+                    self.acc -= h;
+                    self.step(h, input);
+                }
+            }
+            None => self.step(dt, input),
+        }
+        self.observe(dt, input);
+        self.rebuild_targets();
+    }
 
+    /// One simulation step (fixed at `tick_hz` when the profile sets one).
+    fn step(&mut self, dt: f64, input: &DrillInput) {
+        self.elapsed += dt;
         // Player movement, keys relative to aim yaw.
         let f = flat(input.aim.dir).normalize_or(DVec2::NEG_Y);
         let r = DVec2::new(-f.y, f.x);
@@ -796,12 +1024,13 @@ impl Drill {
         let wish = f * axis(input.forward, input.back) + r * axis(input.right, input.left);
         let jump = input.jump && self.kind.game() == Game::Overwatch;
         self.player.step(dt, wish, jump, &self.profile.movement);
-        for (p, v, lim) in [
-            (&mut self.player.pos.x, &mut self.player.vel.x, PLAYER_BOX.x),
-            (&mut self.player.pos.z, &mut self.player.vel.z, PLAYER_BOX.y),
+        let (lo, hi) = self.player_box();
+        for (p, v, lo, hi) in [
+            (&mut self.player.pos.x, &mut self.player.vel.x, lo.x, hi.x),
+            (&mut self.player.pos.z, &mut self.player.vel.z, lo.y, hi.y),
         ] {
-            if p.abs() > lim {
-                *p = p.clamp(-lim, lim);
+            if *p < lo || *p > hi {
+                *p = p.clamp(lo, hi);
                 *v = 0.0;
             }
         }
@@ -819,8 +1048,45 @@ impl Drill {
 
         self.update_bots(dt);
         self.step_projectiles(dt);
-        self.observe(dt, input);
-        self.rebuild_targets();
+        self.sync_shown();
+    }
+
+    /// Player feet limits (min, max) on the ground plane (x, z).
+    fn player_box(&self) -> (DVec2, DVec2) {
+        if self.kind.is_holder() {
+            (DVec2::new(-0.3, -0.8), DVec2::new(3.0, 1.0))
+        } else {
+            (-PLAYER_BOX, PLAYER_BOX)
+        }
+    }
+
+    /// Record poses and pick what the player sees: `delay` seconds old in the peeker's
+    /// advantage drill, current otherwise.
+    fn sync_shown(&mut self) {
+        let delay = self.view_delay();
+        let now = self.elapsed;
+        for b in &mut self.bots {
+            if delay <= 0.0 {
+                b.shown = b.mover.pos;
+                b.shown_crouch = b.crouch;
+                continue;
+            }
+            b.hist.push_back((now, b.mover.pos, b.crouch));
+            while b.hist.len() > 1 && b.hist[1].0 <= now - delay {
+                b.hist.pop_front();
+            }
+            let (_, pos, crouch) = b.hist[0];
+            b.shown = pos;
+            b.shown_crouch = crouch;
+        }
+    }
+
+    fn view_delay(&self) -> f64 {
+        if self.kind == DrillKind::PeekersAdvantage {
+            self.kind.knob_value(self.level)
+        } else {
+            0.0
+        }
     }
 
     fn update_bots(&mut self, dt: f64) {
@@ -838,9 +1104,16 @@ impl Drill {
         if self.bots.is_empty() && self.elapsed >= self.respawn_at {
             self.spawn();
         }
+        if self.kind.is_peek() {
+            self.update_peekers(dt);
+            return;
+        }
+        if self.kind.is_holder() {
+            self.update_holders(dt);
+            return;
+        }
         let m = self.profile.movement;
         let knob = self.kind.knob_value(self.level);
-        let mut ended = Vec::new();
         let mut gone = Vec::new();
         for i in 0..self.bots.len() {
             let rng = &mut self.rng;
@@ -905,48 +1178,6 @@ impl Drill {
                     }
                     (b.wish, false)
                 }
-                DrillKind::AngleHold => {
-                    let w = match b.phase {
-                        0 => {
-                            if b.timer <= 0.0 {
-                                b.phase = 1;
-                            }
-                            DVec2::ZERO
-                        }
-                        1 => {
-                            // Start braking early so the stop lands near the peek point.
-                            if b.side * (b.mover.pos.x - b.aux.x) <= 0.5 {
-                                b.phase = 2;
-                                b.timer = knob;
-                                DVec2::ZERO
-                            } else {
-                                DVec2::new(-b.side, 0.0)
-                            }
-                        }
-                        2 => {
-                            if b.timer <= 0.0 {
-                                b.phase = 3;
-                            }
-                            DVec2::ZERO
-                        }
-                        _ => {
-                            if b.side * b.mover.pos.x >= ANGLE_HOLD_HIDE_X {
-                                ended.push(i);
-                                // Hidden: re-pick side and peek point for the next peek.
-                                b.side = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
-                                b.mover =
-                                    Mover::new(DVec3::new(b.side * ANGLE_HOLD_HIDE_X, 0.0, -23.0));
-                                b.aux.x = rng.random_range(-0.2..0.2);
-                                b.phase = 0;
-                                b.timer = rng.random_range(0.8..2.5);
-                                DVec2::ZERO
-                            } else {
-                                DVec2::new(b.side, 0.0)
-                            }
-                        }
-                    };
-                    (w, false)
-                }
                 DrillKind::JiggleDuel => {
                     let x = b.mover.pos.x;
                     let w = match b.phase {
@@ -975,7 +1206,7 @@ impl Drill {
                     };
                     (w, false)
                 }
-                DrillKind::PreAimWalk => {
+                DrillKind::PreAimWalk | DrillKind::ElevationPreAim => {
                     let pos = b.mover.pos;
                     let to = |p: DVec3| flat(p - pos);
                     let w = match b.phase {
@@ -1011,11 +1242,9 @@ impl Drill {
                     };
                     (w, false)
                 }
+                _ => (DVec2::ZERO, false),
             };
             b.mover.step(dt, wish, jump, &params);
-        }
-        for i in ended {
-            self.end_engagement(i);
         }
         for i in gone.into_iter().rev() {
             let gap = self.rng.random_range(0.4..1.2);
@@ -1062,22 +1291,14 @@ impl Drill {
                     self.bots.push(b);
                 }
             }
-            DrillKind::AngleHold => {
-                let mut b = self.new_bot(
-                    DVec3::new(side * ANGLE_HOLD_HIDE_X, 0.0, -23.0),
-                    f64::INFINITY,
-                );
-                b.side = side;
-                b.aux.x = self.rng.random_range(-0.2..0.2);
-                b.timer = self.rng.random_range(0.6..2.0);
-                self.bots.push(b);
-            }
             DrillKind::JiggleDuel => {
                 let mut b = self.new_bot(DVec3::new(JIGGLE_HIDE_X, 0.0, -17.0), f64::INFINITY);
                 b.timer = self.rng.random_range(0.3..1.0);
                 self.bots.push(b);
             }
-            DrillKind::PreAimWalk => {
+            k if k.is_peek() => self.spawn_peeker(),
+            k if k.is_holder() => self.spawn_holders(),
+            DrillKind::PreAimWalk | DrillKind::ElevationPreAim => {
                 let n = self.corners.len();
                 let mut k = self.rng.random_range(0..n);
                 if k == self.last_corner && n > 1 {
@@ -1128,6 +1349,7 @@ impl Drill {
                 b.hp = 3;
                 self.bots.push(b);
             }
+            _ => {}
         }
     }
 
@@ -1169,6 +1391,9 @@ impl Drill {
         let head_r = self.hitbox.head_radius;
         let head_y = self.hitbox.head_y;
         let overshoot_on = self.kind != DrillKind::MultiTap;
+        if self.kind.is_placement() {
+            self.grade_placement(dt, input);
+        }
         for i in 0..self.bots.len() {
             let vis = self.visible(&self.bots[i]);
             let head = self.head(&self.bots[i]);
@@ -1181,9 +1406,18 @@ impl Drill {
                 if self.react_from.is_none() {
                     self.react_from = Some(self.elapsed);
                 }
+                if let Some(run) = &mut b.peek {
+                    run.seen = true;
+                    if let Some(g) = run.ideal_gap {
+                        // Crosshair gap off the corner edge, positive into the open side.
+                        let (cy, _) = look_angles(run.corner - eye);
+                        let gap = wrap_pi(cy - ay) * run.side;
+                        self.stats.hold_gap_err.push((gap - g).abs().to_degrees());
+                    }
+                }
                 match self.kind {
-                    DrillKind::AngleHold => self.first_pending = true,
-                    DrillKind::PreAimWalk => {
+                    k if k.is_peek() => self.first_pending = true,
+                    DrillKind::PreAimWalk | DrillKind::ElevationPreAim => {
                         let err = input.aim.dir.angle_between(head - eye).to_degrees();
                         b.preaim_err = Some(err);
                         self.stats.preaim_err.push(err);
@@ -1195,7 +1429,7 @@ impl Drill {
             if tracking {
                 self.stats.track_time += dt;
                 if self.kind == DrillKind::VerticalTrack {
-                    let pitch = |y: f64| look_angles(b.mover.pos + DVec3::Y * y - eye).1;
+                    let pitch = |y: f64| look_angles(b.shown + DVec3::Y * y - eye).1;
                     let (lo, hi) = (pitch(0.0), pitch(head_y + head_r));
                     let err = (lo - ap).max(ap - hi).max(0.0);
                     self.stats.vert_err += err.to_degrees() * dt;
@@ -1315,6 +1549,17 @@ impl Drill {
             return None;
         }
         let first = std::mem::take(&mut self.first_pending);
+        if self.kind == DrillKind::BaitPunish {
+            // Firing while a bait is out counts against trigger discipline.
+            for k in 0..self.bots.len() {
+                if self.visible(&self.bots[k])
+                    && let Some(run) = &mut self.bots[k].peek
+                    && run.bait
+                {
+                    run.shot_at_bait = true;
+                }
+            }
+        }
         let (i, zone) = self.raycast(&ray)?;
         self.register_hit(i, zone);
         self.stats.move_hits += u32::from(moving);
@@ -1332,12 +1577,27 @@ impl Drill {
                 self.stats.points += pts;
                 self.remove_bot(i, 0.4);
             }
-            DrillKind::AngleHold => {
+            k if k.is_peek() => {
+                let bait = self.bots[i].peek.as_ref().is_some_and(|r| r.bait);
+                if bait && k == DrillKind::BaitPunish {
+                    return Some(zone); // a hit bait is a false positive, not a kill
+                }
                 if first && head {
                     self.stats.first_heads += 1;
                 }
+                if !bait {
+                    self.stats.real_kills += 1;
+                }
                 self.stats.points += pts;
-                self.remove_bot(i, 1.0);
+                self.remove_bot(i, 0.8);
+            }
+            k if k.is_holder() => {
+                if let Some(t) = self.still_since {
+                    self.stats.stop_to_shot.push(self.elapsed - t);
+                }
+                self.stats.holder_kills += 1;
+                self.stats.points += pts;
+                self.remove_bot(i, 0.8);
             }
             DrillKind::MicroFlick => {
                 self.stats.points += f64::from(u8::from(head));
@@ -1351,7 +1611,7 @@ impl Drill {
                 self.stats.points += pts;
                 self.remove_bot(i, 0.6);
             }
-            DrillKind::PreAimWalk => {
+            DrillKind::PreAimWalk | DrillKind::ElevationPreAim => {
                 if let Some(err) = self.bots[i].preaim_err.take() {
                     self.stats
                         .preaim_score
@@ -1375,10 +1635,7 @@ impl Drill {
                     self.remove_bot(i, 0.8);
                 }
             }
-            DrillKind::StrafeTrack
-            | DrillKind::VerticalTrack
-            | DrillKind::CloseErratic
-            | DrillKind::ProjectileLead => {}
+            _ => {}
         }
         Some(zone)
     }
@@ -1392,11 +1649,21 @@ impl Drill {
         let per_min = s.points * 60.0 / self.elapsed.max(1.0);
         let tot = pct(s.on_target, s.track_time);
         let only = |k: DrillKind, v: Option<f64>| if self.kind == k { v } else { None };
+        let kill_pct = pct(f64::from(s.real_kills), f64::from(s.real_peeks));
+        let fp = pct(f64::from(s.bait_shot), f64::from(s.baits));
+        let duel = pct(
+            f64::from(s.holder_kills),
+            f64::from(s.holder_kills + s.deaths),
+        );
+        let place = |v: f64| (s.place_time > 0.0).then(|| v / s.place_time);
+        let placement = |v: Option<f64>| if self.kind.is_placement() { v } else { None };
         let score = match self.kind {
-            DrillKind::AngleHold => {
-                pct(f64::from(s.first_heads), f64::from(s.peeks)).unwrap_or(0.0)
+            DrillKind::BaitPunish => kill_pct.unwrap_or(0.0) * (1.0 - fp.unwrap_or(0.0) / 100.0),
+            k if k.is_peek() => kill_pct.unwrap_or(0.0),
+            k if k.is_holder() => duel.unwrap_or(0.0),
+            DrillKind::PreAimWalk | DrillKind::ElevationPreAim => {
+                mean(&s.preaim_score).unwrap_or(0.0)
             }
-            DrillKind::PreAimWalk => mean(&s.preaim_score).unwrap_or(0.0),
             DrillKind::StrafeTrack | DrillKind::VerticalTrack | DrillKind::CloseErratic => {
                 tot.unwrap_or(0.0)
             }
@@ -1432,12 +1699,13 @@ impl Drill {
                 None
             },
             moving_shots: self.is_valorant().then_some(s.moving_shots),
-            first_shot_head_pct: only(
-                DrillKind::AngleHold,
-                pct(f64::from(s.first_heads), f64::from(s.peeks)),
-            ),
+            first_shot_head_pct: if self.kind.is_peek() {
+                pct(f64::from(s.first_heads), f64::from(s.peeks))
+            } else {
+                None
+            },
             stop_to_shot_ms: only(DrillKind::CounterStrafeClick, ms(&s.stop_to_shot)),
-            preaim_error_deg: only(DrillKind::PreAimWalk, mean(&s.preaim_err)),
+            preaim_error_deg: placement(mean(&s.preaim_err)),
             reacquire_ms: only(DrillKind::CloseErratic, ms(&s.reacquire)),
             vertical_error_deg: only(
                 DrillKind::VerticalTrack,
@@ -1448,11 +1716,22 @@ impl Drill {
                 DrillKind::JumpStrafeDuel,
                 pct(f64::from(s.move_hits), f64::from(s.move_shots)),
             ),
+            deaths: (self.kind.is_peek() || self.kind.is_holder()).then_some(s.deaths),
+            hold_gap_error_deg: only(DrillKind::PeekersAdvantage, mean(&s.hold_gap_err)),
+            false_positive_pct: only(DrillKind::BaitPunish, fp),
+            multi_exposures: (self.kind == DrillKind::SliceThePie).then_some(s.multi_exposed),
+            head_plane_error_deg: placement(place(s.pitch_err)),
+            floor_pct: placement(place(100.0 * s.floor_time)),
+            chest_pct: placement(place(100.0 * s.chest_time)),
+            corner_glue_rms_deg: placement(place(s.glue_sq).map(f64::sqrt)),
         }
     }
 
     /// Ideal play for smoke runs/tests: aim point, keys, fire.
     pub fn autopilot(&self) -> AutoAction {
+        if self.kind.is_peek() || self.kind.is_holder() {
+            return self.autopilot_peeks();
+        }
         let eye = self.eye();
         let style = self.kind.style();
         let target = if self.kind == DrillKind::MultiTap {
@@ -1520,15 +1799,16 @@ impl Drill {
         let h = self.hitbox;
         self.targets.clear();
         for b in &self.bots {
+            let (hy, bh) = self.heights(b.shown_crouch);
             self.targets.push(TargetState {
                 id: b.id,
                 collider: Collider::Sphere {
-                    center: b.mover.pos + DVec3::Y * (h.body_height * 0.5),
+                    center: b.shown + DVec3::Y * (bh * 0.5),
                     radius: h.body_radius,
                 },
                 archetype: BotArchetype::Pill {
                     radius: h.body_radius,
-                    height: h.body_height,
+                    height: bh,
                 },
                 hit_flash_secs: b.flash,
                 hp: b.hp,
@@ -1542,7 +1822,7 @@ impl Drill {
             self.targets.push(TargetState {
                 id: b.id + 1,
                 collider: Collider::Sphere {
-                    center: b.mover.pos + DVec3::Y * h.head_y,
+                    center: b.shown + DVec3::Y * hy,
                     radius: h.head_radius,
                 },
                 archetype: BotArchetype::Sphere,

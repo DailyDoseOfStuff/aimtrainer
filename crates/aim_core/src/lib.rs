@@ -13,6 +13,7 @@ pub mod formats;
 pub mod history;
 pub mod hit;
 pub mod movement;
+pub mod peek;
 pub mod physics;
 pub mod profile;
 pub mod replay;
