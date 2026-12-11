@@ -7,6 +7,7 @@
 
 pub mod benchmarks;
 pub mod camera;
+pub mod drills;
 pub mod dsp;
 pub mod formats;
 pub mod hit;
