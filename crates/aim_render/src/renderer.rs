@@ -45,6 +45,8 @@ struct WeaponUniforms {
     model: [[f32; 4]; 4],
     light_dir: [f32; 4],
     params: [f32; 4],
+    /// `WeaponSkin::shader_params`: frame, metal, accent, misc.
+    skin: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -1656,6 +1658,7 @@ impl SceneCore {
                 model: model.to_cols_array_2d(),
                 light_dir: [light.x, light.y, light.z, 0.0],
                 params: [hand_sign, slide_blowback, muzzle_flash, 0.0],
+                skin: cosmetics.weapon_skin.shader_params(elapsed_secs),
             };
             queue.write_buffer(&self.weapon_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
             vm.hand
@@ -4430,6 +4433,77 @@ mod tests {
             l_left_side > l_right_side + 15_000,
             "Left-hand Deagle should brighten bottom-left ({l_left_side}) vs bottom-right ({l_right_side})"
         );
+    }
+
+    #[test]
+    fn offscreen_every_weapon_skin_renders_and_changes_the_gun() {
+        use crate::config::WeaponSkin;
+        let width = 480_u32;
+        let height = 270_u32;
+        let cam = aim_core::camera::Camera::default();
+        let view_proj = cam.view_proj_f32(width as f32 / height as f32);
+        let snap = RenderSnapshot {
+            view_proj,
+            targets: &[],
+            crosshair: CrosshairStyle::default(),
+            hitmarker_alpha: 0.0,
+            show_crosshair: false,
+        };
+        let steps: Vec<OffscreenEffectStep<'_>> = WeaponSkin::ALL
+            .iter()
+            .map(|&skin| OffscreenEffectStep {
+                snapshot: snap,
+                effects: FrameEffects {
+                    viewmodel: Some(WeaponViewmodelState {
+                        visible: true,
+                        hand: WeaponHand::Right,
+                        ..Default::default()
+                    }),
+                    cosmetics_override: Some(ArenaTargetCosmetics {
+                        weapon_skin: skin,
+                        ..ArenaTargetCosmetics::default()
+                    }),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let report = pollster::block_on(Renderer::render_offscreen_test_with_effects_async(
+            width, height, &steps, false, None,
+        ))
+        .expect("weapon skin offscreen render should succeed");
+
+        // Optional: AIM_SKIN_DUMP_DIR=/some/dir writes one PPM per skin for a visual check.
+        if let Some(dir) = std::env::var_os("AIM_SKIN_DUMP_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (skin, frame) in WeaponSkin::ALL.iter().zip(&report.frames) {
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                for px in frame.chunks_exact(4) {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+                std::fs::write(dir.join(format!("{}.ppm", skin.as_str())), ppm).unwrap();
+            }
+        }
+
+        let gun_diff = |a: &[u8], b: &[u8]| -> u64 {
+            let mut diff = 0_u64;
+            for y in height / 2..height {
+                for x in width / 2..width {
+                    let pa = pixel_at(a, width, x, y);
+                    let pb = pixel_at(b, width, x, y);
+                    diff += (0..3).map(|c| pa[c].abs_diff(pb[c]) as u64).sum::<u64>();
+                }
+            }
+            diff
+        };
+        let stock = &report.frames[0];
+        for (skin, frame) in WeaponSkin::ALL.iter().zip(&report.frames).skip(1) {
+            let d = gun_diff(stock, frame);
+            assert!(
+                d > 20_000,
+                "{skin} should visibly change the gun (diff {d})"
+            );
+        }
     }
 
     #[test]

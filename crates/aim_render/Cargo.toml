@@ -16,3 +16,6 @@ egui-winit.workspace = true
 egui-wgpu.workspace = true
 serde.workspace = true
 log.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
