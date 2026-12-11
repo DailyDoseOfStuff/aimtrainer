@@ -113,3 +113,7 @@ Windows play test:
 - Checks: all 8 WGSL files validate with naga 30.0.2. Installed Mesa lavapipe (software Vulkan) in the container: GPU tests that don't require DX12/WARP now run here. New `offscreen_every_weapon_skin_renders_and_changes_the_gun` passes; `AIM_SKIN_DUMP_DIR=<dir>` writes a PPM per skin (checked by eye: all 6 skins render as intended). aim_core 128 pass; aim_app 73 pass + the known Windows-only raw-input test; aim_render: all pass except the 13 DX12/WARP-only tests. Workspace clippy: no new warnings.
 - Not checked: hand play on Windows; how the recoil numbers feel at real sens (values are first guesses in weapon.rs `profile()`); the same Deagle model is used for every recoil profile.
 
+## Recoil practice scenarios (Dec 11, cloud, branch feat/spray-control)
+- Spray Control (1 sphere r 0.40 at 12 m, slow Strafer, 14 HP, 10/hit, 150/kill, -15/miss) and Hand Cannon (3 spheres r 0.24, Area spawner, 100/kill, -30/miss). `ScenarioKind::forced_weapon()` gives TacticalRifle / Revolver; the app plays them with that profile and keeps the saved Recoil pick for everything else (prefs save `ui_state.weapon`, not the forced one). ALL = 40.
+- Tests: `recoil_pack_forces_its_weapon_and_spray_target_soaks_a_burst` (core), `recoil_practice_scenarios_force_their_weapon_but_keep_the_saved_pick` (app). The scripted aim-hits sweep over all scenarios passes (needed respawn delay 0 for Spray Control).
+
