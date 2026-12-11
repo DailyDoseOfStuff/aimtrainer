@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn level_up_after_three_runs_over_target() {
-        let k = DrillKind::StrafeTrack;
+        let k = DrillKind::ReactiveStrafe;
         let t = k.target_score();
         let mut h = DrillHistory::default();
         assert_eq!(h.level(k), 1);
@@ -204,14 +204,14 @@ mod tests {
         hv.record(DrillKind::CounterStrafeClick, &run(1, 42.0));
         hv.save(&pv).unwrap();
         let mut ho = DrillHistory::default();
-        ho.record(DrillKind::StrafeTrack, &run(1, 7.0));
+        ho.record(DrillKind::ReactiveStrafe, &run(1, 7.0));
         ho.save(&po).unwrap();
         let (lv, w) = DrillHistory::load(&pv);
         assert!(w.is_none());
         assert_eq!(lv, hv);
-        assert!(lv.record_of(DrillKind::StrafeTrack).is_none());
+        assert!(lv.record_of(DrillKind::ReactiveStrafe).is_none());
         assert_eq!(
-            DrillHistory::load(&po).0.best(DrillKind::StrafeTrack),
+            DrillHistory::load(&po).0.best(DrillKind::ReactiveStrafe),
             Some(7.0)
         );
         // Corrupt: backup kept, empty returned.

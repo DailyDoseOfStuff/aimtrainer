@@ -1185,6 +1185,8 @@ mod tests {
             shots: 6,
             speed: 0.0,
             recoil_deg: 1.2,
+            weapon: Some("Charge rail".into()),
+            charge: Some(0.4),
         });
         for phase in [
             AppPhase::Countdown {

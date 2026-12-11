@@ -40,6 +40,7 @@ const MULTI_TAP_WAVE: usize = 3;
 const MOVING_SPEED: f64 = 1.0;
 const AUTOPILOT_REACTION: f64 = 0.2;
 
+mod overwatch;
 mod peeks;
 
 /// Menu category a drill sits under, inside its game.
@@ -51,6 +52,7 @@ pub enum DrillCategory {
     FlicksAndTaps,
     Tracking,
     FlickAndTrack,
+    OwPeeks,
     Projectiles,
 }
 
@@ -62,7 +64,8 @@ impl DrillCategory {
             Self::CrosshairPlacement => "Crosshair placement",
             Self::FlicksAndTaps => "Flicks & taps",
             Self::Tracking => "Tracking",
-            Self::FlickAndTrack => "Flick & track",
+            Self::FlickAndTrack => "Reacquire & switch",
+            Self::OwPeeks => "Peeks & high ground",
             Self::Projectiles => "Projectiles",
         }
     }
@@ -96,12 +99,16 @@ pub enum DrillKind {
     ElevationPreAim,
     MultiTap,
     // Overwatch
-    StrafeTrack,
-    VerticalTrack,
-    CloseErratic,
+    ReactiveStrafe,
+    AerialTrack,
+    BlinkReacquire,
     FlickTrack,
-    ProjectileLead,
+    TargetSwitch,
     JumpStrafeDuel,
+    CoverDance,
+    HighGround,
+    ScopedDuel,
+    ProjectileLead,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +134,7 @@ struct KindInfo {
 const PTS: &str = "points/min (head 2, body 1)";
 
 impl DrillKind {
-    pub const ALL: [DrillKind; 18] = [
+    pub const ALL: [DrillKind; 22] = [
         DrillKind::DefenderHold,
         DrillKind::CorridorPeek,
         DrillKind::WallPeek,
@@ -140,12 +147,16 @@ impl DrillKind {
         DrillKind::PreAimWalk,
         DrillKind::ElevationPreAim,
         DrillKind::MultiTap,
-        DrillKind::StrafeTrack,
-        DrillKind::VerticalTrack,
-        DrillKind::CloseErratic,
+        DrillKind::ReactiveStrafe,
+        DrillKind::AerialTrack,
+        DrillKind::BlinkReacquire,
         DrillKind::FlickTrack,
-        DrillKind::ProjectileLead,
+        DrillKind::TargetSwitch,
         DrillKind::JumpStrafeDuel,
+        DrillKind::CoverDance,
+        DrillKind::HighGround,
+        DrillKind::ScopedDuel,
+        DrillKind::ProjectileLead,
     ];
 
     fn info(self) -> KindInfo {
@@ -271,35 +282,75 @@ impl DrillKind {
                 (3.0, 1.2),
                 Style::Click,
             ),
-            StrafeTrack => (
-                "strafe_track",
-                "Strafe tracking",
-                "Hold fire and stay on a bot strafing with real acceleration.",
+            ReactiveStrafe => (
+                "reactive_strafe",
+                "Reactive strafe",
+                "Hold fire on a bot that A-D strafes with no momentum, crouching at random; follow each reversal at once.",
                 "time on target %",
                 50.0,
-                "min strafe change interval (s)",
-                (1.2, 0.3),
+                "strafe leg scale (x data)",
+                (1.5, 0.8),
                 Style::Track,
             ),
-            VerticalTrack => (
-                "vertical_track",
-                "Vertical tracking",
-                "Track a bot that keeps jumping in arcs while strafing.",
+            AerialTrack => (
+                "aerial_track",
+                "Aerial tracking",
+                "Track flyers, air-jumpers and wall-riders through 3D arcs and speed bursts.",
                 "time on target %",
                 40.0,
-                "jump height scale (x jump speed)",
-                (1.0, 1.8),
+                "flight / move speed scale",
+                (0.7, 1.25),
                 Style::Track,
             ),
-            CloseErratic => (
-                "close_erratic",
-                "Close erratic",
-                "A close bot changes direction and dashes; get back on it fast.",
+            BlinkReacquire => (
+                "blink_reacquire",
+                "Blink reacquire",
+                "A close-range flanker strafes and blinks sideways or through you; get back on it fast.",
                 "time on target %",
                 40.0,
-                "dash every (s)",
-                (2.0, 0.6),
+                "blink interval scale (x data)",
+                (1.5, 0.6),
                 Style::Track,
+            ),
+            TargetSwitch => (
+                "target_switch",
+                "Brawl target switch",
+                "Several mixed bots with real health; finish one, switch to the next.",
+                "kills/min",
+                15.0,
+                "bots at once",
+                (3.0, 4.0),
+                Style::Track,
+            ),
+            CoverDance => (
+                "cover_dance",
+                "Cover dance",
+                "Mid range: one bot peeks a wall corner, one weaves round a pillar; punish every exposure.",
+                "exposures punished %",
+                60.0,
+                "exposure hold scale",
+                (1.5, 0.6),
+                Style::Click,
+            ),
+            HighGround => (
+                "high_ground",
+                "High-ground peeks",
+                "Bots head-glitch over a ledge (only the head shows) or drop down; keep your pitch on the lip.",
+                "exposures punished %",
+                60.0,
+                "glitch hold scale",
+                (1.5, 0.6),
+                Style::Click,
+            ),
+            ScopedDuel => (
+                "scoped_duel",
+                "Scoped long-range duel",
+                "Long range: a bot jiggles a corner; pre-aim the edge and land the first scoped shot.",
+                "exposures punished %",
+                60.0,
+                "peek hold scale",
+                (1.3, 0.6),
+                Style::Click,
             ),
             FlickTrack => (
                 "flick_track",
@@ -363,8 +414,9 @@ impl DrillKind {
             WallPeek | SliceThePie | CounterStrafeClick => TakingFights,
             PreAimWalk | ElevationPreAim => CrosshairPlacement,
             MicroFlick | MultiTap => FlicksAndTaps,
-            StrafeTrack | VerticalTrack | CloseErratic => Tracking,
-            FlickTrack | JumpStrafeDuel => FlickAndTrack,
+            ReactiveStrafe | AerialTrack => Tracking,
+            BlinkReacquire | FlickTrack | TargetSwitch | JumpStrafeDuel => FlickAndTrack,
+            CoverDance | HighGround | ScopedDuel => OwPeeks,
             ProjectileLead => Projectiles,
         }
     }
@@ -376,8 +428,10 @@ impl DrillKind {
     pub fn game(self) -> Game {
         use DrillKind::*;
         match self {
-            StrafeTrack | VerticalTrack | CloseErratic | FlickTrack | ProjectileLead
-            | JumpStrafeDuel => Game::Overwatch,
+            ReactiveStrafe | AerialTrack | BlinkReacquire | FlickTrack | TargetSwitch
+            | JumpStrafeDuel | CoverDance | HighGround | ScopedDuel | ProjectileLead => {
+                Game::Overwatch
+            }
             _ => Game::Valorant,
         }
     }
@@ -411,7 +465,11 @@ impl DrillKind {
         let t = f64::from(level.clamp(1, MAX_LEVEL) - 1) / f64::from(MAX_LEVEL - 1);
         let (a, b) = self.info().knob_range;
         let v = a + (b - a) * t;
-        if self.is_placement() { v.round() } else { v }
+        if self.is_placement() || self == DrillKind::TargetSwitch {
+            v.round()
+        } else {
+            v
+        }
     }
 
     fn style(self) -> Style {
@@ -508,6 +566,21 @@ pub struct DrillMetrics {
     /// Placement drills: RMS angle from crosshair to the nearest corner's head point.
     #[serde(default)]
     pub corner_glue_rms_deg: Option<f64>,
+    /// Overwatch tracking: mean time from a target reversal to the crosshair following.
+    #[serde(default)]
+    pub reversal_ms: Option<f64>,
+    /// Overwatch tracking: RMS of crosshair minus target angular velocity while firing.
+    #[serde(default)]
+    pub smoothness_deg_s: Option<f64>,
+    /// Overwatch peek drills: % of exposures with at least one hit.
+    #[serde(default)]
+    pub exposure_hit_pct: Option<f64>,
+    /// Brawl: mean time from a kill to the first hit on the next bot.
+    #[serde(default)]
+    pub switch_ms: Option<f64>,
+    /// Overwatch hitscan weapon used.
+    #[serde(default)]
+    pub weapon: Option<String>,
 }
 
 impl DrillMetrics {
@@ -548,6 +621,14 @@ impl DrillMetrics {
             ("Floor-aim %", f(self.floor_pct)),
             ("Chest-aim %", f(self.chest_pct)),
             ("Corner glue RMS deg", f(self.corner_glue_rms_deg)),
+            ("Reversal reaction ms", f(self.reversal_ms)),
+            ("Tracking smoothness deg/s", f(self.smoothness_deg_s)),
+            ("Exposures punished %", f(self.exposure_hit_pct)),
+            ("Switch time ms", f(self.switch_ms)),
+            (
+                "Weapon",
+                self.weapon.clone().unwrap_or_else(|| "-".to_string()),
+            ),
         ]
     }
 }
@@ -612,8 +693,7 @@ struct Bot {
     home: DVec3,
     /// Pre-aim corner the bot steps out to.
     aux: DVec3,
-    dash_timer: f64,
-    dash_left: f64,
+    /// Blinked: start a reacquire measurement.
     dash_ended: bool,
     lost_at: Option<f64>,
     preaim_err: Option<f64>,
@@ -628,6 +708,8 @@ struct Bot {
     shown_crouch: bool,
     /// Recent (time, feet, crouch) poses for the view delay.
     hist: VecDeque<(f64, DVec3, bool)>,
+    /// Overwatch hitscan drills: archetype, health, ability and lane state.
+    ow: Option<overwatch::OwBot>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -674,6 +756,15 @@ struct Stats {
     floor_time: f64,
     chest_time: f64,
     glue_sq: f64,
+    reversal: Vec<f64>,
+    smooth_sq: f64,
+    smooth_t: f64,
+    exposures: u32,
+    exposures_hit: u32,
+    switch_t: Vec<f64>,
+    kills: u32,
+    last_kill: Option<f64>,
+    vis_time: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -711,7 +802,17 @@ pub struct Drill {
     peek_params: Option<PeekParams>,
     /// Slice the pie: this round already flagged two angles seeing the player.
     multi_flagged: bool,
+    /// Overwatch hitscan drills: data, weapon and arena.
+    ow: Option<overwatch::OwState>,
     stats: Stats,
+}
+
+/// Head centre height and body capsule height for a standing or crouched bot.
+fn hb_heights(h: Hitbox, crouch: bool) -> (f64, f64) {
+    match h.crouch_head_y {
+        Some(cy) if crouch => (cy, h.body_height * cy / h.head_y),
+        _ => (h.head_y, h.body_height),
+    }
 }
 
 fn mean(v: &[f64]) -> Option<f64> {
@@ -748,8 +849,6 @@ fn strafe(b: &mut Bot, rng: &mut SmallRng, lo: f64, hi: f64, range: f64) -> bool
 }
 
 const JIGGLE_HIDE_X: f64 = 1.0;
-const ERRATIC_MIN: DVec2 = DVec2::new(-5.0, -8.0);
-const ERRATIC_MAX: DVec2 = DVec2::new(5.0, -3.5);
 const PROJECTILE_RADIUS: f64 = 0.1;
 const PROJECTILE_INTERVAL: f64 = 0.45;
 
@@ -789,9 +888,11 @@ impl Drill {
             acc: 0.0,
             peek_params: None,
             multi_flagged: false,
+            ow: None,
             stats: Stats::default(),
         };
         d.peek_params = d.profile.peek_params();
+        d.init_ow();
         d.build_cover();
         d.rebuild_targets();
         d
@@ -808,6 +909,7 @@ impl Drill {
             k if k.is_peek() || k.is_holder() || k == DrillKind::ElevationPreAim => {
                 self.build_peek_cover();
             }
+            k if k.is_ow() => self.build_ow_cover(),
             DrillKind::JiggleDuel => self.cover = vec![wall(0.5, 6.0, -16.0, -12.0)],
             DrillKind::PreAimWalk => {
                 let n = self.kind.knob_value(self.level) as usize;
@@ -872,17 +974,13 @@ impl Drill {
 
     /// Head centre height and body capsule height for a standing or crouched bot.
     fn heights(&self, crouch: bool) -> (f64, f64) {
-        let h = self.hitbox;
-        match h.crouch_head_y {
-            Some(cy) if crouch => (cy, h.body_height * cy / h.head_y),
-            _ => (h.head_y, h.body_height),
-        }
+        hb_heights(self.hitbox, crouch)
     }
     fn head(&self, b: &Bot) -> DVec3 {
-        b.shown + DVec3::Y * self.heights(b.shown_crouch).0
+        b.shown + DVec3::Y * hb_heights(self.hb(b), b.shown_crouch).0
     }
     fn body_center(&self, b: &Bot) -> DVec3 {
-        b.shown + DVec3::Y * (self.heights(b.shown_crouch).1 * 0.5)
+        b.shown + DVec3::Y * (hb_heights(self.hb(b), b.shown_crouch).1 * 0.5)
     }
 
     /// Where a projectile fired now meets the bot's body centre at its current velocity.
@@ -913,8 +1011,11 @@ impl Drill {
 
     /// `edges = false`: head or body centre only (a holder noticing a peeker).
     fn sees_points(&self, from: DVec3, feet: DVec3, crouch: bool, edges: bool) -> bool {
-        let (hy, bh) = self.heights(crouch);
-        let h = self.hitbox;
+        self.sees_hb(from, feet, crouch, edges, self.hitbox)
+    }
+
+    fn sees_hb(&self, from: DVec3, feet: DVec3, crouch: bool, edges: bool, h: Hitbox) -> bool {
+        let (hy, bh) = hb_heights(h, crouch);
         let side = flat(feet - from).perp().normalize_or_zero();
         let side = DVec3::new(side.x, 0.0, side.y);
         [
@@ -931,17 +1032,17 @@ impl Drill {
     }
 
     fn visible(&self, b: &Bot) -> bool {
-        self.sees(self.eye(), b.shown, b.shown_crouch)
+        self.sees_hb(self.eye(), b.shown, b.shown_crouch, true, self.hb(b))
     }
 
     /// Nearest bot hit by the ray within `max_t` (cover-aware), radii inflated by `pad`.
     fn raycast_padded(&self, ray: &Ray, pad: f64, max_t: f64) -> Option<(usize, HitZone)> {
-        let h = self.hitbox;
         let mut best: Option<(usize, HitZone, f64)> = None;
         for (i, b) in self.bots.iter().enumerate() {
+            let h = self.hb(b);
             let head = intersect_sphere(ray.origin, ray.dir, self.head(b), h.head_radius + pad)
                 .map(|t| (HitZone::Head, t));
-            let bh = self.heights(b.shown_crouch).1;
+            let bh = hb_heights(h, b.shown_crouch).1;
             let body = intersect_capsule(
                 ray.origin,
                 ray.dir,
@@ -990,8 +1091,6 @@ impl Drill {
             phase: 0,
             home: feet,
             aux: feet,
-            dash_timer: 0.0,
-            dash_left: 0.0,
             dash_ended: false,
             lost_at: None,
             preaim_err: None,
@@ -1002,6 +1101,7 @@ impl Drill {
             shown: feet,
             shown_crouch: false,
             hist: VecDeque::new(),
+            ow: None,
         }
     }
 
@@ -1101,6 +1201,7 @@ impl Drill {
         }
 
         self.update_bots(dt);
+        self.fire_held(dt, input);
         self.step_projectiles(dt);
         self.sync_shown();
     }
@@ -1162,6 +1263,10 @@ impl Drill {
             self.update_peekers(dt);
             return;
         }
+        if self.kind.is_ow() {
+            self.update_ow(dt);
+            return;
+        }
         if self.kind.is_holder() {
             self.update_holders(dt);
             return;
@@ -1173,14 +1278,10 @@ impl Drill {
             let rng = &mut self.rng;
             let b = &mut self.bots[i];
             b.timer -= dt;
-            let mut params = m;
+            let params = m;
             let (wish, jump) = match self.kind {
                 DrillKind::CounterStrafeClick | DrillKind::MicroFlick | DrillKind::MultiTap => {
                     (DVec2::ZERO, false)
-                }
-                DrillKind::StrafeTrack => {
-                    strafe(b, rng, knob, knob * 2.0, 6.0);
-                    (b.wish, false)
                 }
                 DrillKind::ProjectileLead => {
                     strafe(b, rng, 0.5, 1.2, 5.0);
@@ -1190,47 +1291,9 @@ impl Drill {
                     strafe(b, rng, 0.5, 1.1, 4.0);
                     (b.wish, false)
                 }
-                DrillKind::VerticalTrack => {
-                    params.jump_speed *= knob;
-                    strafe(b, rng, 0.8, 1.6, 5.0);
-                    (b.wish, true)
-                }
                 DrillKind::JumpStrafeDuel => {
                     let flipped = strafe(b, rng, knob, knob * 2.0, 4.0);
                     (b.wish, flipped && rng.random_bool(0.5))
-                }
-                DrillKind::CloseErratic => {
-                    if b.dash_left > 0.0 {
-                        b.dash_left -= dt;
-                        b.mover.pos += b.mover.vel * dt;
-                        let p = flat(b.mover.pos).clamp(ERRATIC_MIN, ERRATIC_MAX);
-                        b.mover.pos.x = p.x;
-                        b.mover.pos.z = p.y;
-                        if b.dash_left <= 0.0 {
-                            b.mover.vel = b.mover.vel.normalize_or_zero() * m.run_speed;
-                            b.dash_ended = true;
-                        }
-                        continue; // dash overrides normal movement
-                    }
-                    b.dash_timer -= dt;
-                    if b.dash_timer <= 0.0 {
-                        b.dash_timer = knob * rng.random_range(0.8..1.2);
-                        b.dash_left = 0.18;
-                        let sx = if rng.random_bool(0.5) { 1.0 } else { -1.0 };
-                        let dir = DVec3::new(sx, 0.0, rng.random_range(-0.3..0.3)).normalize();
-                        b.mover.vel = dir * 14.0;
-                        continue;
-                    }
-                    if b.timer <= 0.0 {
-                        let a = rng.random_range(0.0..std::f64::consts::TAU);
-                        b.wish = DVec2::new(a.cos(), a.sin());
-                        b.timer = rng.random_range(0.3..0.7);
-                    }
-                    let p = flat(b.mover.pos);
-                    if p != p.clamp(ERRATIC_MIN, ERRATIC_MAX) {
-                        b.wish = ((ERRATIC_MIN + ERRATIC_MAX) * 0.5 - p).normalize_or_zero();
-                    }
-                    (b.wish, false)
                 }
                 DrillKind::JiggleDuel => {
                     let x = b.mover.pos.x;
@@ -1365,20 +1428,7 @@ impl Drill {
                 b.timer = self.rng.random_range(0.6..1.8);
                 self.bots.push(b);
             }
-            DrillKind::StrafeTrack => {
-                let b = self.new_bot(DVec3::new(0.0, 0.0, -12.0), f64::INFINITY);
-                self.bots.push(b);
-            }
-            DrillKind::VerticalTrack => {
-                let b = self.new_bot(DVec3::new(0.0, 0.0, -10.0), f64::INFINITY);
-                self.bots.push(b);
-            }
-            DrillKind::CloseErratic => {
-                let x = self.rng.random_range(-2.0..2.0);
-                let mut b = self.new_bot(DVec3::new(x, 0.0, -5.5), f64::INFINITY);
-                b.dash_timer = knob;
-                self.bots.push(b);
-            }
+            k if k.is_ow() => self.spawn_ow(),
             DrillKind::FlickTrack => {
                 let mut yaw = ay + side * self.rng.random_range(10.0..knob.max(12.0));
                 if yaw.abs() > 60.0 {
@@ -1442,8 +1492,6 @@ impl Drill {
         let (ay, ap) = look_angles(input.aim.dir);
         let on = self.raycast(&input.aim).map(|(i, _)| i);
         let style = self.kind.style();
-        let head_r = self.hitbox.head_radius;
-        let head_y = self.hitbox.head_y;
         let overshoot_on = self.kind != DrillKind::MultiTap;
         if self.kind.is_placement() {
             self.grade_placement(dt, input);
@@ -1451,6 +1499,8 @@ impl Drill {
         for i in 0..self.bots.len() {
             let vis = self.visible(&self.bots[i]);
             let head = self.head(&self.bots[i]);
+            let hb = self.hb(&self.bots[i]);
+            let (head_r, head_y) = (hb.head_radius, hb.head_y);
             let b = &mut self.bots[i];
             if !vis {
                 continue;
@@ -1482,7 +1532,7 @@ impl Drill {
             let tracking = style == Style::Track || (style == Style::FlickTrack && b.phase == 1);
             if tracking {
                 self.stats.track_time += dt;
-                if self.kind == DrillKind::VerticalTrack {
+                if self.kind == DrillKind::AerialTrack {
                     let pitch = |y: f64| look_angles(b.shown + DVec3::Y * y - eye).1;
                     let (lo, hi) = (pitch(0.0), pitch(head_y + head_r));
                     let err = (lo - ap).max(ap - hi).max(0.0);
@@ -1523,10 +1573,14 @@ impl Drill {
                 }
             }
         }
+        self.observe_ow(dt, input, on);
     }
 
     fn can_fire(&self) -> bool {
         let since = self.elapsed - self.last_shot + 1e-9;
+        if let Some(w) = self.ow_weapon() {
+            return since >= 1.0 / w.rate.max(1e-3);
+        }
         match self.kind.style() {
             Style::Click => since >= HITSCAN_INTERVAL,
             Style::FlickTrack => {
@@ -1551,6 +1605,9 @@ impl Drill {
     pub fn shoot(&mut self, aim: Ray) -> Option<HitZone> {
         if self.is_finished() || !self.can_fire() {
             return None;
+        }
+        if self.ow_weapon().is_some() {
+            return self.shoot_ow(aim);
         }
         self.last_shot = self.elapsed;
         self.stats.shots += 1;
@@ -1697,7 +1754,7 @@ impl Drill {
     pub fn metrics(&self) -> DrillMetrics {
         let s = &self.stats;
         let style = self.kind.style();
-        let shots = style != Style::Track;
+        let shots = style != Style::Track || self.ow_weapon().is_some();
         let tracks = matches!(style, Style::Track | Style::FlickTrack);
         let ms = |v: &[f64]| mean(v).map(|x| x * 1000.0);
         let per_min = s.points * 60.0 / self.elapsed.max(1.0);
@@ -1711,6 +1768,9 @@ impl Drill {
         );
         let place = |v: f64| (s.place_time > 0.0).then(|| v / s.place_time);
         let placement = |v: Option<f64>| if self.kind.is_placement() { v } else { None };
+        let ow_peek = self.kind.is_ow_peek();
+        let exposed = pct(f64::from(s.exposures_hit), f64::from(s.exposures));
+        let ow_track = self.kind.is_ow() && style == Style::Track;
         let score = match self.kind {
             DrillKind::BaitPunish => kill_pct.unwrap_or(0.0) * (1.0 - fp.unwrap_or(0.0) / 100.0),
             k if k.is_peek() => kill_pct.unwrap_or(0.0),
@@ -1718,9 +1778,10 @@ impl Drill {
             DrillKind::PreAimWalk | DrillKind::ElevationPreAim => {
                 mean(&s.preaim_score).unwrap_or(0.0)
             }
-            DrillKind::StrafeTrack | DrillKind::VerticalTrack | DrillKind::CloseErratic => {
+            DrillKind::ReactiveStrafe | DrillKind::AerialTrack | DrillKind::BlinkReacquire => {
                 tot.unwrap_or(0.0)
             }
+            k if k.is_ow_peek() => exposed.unwrap_or(0.0),
             DrillKind::FlickTrack => {
                 (pct(f64::from(s.flick_hits), f64::from(s.flicks)).unwrap_or(0.0)
                     + tot.unwrap_or(0.0))
@@ -1755,16 +1816,24 @@ impl Drill {
             moving_shots: self.is_valorant().then_some(s.moving_shots),
             first_shot_head_pct: if self.kind.is_peek() {
                 pct(f64::from(s.first_heads), f64::from(s.peeks))
+            } else if ow_peek {
+                pct(f64::from(s.first_heads), f64::from(s.exposures))
             } else {
                 None
             },
             stop_to_shot_ms: only(DrillKind::CounterStrafeClick, ms(&s.stop_to_shot)),
-            preaim_error_deg: placement(mean(&s.preaim_err)),
-            reacquire_ms: only(DrillKind::CloseErratic, ms(&s.reacquire)),
+            preaim_error_deg: placement(mean(&s.preaim_err))
+                .or(only(DrillKind::ScopedDuel, mean(&s.preaim_err))),
+            reacquire_ms: only(DrillKind::BlinkReacquire, ms(&s.reacquire))
+                .or(only(DrillKind::CoverDance, ms(&s.reacquire))),
             vertical_error_deg: only(
-                DrillKind::VerticalTrack,
+                DrillKind::AerialTrack,
                 (s.track_time > 0.0).then(|| s.vert_err / s.track_time),
-            ),
+            )
+            .or(only(
+                DrillKind::HighGround,
+                (s.vis_time > 0.0).then(|| s.vert_err / s.vis_time),
+            )),
             lead_error_deg: only(DrillKind::ProjectileLead, mean(&s.lead_err)),
             moving_accuracy_pct: only(
                 DrillKind::JumpStrafeDuel,
@@ -1778,6 +1847,15 @@ impl Drill {
             floor_pct: placement(place(100.0 * s.floor_time)),
             chest_pct: placement(place(100.0 * s.chest_time)),
             corner_glue_rms_deg: placement(place(s.glue_sq).map(f64::sqrt)),
+            reversal_ms: if ow_track { ms(&s.reversal) } else { None },
+            smoothness_deg_s: if ow_track {
+                (s.smooth_t > 0.0).then(|| (s.smooth_sq / s.smooth_t).sqrt())
+            } else {
+                None
+            },
+            exposure_hit_pct: if ow_peek { exposed } else { None },
+            switch_ms: only(DrillKind::TargetSwitch, ms(&s.switch_t)),
+            weapon: self.ow_weapon().map(|w| w.label.clone()),
         }
     }
 
@@ -1788,7 +1866,9 @@ impl Drill {
         }
         let eye = self.eye();
         let style = self.kind.style();
-        let target = if self.kind == DrillKind::MultiTap {
+        let target = if self.kind.is_ow_peek() {
+            self.ow_target()
+        } else if self.kind == DrillKind::MultiTap {
             self.bots.iter().min_by(|a, b| {
                 let ang = |x: &Bot| self.last_aim.dir.angle_between(self.head(x) - eye);
                 ang(a).total_cmp(&ang(b))
@@ -1801,6 +1881,10 @@ impl Drill {
         let aim_point = target.map(|b| {
             if style == Style::Projectile {
                 self.lead_point(b)
+            } else if self.kind.is_ow_peek() {
+                self.ow_aim_point(b)
+            } else if tracking(b) && self.kind.is_ow() {
+                self.track_point(b)
             } else if tracking(b) {
                 self.body_center(b)
             } else {
@@ -1845,15 +1929,24 @@ impl Drill {
             && self.can_fire()
             && still
             && self.recoil.length() < 0.15
-            && (self.kind != DrillKind::CounterStrafeClick || self.moved_since_spawn);
+            && (self.kind != DrillKind::CounterStrafeClick || self.moved_since_spawn)
+            && (!self.kind.is_ow_peek() || self.raycast(&input.aim).is_some());
         AutoAction { input, shoot }
     }
 
     fn rebuild_targets(&mut self) {
-        let h = self.hitbox;
         self.targets.clear();
         for b in &self.bots {
-            let (hy, bh) = self.heights(b.shown_crouch);
+            let h = self.hb(b);
+            let (hy, bh) = hb_heights(h, b.shown_crouch);
+            let (hp, max_hp) = self.ow_hp(b).unwrap_or((
+                b.hp,
+                if self.kind == DrillKind::JumpStrafeDuel {
+                    3
+                } else {
+                    1
+                },
+            ));
             self.targets.push(TargetState {
                 id: b.id,
                 collider: Collider::Sphere {
@@ -1865,12 +1958,8 @@ impl Drill {
                     height: bh,
                 },
                 hit_flash_secs: b.flash,
-                hp: b.hp,
-                max_hp: if self.kind == DrillKind::JumpStrafeDuel {
-                    3
-                } else {
-                    1
-                },
+                hp,
+                max_hp,
                 ..TargetState::default()
             });
             self.targets.push(TargetState {
@@ -2057,12 +2146,15 @@ mod tests {
     }
 
     #[test]
-    fn strafe_track_bot_moves_and_tracking_scores() {
-        let m = run_autopilot(DrillKind::StrafeTrack, 5, 2);
+    fn reactive_strafe_bot_moves_and_tracking_scores() {
+        let m = run_autopilot(DrillKind::ReactiveStrafe, 5, 2);
         assert!(m.time_on_target_pct.unwrap() > 80.0, "{m:?}");
-        assert!(m.accuracy.is_none() && m.moving_shots.is_none());
+        assert!(
+            m.accuracy.is_some() && m.moving_shots.is_none(),
+            "rifle shots count"
+        );
         // Not holding fire scores nothing.
-        let k = DrillKind::StrafeTrack;
+        let k = DrillKind::ReactiveStrafe;
         let mut d = Drill::new(k, profile(k), 1, 2, 10.0);
         let mut xs = Vec::new();
         while !d.is_finished() {
@@ -2096,8 +2188,9 @@ mod tests {
                     let yaw = v.x.atan2(-v.z).to_degrees();
                     let dist = flat(v).length();
                     assert!(yaw.abs() <= 70.0, "{} yaw {yaw}", kind.slug());
-                    assert!((2.0..=30.0).contains(&dist), "{} dist {dist}", kind.slug());
-                    assert!(b.mover.pos.y >= 0.0 && b.mover.pos.y < 4.0);
+                    // Long-range duels reach 50 m; flyers and ledges sit up to ~8 m high.
+                    assert!((2.0..=55.0).contains(&dist), "{} dist {dist}", kind.slug());
+                    assert!((0.0..9.0).contains(&b.mover.pos.y), "{} y", kind.slug());
                     seen += usize::from(d.visible(b));
                 }
             }
@@ -2117,16 +2210,16 @@ mod tests {
 
     #[test]
     fn plan_metrics_for_vertical_lead_and_moving_duel() {
-        let m = run_autopilot(DrillKind::VerticalTrack, 5, 4);
+        let m = run_autopilot(DrillKind::AerialTrack, 5, 4);
         assert!(m.vertical_error_deg.unwrap() < 0.5, "{m:?}");
         // Aiming flat at the horizon misses the jumping bot vertically.
-        let k = DrillKind::VerticalTrack;
+        let k = DrillKind::AerialTrack;
         let mut d = Drill::new(k, profile(k), 5, 4, 10.0);
         while !d.is_finished() {
             let mut a = d.autopilot();
             a.input.aim = Ray::new(
                 d.eye(),
-                DVec3::new(a.input.aim.dir.x, 0.3, a.input.aim.dir.z),
+                DVec3::new(a.input.aim.dir.x, -0.3, a.input.aim.dir.z),
             );
             d.tick(1.0 / 60.0, &a.input);
         }

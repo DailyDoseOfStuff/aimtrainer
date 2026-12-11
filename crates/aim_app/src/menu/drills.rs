@@ -15,7 +15,7 @@ pub fn game_idx(game: Game) -> usize {
 }
 
 /// Live numbers the app copies in every frame while a drill runs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DrillHud {
     pub kind: DrillKind,
     pub level: u8,
@@ -26,6 +26,9 @@ pub struct DrillHud {
     pub shots: u32,
     pub speed: f64,
     pub recoil_deg: f64,
+    /// Overwatch hitscan drills: weapon label and charge 0..=1 (charge weapons).
+    pub weapon: Option<String>,
+    pub charge: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,16 @@ impl DrillUi {
 
     pub fn profile(&self, game: Game) -> &GameProfile {
         &self.profiles[game_idx(game)]
+    }
+
+    /// Picks the Overwatch hitscan weapon (`None` = each drill's default) and saves it.
+    pub fn set_weapon(&mut self, game: Game, weapon: Option<String>) {
+        let p = &mut self.profiles[game_idx(game)];
+        if p.weapon == weapon {
+            return;
+        }
+        p.weapon = weapon;
+        self.save_profiles();
     }
 
     pub fn history(&self, game: Game) -> &DrillHistory {
@@ -269,6 +282,33 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
             d.ui_state.settings_section = SettingsSection::Profiles;
         }
     });
+    let p = d.ui_state.drill.profile(game);
+    let choices = weapon_choices(p);
+    if !choices.is_empty() {
+        let current = p.weapon.clone();
+        let label = |w: &Option<String>| {
+            choices
+                .iter()
+                .find(|(k, _)| k == w)
+                .map_or("Drill default".to_string(), |(_, l)| l.clone())
+        };
+        let mut pick = current.clone();
+        ui.horizontal(|ui| {
+            ui.label(theme::body_sm("Hitscan weapon").color(theme::ON_SURFACE_VARIANT));
+            egui::ComboBox::from_id_salt("ow_weapon")
+                .selected_text(label(&current))
+                .show_ui(ui, |ui| {
+                    for (k, l) in &choices {
+                        ui.selectable_value(&mut pick, k.clone(), l);
+                    }
+                })
+                .response
+                .on_hover_text("Used by the hitscan drills; Drill default picks one per drill");
+        });
+        if pick != current {
+            d.ui_state.drill.set_weapon(game, pick);
+        }
+    }
     ui.label(
         theme::body_sm("Pick a skill, press Start. Three runs over target moves you up a level.")
             .color(theme::ON_SURFACE_VARIANT),
@@ -423,6 +463,32 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
     });
 }
 
+/// Weapon picker entries: `(None, "Drill default")` then each profile weapon; empty when
+/// the game has no hitscan weapons.
+pub fn weapon_choices(p: &GameProfile) -> Vec<(Option<String>, String)> {
+    let Some(ow) = p.ow_params() else {
+        return Vec::new();
+    };
+    if ow.weapons.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once((None, "Drill default".to_string()))
+        .chain(
+            ow.weapons
+                .iter()
+                .map(|w| (Some(w.name.clone()), w.label.clone())),
+        )
+        .collect()
+}
+
+fn weapon_hud(h: &DrillHud) -> String {
+    match (&h.weapon, h.charge) {
+        (Some(w), Some(c)) => format!("  ·  {w} {:.0}%", c * 100.0),
+        (Some(w), None) => format!("  ·  {w}"),
+        _ => String::new(),
+    }
+}
+
 pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>, minimal: bool) {
     egui::Area::new(egui::Id::unique("drill_hud"))
         .interactable(false)
@@ -447,7 +513,7 @@ pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>,
                         if h.kind == DrillKind::MultiTap {
                             format!("  ·  Recoil {:.1}°", h.recoil_deg)
                         } else {
-                            String::new()
+                            weapon_hud(h)
                         },
                     );
                     ui.label(
@@ -529,6 +595,39 @@ pub fn draw_drill_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weapon_choices_list_ow_weapons_only() {
+        let ow = weapon_choices(&GameProfile::default_for(Game::Overwatch));
+        assert_eq!(ow[0], (None, "Drill default".to_string()));
+        assert!(ow.len() >= 2, "{ow:?}");
+        assert!(ow.iter().any(|(k, _)| k.as_deref() == Some("scoped")));
+        assert!(weapon_choices(&GameProfile::default_for(Game::Valorant)).is_empty());
+    }
+
+    #[test]
+    fn set_weapon_updates_the_profile() {
+        let mut dui = DrillUi::load(None);
+        dui.set_weapon(Game::Overwatch, Some("revolver".into()));
+        assert_eq!(
+            dui.profile(Game::Overwatch).weapon.as_deref(),
+            Some("revolver")
+        );
+        let h = DrillHud {
+            kind: DrillKind::ReactiveStrafe,
+            level: 1,
+            time_left: 1.0,
+            duration: 30.0,
+            score: 0.0,
+            hits: 0,
+            shots: 0,
+            speed: 0.0,
+            recoil_deg: 0.0,
+            weapon: Some("Charge rail".into()),
+            charge: Some(0.5),
+        };
+        assert!(weapon_hud(&h).contains("Charge rail 50%"));
+    }
 
     #[test]
     fn grid_columns_follow_width() {

@@ -70,3 +70,38 @@ Eyeball on Windows:
 6. Settings: side list on the left, one section on the right, footer always visible under it; narrow window switches to chips on top.
 7. Settings > Crosshair button opens the crosshair page; from pause it shows a note instead.
 8. Results panel after a drill: only relevant metrics listed.
+
+## Round 3c: Overwatch hitscan plan, modes 1-7 (Dec 11, cloud)
+
+Built from the Overwatch 2 hitscan research plan. Every plan number (hero-class speeds and hitboxes, ranges, ledge heights, weapon rate/damage/crit/spread, peek timings, bot accel) lives in `profiles/overwatch.json` as `ow` data, marked unverified placeholders. Code holds only arena layout and knob scaling. No hero, ability, map or game asset names: archetypes are flanker, agile, flyer, slender, speedster, slider; weapons auto_rifle, smg, revolver, scoped, railgun.
+
+- profile.rs: `Ability` (blink, air_jumps, flight, wall_ride, slide), `MoveArchetype` (speed, own hitbox, strafe leg range, crouch share, ability), `FireMode` (auto, semi, charge), `HitscanWeapon`, `OwParams` (bot_accel, archetypes, weapons, drill_weapons, bot_hp, brawl_bots, close/mid/long range, ledge_height, peeks) with validation. `GameProfile.weapon` = chosen weapon (None = per-drill default).
+- New `drills/overwatch.rs`:
+  - Zero-inertia strafing: bots use `bot_accel` (500 m/s^2 placeholder), so reversals hit full speed in about 2 ticks. Crouch spam by `crouch_share`.
+  - Abilities: blink (side or through the player, lands in front), air jumps, figure-8 flight with bursts, wall-ride arcs, slide (lowers head) then jump.
+  - Per-bot hitbox from the archetype in head/body/visibility/raycast/targets.
+  - Weapons: auto fire while LMB held at the data rate (cadence kept across frames), semi rate-gated, charge builds only while on target (min 25% damage), spread cone, crit = head x crit_mult, real HP for kill drills.
+  - Cover dance: wall corner peeks solved with `peek::Sightline` (exposure widths from `peeks` data) plus a bot weaving round a pillar.
+  - High ground: ledge platform; head-glitch setback from y > k*d so only the head clears the lip; some bots drop down instead.
+- Drills (Overwatch list is now 10):
+  - Superseded and replaced: strafe_track -> reactive_strafe (mode 1), vertical_track -> aerial_track (mode 3), close_erratic -> blink_reacquire (mode 4). Old history entries for those slugs stay in the file but no longer show.
+  - New: cover_dance (mode 2), high_ground (mode 5), target_switch (mode 6, brawl 3-4 bots), scoped_duel (mode 7, scoped weapon, ADS zooms to its FOV).
+  - Kept: flick_track, jump_strafe_duel, projectile_lead.
+  - Categories: Tracking (reactive_strafe, aerial_track); Reacquire & switch (blink_reacquire, flick_track, target_switch, jump_strafe_duel); Peeks & high ground (cover_dance, high_ground, scoped_duel); Projectiles.
+- Telemetry (results rows): reversal reaction ms (reversal to crosshair following), tracking smoothness deg/s (RMS of crosshair minus target angular velocity, 20 ms low-pass, skips 150 ms after reversals and flicks onto new targets), exposures punished %, first-shot head % per exposure, reacquire ms (blinks, cover dance), switch time ms (brawl), vertical/pitch error (aerial, high ground), pre-aim error (scoped duel), weapon used. Crit % = Head %.
+- App: Overwatch drills page has a Hitscan weapon picker (Drill default + 5 weapons), saved to the profile. HUD shows weapon (and charge %). Scoped weapon sets ADS zoom FOV. `--drill` help and README slug lists updated.
+- Fix during build: smoothness first read 36-53 deg/s for perfect play; causes were fixed-step aliasing (now target rate over simulated time) and the snap to a respawned bot leaking through the filter (now reset on flicks). Ideal now ~18, shaky aim ~36.
+
+Cuts: 62.5 Hz server snapshot toggle (plan's netcode sim); bots never shoot back in OW drills; hit sounds for auto fire not wired (app plays them on click only); per-weapon history (history is per drill, mixed weapons share it).
+
+Tests: aim_core 127 pass (13 new in overwatch.rs: weapon choice, zero-inertia reversal under 30 ms, archetype hitbox, reversal + smoothness discrimination, auto-fire rate, blink reacquire, flight height, cover dance exposures, corner peek width, ledge head-glitch geometry, brawl respawn/switch, charge only on target, slide head). aim_app 67 pass (weapon picker list, set_weapon, HUD line). aim_core clippy clean; workspace clippy = same 15 Windows-only pre-existing errors.
+
+Windows play test:
+1. Overwatch drills page shows 4 categories and the Hitscan weapon picker; the choice survives a restart.
+2. Reactive strafe: bot snaps direction instantly; holding LMB auto-fires at a steady rate.
+3. Aerial tracking: flyer loops 5-8 m up; air-jumper and wall-rider show up across runs.
+4. Blink reacquire: blinks stay on screen; Reacquire ms shown after.
+5. Cover dance and scoped duel: corner peeks only show a sliver on pokes; pillar bot weaves in and out.
+6. High ground: on glitch peeks only the head clears the ledge.
+7. Scoped duel: right mouse zooms to the scoped FOV.
+8. Brawl: health bars drop; killed bots respawn.

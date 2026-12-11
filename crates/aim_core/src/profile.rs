@@ -122,6 +122,118 @@ impl PeekParams {
     }
 }
 
+/// Special movement of an Overwatch target archetype. Numbers are placeholders.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ability {
+    None,
+    /// Instant horizontal teleport of `dist` m, every `every` s (min..max).
+    Blink {
+        dist: f64,
+        every: [f64; 2],
+    },
+    /// Extra mid-air jumps (with a new strafe direction each).
+    AirJumps {
+        count: u8,
+        speed: f64,
+    },
+    /// 3D figure-8 flight at `speed` m/s (min..max) around `height` m, with velocity bursts.
+    Flight {
+        speed: [f64; 2],
+        height: f64,
+        burst: f64,
+    },
+    /// Curved wall-ride arcs: horizontal `speed`, vertical wave of `rise` m.
+    WallRide {
+        speed: f64,
+        rise: f64,
+    },
+    /// Low fast slide: `speed` m/s for `time` s, head centre at `head_y` m, then a jump.
+    Slide {
+        speed: f64,
+        time: f64,
+        head_y: f64,
+    },
+}
+
+/// One Overwatch target archetype (generic name, our own placeholder numbers).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoveArchetype {
+    pub name: String,
+    pub speed: f64,
+    pub hitbox: Hitbox,
+    /// AD-strafe leg length, min..max (s).
+    pub strafe: [f64; 2],
+    /// Chance a strafe leg is crouched (0..=1).
+    #[serde(default)]
+    pub crouch_share: f64,
+    pub ability: Ability,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FireMode {
+    /// Fires at `rate` while the trigger is held.
+    Auto,
+    /// One shot per click, at most `rate` per second.
+    Semi,
+    /// Builds charge while on target (`charge_time` s to full), released by a click.
+    Charge,
+}
+
+/// Generic hitscan weapon profile (zero travel time). Placeholder numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitscanWeapon {
+    pub name: String,
+    pub label: String,
+    pub fire: FireMode,
+    /// Shots per second.
+    pub rate: f64,
+    pub damage: f64,
+    /// Head damage multiplier.
+    pub crit_mult: f64,
+    /// Random cone half-angle per shot (deg).
+    #[serde(default)]
+    pub spread_deg: f64,
+    /// Scoped FOV (deg) used when aiming down sights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_fov: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_time: Option<f64>,
+}
+
+/// Overwatch hitscan drill data. Every number is an unverified placeholder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwParams {
+    /// Bot ground acceleration: high = near-instant strafe reversal (m/s^2).
+    pub bot_accel: f64,
+    pub archetypes: Vec<MoveArchetype>,
+    pub weapons: Vec<HitscanWeapon>,
+    /// Drill slug -> default weapon name.
+    pub drill_weapons: BTreeMap<String, String>,
+    /// Bot health range for the brawl (min..max).
+    pub bot_hp: [f64; 2],
+    /// Bots at once in the brawl (min..max).
+    pub brawl_bots: [u8; 2],
+    /// Engagement distances (min..max, m).
+    pub close_range: [f64; 2],
+    pub mid_range: [f64; 2],
+    pub long_range: [f64; 2],
+    /// High-ground ledge height (min..max, m).
+    pub ledge_height: [f64; 2],
+    /// Corner peek styles for the cover-dance and scoped duel.
+    pub peeks: Vec<PeekStyle>,
+}
+
+impl OwParams {
+    pub fn archetype(&self, name: &str) -> Option<usize> {
+        self.archetypes.iter().position(|a| a.name == name)
+    }
+    pub fn weapon(&self, name: &str) -> Option<&HitscanWeapon> {
+        self.weapons.iter().find(|w| w.name == name)
+    }
+}
+
 /// Valorant-style penalty: faster than `still_speed` (m/s) = shot gets random spread.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MovingPenalty {
@@ -167,6 +279,12 @@ pub struct GameProfile {
     /// Peek drill bot styles; `None` = use the built-in default for the game.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peek: Option<PeekParams>,
+    /// Overwatch archetypes, weapons and arena ranges; `None` = built-in default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ow: Option<OwParams>,
+    /// Chosen hitscan weapon for Overwatch drills; `None` = each drill's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<String>,
 }
 
 fn pos(name: &str, v: f64) -> Result<(), String> {
@@ -175,6 +293,113 @@ fn pos(name: &str, v: f64) -> Result<(), String> {
     } else {
         Err(format!("{name} must be finite and > 0 (got {v})"))
     }
+}
+
+fn range_ok(name: &str, r: [f64; 2]) -> Result<(), String> {
+    if r[0].is_finite() && r[0] > 0.0 && r[1] >= r[0] {
+        Ok(())
+    } else {
+        Err(format!("{name} needs 0 < min <= max (got {r:?})"))
+    }
+}
+
+fn validate_ow(o: &OwParams) -> Result<(), String> {
+    pos("bot_accel", o.bot_accel)?;
+    if o.archetypes.is_empty() || o.weapons.is_empty() {
+        return Err("ow needs archetypes and weapons".into());
+    }
+    for a in &o.archetypes {
+        pos(&format!("{}.speed", a.name), a.speed)?;
+        range_ok(&format!("{}.strafe", a.name), a.strafe)?;
+        let h = a.hitbox;
+        for (n, v) in [
+            ("head_radius", h.head_radius),
+            ("head_y", h.head_y),
+            ("body_radius", h.body_radius),
+            ("body_height", h.body_height),
+        ] {
+            pos(&format!("{}.{n}", a.name), v)?;
+        }
+        if h.body_height <= 2.0 * h.body_radius {
+            return Err(format!("{}.body_height must exceed 2*body_radius", a.name));
+        }
+        if !(0.0..=1.0).contains(&a.crouch_share) {
+            return Err(format!("{}.crouch_share must be 0..=1", a.name));
+        }
+        match a.ability {
+            Ability::None => {}
+            Ability::Blink { dist, every } => {
+                pos("blink.dist", dist)?;
+                range_ok("blink.every", every)?;
+            }
+            Ability::AirJumps { speed, .. } => pos("air_jumps.speed", speed)?,
+            Ability::Flight {
+                speed,
+                height,
+                burst,
+            } => {
+                range_ok("flight.speed", speed)?;
+                pos("flight.height", height)?;
+                pos("flight.burst", burst)?;
+            }
+            Ability::WallRide { speed, rise } => {
+                pos("wall_ride.speed", speed)?;
+                pos("wall_ride.rise", rise)?;
+            }
+            Ability::Slide {
+                speed,
+                time,
+                head_y,
+            } => {
+                pos("slide.speed", speed)?;
+                pos("slide.time", time)?;
+                pos("slide.head_y", head_y)?;
+            }
+        }
+    }
+    for w in &o.weapons {
+        pos(&format!("{}.rate", w.name), w.rate)?;
+        pos(&format!("{}.damage", w.name), w.damage)?;
+        pos(&format!("{}.crit_mult", w.name), w.crit_mult)?;
+        if !(w.spread_deg.is_finite() && w.spread_deg >= 0.0) {
+            return Err(format!("{}.spread_deg must be >= 0", w.name));
+        }
+        if let Some(z) = w.zoom_fov
+            && !(z > 0.0 && z < 180.0)
+        {
+            return Err(format!("{}.zoom_fov must be 0..180", w.name));
+        }
+        if w.fire == FireMode::Charge {
+            pos(
+                &format!("{}.charge_time", w.name),
+                w.charge_time.unwrap_or(0.0),
+            )?;
+        }
+    }
+    for (slug, w) in &o.drill_weapons {
+        if o.weapon(w).is_none() {
+            return Err(format!("drill_weapons.{slug}: unknown weapon '{w}'"));
+        }
+    }
+    range_ok("bot_hp", o.bot_hp)?;
+    if o.brawl_bots[0] == 0 || o.brawl_bots[1] < o.brawl_bots[0] {
+        return Err("brawl_bots needs 1 <= min <= max".into());
+    }
+    range_ok("close_range", o.close_range)?;
+    range_ok("mid_range", o.mid_range)?;
+    range_ok("long_range", o.long_range)?;
+    range_ok("ledge_height", o.ledge_height)?;
+    if o.peeks.is_empty() {
+        return Err("ow.peeks is empty".into());
+    }
+    for st in &o.peeks {
+        range_ok(&format!("{}.exposure", st.name), st.exposure)?;
+        if !(st.hold[0] >= 0.0 && st.hold[1] >= st.hold[0]) {
+            return Err(format!("{}.hold needs 0 <= min <= max", st.name));
+        }
+        pos(&format!("{}.speed", st.name), st.speed)?;
+    }
+    Ok(())
 }
 
 impl GameProfile {
@@ -267,6 +492,14 @@ impl GameProfile {
                 }
             }
         }
+        if let Some(o) = &self.ow {
+            validate_ow(o)?;
+            if let Some(w) = &self.weapon
+                && o.weapon(w).is_none()
+            {
+                return Err(format!("weapon '{w}' is not in ow.weapons"));
+            }
+        }
         Ok(())
     }
 
@@ -276,6 +509,11 @@ impl GameProfile {
         self.peek
             .clone()
             .or_else(|| Self::default_for(self.game).peek)
+    }
+
+    /// Overwatch drill data from this profile, else the built-in default (Overwatch only).
+    pub fn ow_params(&self) -> Option<OwParams> {
+        self.ow.clone().or_else(|| Self::default_for(self.game).ow)
     }
 
     /// Hitbox of the selected hero class (validated to exist).

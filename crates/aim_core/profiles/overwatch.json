@@ -1,6 +1,6 @@
 {
   "game": "overwatch",
-  "_note": "Our own placeholder numbers (no game data). Base speed 5.5 m/s from spec; jump, air control, hitboxes and projectile speed are PLACEHOLDERS: replace with your own measurements.",
+  "_note": "Our own placeholder numbers (no game data): speeds, hitboxes, archetypes, weapons, ranges and peek timings are PLACEHOLDERS from a research plan, unverified. Replace with your own measurements.",
   "sens": 4.1,
   "dpi": 1000.0,
   "fov_h": 103.0,
@@ -8,17 +8,301 @@
   "zoom_fov_deg": 51.0,
   "movement": {
     "run_speed": 5.5,
-    "accel": 60.0,
-    "stop_time": 0.1,
+    "accel": 500.0,
+    "stop_time": 0.03,
     "jump_speed": 5.0,
     "gravity": 17.5,
     "air_control": 0.4
   },
   "hero_class": "damage",
   "hitboxes": {
-    "tank": { "head_radius": 0.22, "head_y": 2.05, "body_radius": 0.55, "body_height": 1.9 },
-    "damage": { "head_radius": 0.16, "head_y": 1.65, "body_radius": 0.35, "body_height": 1.5 },
-    "support": { "head_radius": 0.16, "head_y": 1.65, "body_radius": 0.32, "body_height": 1.5 }
+    "tank": {
+      "head_radius": 0.22,
+      "head_y": 2.05,
+      "body_radius": 0.55,
+      "body_height": 1.9
+    },
+    "damage": {
+      "head_radius": 0.16,
+      "head_y": 1.65,
+      "body_radius": 0.35,
+      "body_height": 1.5
+    },
+    "support": {
+      "head_radius": 0.16,
+      "head_y": 1.65,
+      "body_radius": 0.32,
+      "body_height": 1.5
+    }
   },
-  "projectile_speed": 40.0
+  "projectile_speed": 40.0,
+  "tick_hz": 128.0,
+  "ow": {
+    "bot_accel": 500.0,
+    "archetypes": [
+      {
+        "name": "flanker",
+        "speed": 6.0,
+        "hitbox": {
+          "head_radius": 0.14,
+          "head_y": 1.45,
+          "body_radius": 0.28,
+          "body_height": 1.35,
+          "crouch_head_y": 1.0
+        },
+        "strafe": [
+          0.12,
+          0.35
+        ],
+        "crouch_share": 0.1,
+        "ability": {
+          "kind": "blink",
+          "dist": 7.5,
+          "every": [
+            1.6,
+            3.0
+          ]
+        }
+      },
+      {
+        "name": "agile",
+        "speed": 6.0,
+        "hitbox": {
+          "head_radius": 0.15,
+          "head_y": 1.5,
+          "body_radius": 0.3,
+          "body_height": 1.4,
+          "crouch_head_y": 1.05
+        },
+        "strafe": [
+          0.15,
+          0.4
+        ],
+        "crouch_share": 0.0,
+        "ability": {
+          "kind": "air_jumps",
+          "count": 1,
+          "speed": 5.5
+        }
+      },
+      {
+        "name": "flyer",
+        "speed": 5.5,
+        "hitbox": {
+          "head_radius": 0.16,
+          "head_y": 1.65,
+          "body_radius": 0.33,
+          "body_height": 1.5
+        },
+        "strafe": [
+          0.6,
+          1.2
+        ],
+        "crouch_share": 0.0,
+        "ability": {
+          "kind": "flight",
+          "speed": [
+            5.5,
+            8.5
+          ],
+          "height": 6.0,
+          "burst": 2.0
+        }
+      },
+      {
+        "name": "slender",
+        "speed": 5.5,
+        "hitbox": {
+          "head_radius": 0.14,
+          "head_y": 1.6,
+          "body_radius": 0.26,
+          "body_height": 1.45,
+          "crouch_head_y": 1.15
+        },
+        "strafe": [
+          0.12,
+          0.45
+        ],
+        "crouch_share": 0.35,
+        "ability": {
+          "kind": "none"
+        }
+      },
+      {
+        "name": "speedster",
+        "speed": 7.1,
+        "hitbox": {
+          "head_radius": 0.15,
+          "head_y": 1.55,
+          "body_radius": 0.3,
+          "body_height": 1.45
+        },
+        "strafe": [
+          0.4,
+          0.9
+        ],
+        "crouch_share": 0.0,
+        "ability": {
+          "kind": "wall_ride",
+          "speed": 8.5,
+          "rise": 1.5
+        }
+      },
+      {
+        "name": "slider",
+        "speed": 5.5,
+        "hitbox": {
+          "head_radius": 0.16,
+          "head_y": 1.65,
+          "body_radius": 0.34,
+          "body_height": 1.5,
+          "crouch_head_y": 1.2
+        },
+        "strafe": [
+          0.2,
+          0.5
+        ],
+        "crouch_share": 0.1,
+        "ability": {
+          "kind": "slide",
+          "speed": 9.0,
+          "time": 0.6,
+          "head_y": 1.1
+        }
+      }
+    ],
+    "weapons": [
+      {
+        "name": "auto_rifle",
+        "label": "Auto rifle",
+        "fire": "auto",
+        "rate": 9.0,
+        "damage": 19.0,
+        "crit_mult": 2.0,
+        "spread_deg": 0.3
+      },
+      {
+        "name": "smg",
+        "label": "Close-range SMG",
+        "fire": "auto",
+        "rate": 40.0,
+        "damage": 6.0,
+        "crit_mult": 2.0,
+        "spread_deg": 1.0
+      },
+      {
+        "name": "revolver",
+        "label": "Semi-auto revolver",
+        "fire": "semi",
+        "rate": 2.0,
+        "damage": 70.0,
+        "crit_mult": 2.0,
+        "spread_deg": 0.0
+      },
+      {
+        "name": "scoped",
+        "label": "Scoped rifle",
+        "fire": "semi",
+        "rate": 1.0,
+        "damage": 120.0,
+        "crit_mult": 2.5,
+        "spread_deg": 0.0,
+        "zoom_fov": 51.0
+      },
+      {
+        "name": "railgun",
+        "label": "Charge rail",
+        "fire": "charge",
+        "rate": 1.0,
+        "damage": 130.0,
+        "crit_mult": 1.5,
+        "spread_deg": 0.0,
+        "charge_time": 1.0
+      }
+    ],
+    "drill_weapons": {
+      "reactive_strafe": "auto_rifle",
+      "aerial_track": "auto_rifle",
+      "blink_reacquire": "smg",
+      "cover_dance": "revolver",
+      "high_ground": "revolver",
+      "target_switch": "auto_rifle",
+      "scoped_duel": "scoped"
+    },
+    "bot_hp": [
+      225.0,
+      250.0
+    ],
+    "brawl_bots": [
+      3,
+      4
+    ],
+    "close_range": [
+      6.0,
+      14.0
+    ],
+    "mid_range": [
+      15.0,
+      35.0
+    ],
+    "long_range": [
+      35.0,
+      50.0
+    ],
+    "ledge_height": [
+      3.5,
+      5.0
+    ],
+    "peeks": [
+      {
+        "name": "poke",
+        "exposure": [
+          0.25,
+          0.45
+        ],
+        "hold": [
+          0.1,
+          0.18
+        ],
+        "speed": 5.5
+      },
+      {
+        "name": "wide_swing",
+        "exposure": [
+          1.5,
+          3.0
+        ],
+        "hold": [
+          0.4,
+          0.8
+        ],
+        "speed": 8.0
+      },
+      {
+        "name": "jump_peek",
+        "exposure": [
+          0.6,
+          1.0
+        ],
+        "hold": [
+          0.3,
+          0.5
+        ],
+        "speed": 5.5
+      },
+      {
+        "name": "crouch_peek",
+        "exposure": [
+          0.4,
+          0.7
+        ],
+        "hold": [
+          0.3,
+          0.6
+        ],
+        "speed": 5.5,
+        "crouch": true
+      }
+    ]
+  }
 }

@@ -808,6 +808,10 @@ impl AimApp {
         };
         self.sens_cfg = profile.to_sensitivity_config();
         let drill = Drill::new(kind, profile, level, seed, self.scenario_cfg.duration_secs);
+        if let Some(fov) = drill.scope_fov() {
+            // Scoped weapon: aim-down-sights zooms to the weapon's FOV.
+            self.sens_cfg.ads.zoom_fov_deg = fov;
+        }
         self.world_brushes = drill.cover_meshes();
         self.drill = Some(drill);
         self.randomizer.set_config(self.sens_cfg.randomizer);
@@ -881,6 +885,8 @@ impl AimApp {
                 shots: m.shots,
                 speed: d.player_speed(),
                 recoil_deg: d.recoil_offset_deg().length(),
+                weapon: d.weapon_label().map(str::to_string),
+                charge: d.weapon_charge(),
             }
         });
     }
