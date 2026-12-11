@@ -138,6 +138,7 @@ Open findings, not fixed:
 - OW peek bots keep `visible_since` across exposures, so the autopilot (scripted runs only) skips its 0.2 s reaction on later exposures.
 - Fun pack (not edited, another session owns it): `weapon.rs` keeps adding outstanding pitch when `apply_view_kick` clamps at the pitch limit, so recovery can pull the view below the spray start near straight up (edge case, not seen in play). `scenario.rs:4757` re-rolls the Glider cruise speed every tick rather than per leg (speed noise; may be intended). An unknown `weapon` value in user prefs fails the whole prefs parse (serde enum), resetting all prefs to defaults; the same holds for the other enum fields. No crash or panic found in the new scenarios, recoil or skin code.
 - Not checked: hand play on Windows; GPU tests.
+- Parent recheck after merging the recoil-practice commit (27939ca): aim_core 151 pass, aim_app 77 pass (raw_input test skipped), aim_core clippy clean, workspace clippy same 15 Windows-only errors, fmt clean. RUNLOG conflict resolved by keeping both sections.
 
 ## Recoil practice scenarios (Dec 11, cloud, branch feat/spray-control)
 - Spray Control (1 sphere r 0.40 at 12 m, slow Strafer, 14 HP, 10/hit, 150/kill, -15/miss) and Hand Cannon (3 spheres r 0.24, Area spawner, 100/kill, -30/miss). `ScenarioKind::forced_weapon()` gives TacticalRifle / Revolver; the app plays them with that profile and keeps the saved Recoil pick for everything else (prefs save `ui_state.weapon`, not the forced one). ALL = 40.
