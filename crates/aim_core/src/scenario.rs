@@ -14,7 +14,7 @@ use glam::DVec3;
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::str::FromStr;
 
@@ -131,6 +131,10 @@ pub enum ScenarioKind {
     ReflexFlick,
     Decisionshot,
     Audiospatial,
+    Skyglider,
+    ChaosTrack,
+    PinpointChain,
+    CloseOrbit,
 }
 
 impl ScenarioKind {
@@ -158,7 +162,7 @@ impl ScenarioKind {
         Self::Blinkshot,
     ];
 
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 38] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -193,6 +197,18 @@ impl ScenarioKind {
         Self::ReflexFlick,
         Self::Decisionshot,
         Self::Audiospatial,
+        Self::Skyglider,
+        Self::ChaosTrack,
+        Self::PinpointChain,
+        Self::CloseOrbit,
+    ];
+
+    /// Fun pack scenarios added Dec 2026 (our own designs, generic names).
+    pub const FUN_PACK: [Self; 4] = [
+        Self::Skyglider,
+        Self::ChaosTrack,
+        Self::PinpointChain,
+        Self::CloseOrbit,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -231,6 +247,10 @@ impl ScenarioKind {
             Self::ReflexFlick => "reflex_flick",
             Self::Decisionshot => "decisionshot",
             Self::Audiospatial => "audiospatial",
+            Self::Skyglider => "skyglider",
+            Self::ChaosTrack => "chaos_track",
+            Self::PinpointChain => "pinpoint_chain",
+            Self::CloseOrbit => "close_orbit",
         }
     }
 
@@ -253,7 +273,8 @@ impl ScenarioKind {
             | Self::Cs2AngleHold
             | Self::ReflexFlick
             | Self::Decisionshot
-            | Self::Audiospatial => ScenarioCategory::Flick,
+            | Self::Audiospatial
+            | Self::PinpointChain => ScenarioCategory::Flick,
             Self::Tracking
             | Self::Controlstrafes
             | Self::SmoothPill
@@ -263,7 +284,10 @@ impl ScenarioKind {
             | Self::Centering
             | Self::CloseFastStrafes
             | Self::AirAether
-            | Self::GroundPlaza => ScenarioCategory::Track,
+            | Self::GroundPlaza
+            | Self::Skyglider
+            | Self::ChaosTrack
+            | Self::CloseOrbit => ScenarioCategory::Track,
             Self::Multiclick
             | Self::TargetSwitch
             | Self::Switchtrack
@@ -309,6 +333,10 @@ impl ScenarioKind {
             Self::ReflexFlick => "Reflex Flick",
             Self::Decisionshot => "Decisionshot",
             Self::Audiospatial => "Audiospatial",
+            Self::Skyglider => "Skyglider",
+            Self::ChaosTrack => "Chaos Track",
+            Self::PinpointChain => "Pinpoint Chain",
+            Self::CloseOrbit => "Close Orbit",
         }
     }
 
@@ -350,6 +378,10 @@ impl ScenarioKind {
                 "Cue color followed by 2 choice orbs; match kills, wrong penalizes"
             }
             Self::Audiospatial => "360-degree ring target spawns with spatial audio cues",
+            Self::Skyglider => "Floaty airborne flier that glides, hovers and bursts upward",
+            Self::ChaosTrack => "Erratic tracking: snap direction changes and surprise dashes",
+            Self::PinpointChain => "Tiny targets that each spawn a hair away from the last",
+            Self::CloseOrbit => "Close-range orbiter that speeds up, reverses and bobs",
         }
     }
 
@@ -492,11 +524,51 @@ impl ScenarioKind {
                 "360-degree spatial sound localization & blind-angle flick turns",
                 "Locate audio azimuth · Fast 180 turn",
             ),
+            Self::Skyglider => (
+                "Reading a floaty airborne flier: slow glides, hovers and sudden upward bursts",
+                "Stay on it through the burst",
+            ),
+            Self::ChaosTrack => (
+                "Pure reactive tracking against snap direction changes and surprise dashes",
+                "React, don't predict",
+            ),
+            Self::PinpointChain => (
+                "Micro-adjustment chaining on tiny targets placed a hair from the last kill",
+                "Small, calm corrections",
+            ),
+            Self::CloseOrbit => (
+                "High angular-speed close-range tracking with reversals and height changes",
+                "Match its turn speed",
+            ),
         }
     }
 
     pub fn arena_depth(self) -> ArenaDepthConfig {
         match self {
+            Self::Skyglider => ArenaDepthConfig {
+                arena_bounds_min: [-12.0, 0.0, -22.0],
+                arena_bounds_max: [12.0, 12.0, 6.0],
+                nominal_distance_m: 13.0,
+                depth_range_m: [-18.0, -9.0],
+            },
+            Self::ChaosTrack => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -16.0],
+                arena_bounds_max: [10.0, 8.0, 6.0],
+                nominal_distance_m: 11.0,
+                depth_range_m: [-13.0, -9.0],
+            },
+            Self::PinpointChain => ArenaDepthConfig {
+                arena_bounds_min: [-8.0, 0.0, -17.0],
+                arena_bounds_max: [8.0, 7.0, 6.0],
+                nominal_distance_m: 14.0,
+                depth_range_m: [-14.0, -14.0],
+            },
+            Self::CloseOrbit => ArenaDepthConfig {
+                arena_bounds_min: [-10.0, 0.0, -10.0],
+                arena_bounds_max: [10.0, 7.0, 6.0],
+                nominal_distance_m: 4.0,
+                depth_range_m: [-6.0, -2.0],
+            },
             Self::Gridshot | Self::Flick | Self::Decisionshot => ArenaDepthConfig {
                 arena_bounds_min: [-8.0, 0.0, -13.0],
                 arena_bounds_max: [8.0, 7.0, 6.0],
@@ -635,11 +707,127 @@ impl ScenarioKind {
                 | Self::CloseFastStrafes
                 | Self::AirAether
                 | Self::GroundPlaza
+                | Self::Skyglider
+                | Self::ChaosTrack
+                | Self::CloseOrbit
         )
     }
 
     pub fn rules(self) -> ScenarioRules {
         match self {
+            Self::Skyglider => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 3.0, -13.0),
+                    radius: 0.34,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Glider {
+                    cruise_range: [1.8, 3.4],
+                    boost_speed: 9.5,
+                    boost_interval_range: [1.1, 2.4],
+                    gravity: 2.2,
+                    hover_y: 3.2,
+                    bounds_min: DVec3::new(-6.0, 1.2, -18.0),
+                    bounds_max: DVec3::new(6.0, 7.5, -9.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.34,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
+            Self::ChaosTrack => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.8, -11.0),
+                    radius: 0.32,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Chaos {
+                    speed_range: [2.5, 6.5],
+                    flip_interval_range: [0.10, 0.45],
+                    dash_chance: 0.22,
+                    dash_speed: 11.0,
+                    snap_rate: 22.0,
+                    bounds_min: DVec3::new(-5.0, 0.9, -13.0),
+                    bounds_max: DVec3::new(5.0, 3.6, -9.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.32,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
+            Self::PinpointChain => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Chain {
+                    min: DVec3::new(-2.4, 0.9, -14.0),
+                    max: DVec3::new(2.4, 2.9, -14.0),
+                    step_range: [0.18, 0.75],
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.085,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+            },
+            Self::CloseOrbit => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.7, -4.0),
+                    radius: 0.30,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Whirl {
+                    anchor: DEFAULT_EYE_ORIGIN,
+                    radius_range: [3.2, 5.0],
+                    angular_speed_range: [0.6, 1.8],
+                    arc_half_rad: 1.2,
+                    flip_interval_range: [0.6, 1.6],
+                    bob_amp: 0.7,
+                    base_y: 1.7,
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.30,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
             Self::Gridshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Grid {
@@ -1669,6 +1857,12 @@ impl FromStr for ScenarioKind {
             "audiospatial" | "audio_spatial" | "audio-spatial" | "audiospatial_8" => {
                 Ok(Self::Audiospatial)
             }
+            "skyglider" | "sky_glider" | "sky-glider" | "glider" => Ok(Self::Skyglider),
+            "chaos_track" | "chaos-track" | "chaostrack" | "chaos" => Ok(Self::ChaosTrack),
+            "pinpoint_chain" | "pinpoint-chain" | "pinpointchain" | "pinpoint" => {
+                Ok(Self::PinpointChain)
+            }
+            "close_orbit" | "close-orbit" | "closeorbit" | "orbit" => Ok(Self::CloseOrbit),
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -1750,6 +1944,13 @@ pub enum SpawnerKind {
         radius_range: [f64; 2],
         height_range: [f64; 2],
     },
+    /// Each new target spawns `step_range` metres from the previous one (in the
+    /// x/y wall plane), clamped to the `min..max` box.
+    Chain {
+        min: DVec3,
+        max: DVec3,
+        step_range: [f64; 2],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1819,6 +2020,39 @@ pub enum MotionProfile {
         steering_rate: f64,
         bounds_min: DVec3,
         bounds_max: DVec3,
+    },
+    /// Floaty flier: slow steering toward waypoints, soft gravity with a hover
+    /// floor, and periodic fast bursts (mostly upward) that bleed off with drag.
+    Glider {
+        cruise_range: [f64; 2],
+        boost_speed: f64,
+        boost_interval_range: [f64; 2],
+        gravity: f64,
+        hover_y: f64,
+        bounds_min: DVec3,
+        bounds_max: DVec3,
+    },
+    /// Erratic mover: snaps to a new random direction every flip interval, with
+    /// a chance of a short high-speed dash.
+    Chaos {
+        speed_range: [f64; 2],
+        flip_interval_range: [f64; 2],
+        dash_chance: f64,
+        dash_speed: f64,
+        snap_rate: f64,
+        bounds_min: DVec3,
+        bounds_max: DVec3,
+    },
+    /// Close orbiter around `anchor` inside a front arc of +/- `arc_half_rad`,
+    /// with changing angular speed, reversals, breathing radius and height bob.
+    Whirl {
+        anchor: DVec3,
+        radius_range: [f64; 2],
+        angular_speed_range: [f64; 2],
+        arc_half_rad: f64,
+        flip_interval_range: [f64; 2],
+        bob_amp: f64,
+        base_y: f64,
     },
 }
 
@@ -2162,6 +2396,11 @@ struct TargetMotionState {
     speed_scale: f64,
     freq_scale: f64,
     applied_overrides_mask: u64,
+    /// Whirl: current signed angular speed (rad/s) and radius (m).
+    ang_speed: f64,
+    orbit_radius: f64,
+    /// Secondary oscillator phase (Glider bob, Whirl height/radius breathing).
+    bob_phase: f64,
 }
 
 impl Default for TargetMotionState {
@@ -2180,6 +2419,9 @@ impl Default for TargetMotionState {
             speed_scale: 1.0,
             freq_scale: 1.0,
             applied_overrides_mask: 0,
+            ang_speed: 0.0,
+            orbit_radius: 0.0,
+            bob_phase: 0.0,
         }
     }
 }
@@ -3427,6 +3669,72 @@ impl ScenarioEngine {
                     };
                 }
             }
+            MotionProfile::Glider {
+                cruise_range,
+                boost_interval_range,
+                bounds_min,
+                bounds_max,
+                ..
+            } => {
+                let center = target.center();
+                st.waypoint = sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
+                let spd = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
+                st.vel = (st.waypoint - center).normalize_or_zero() * spd;
+                st.target_vel = st.vel;
+                st.reversal_timer = self
+                    .rng
+                    .random_range(boost_interval_range[0]..=boost_interval_range[1]);
+                st.bob_phase = self.rng.random_range(0.0..TAU);
+            }
+            MotionProfile::Chaos {
+                speed_range,
+                flip_interval_range,
+                ..
+            } => {
+                st.target_vel = chaos_direction(&mut self.rng)
+                    * self.rng.random_range(speed_range[0]..=speed_range[1]);
+                st.vel = if full_speed {
+                    st.target_vel
+                } else {
+                    st.target_vel * 0.5
+                };
+                st.reversal_timer = self
+                    .rng
+                    .random_range(flip_interval_range[0]..=flip_interval_range[1]);
+            }
+            MotionProfile::Whirl {
+                anchor,
+                radius_range,
+                angular_speed_range,
+                arc_half_rad,
+                flip_interval_range,
+                base_y,
+                ..
+            } => {
+                // Straight ahead (-Z) is phase -PI/2; start somewhere in the front arc.
+                st.phase_rad = -FRAC_PI_2 + self.rng.random_range(-0.5..=0.5) * arc_half_rad;
+                st.orbit_dir = if self.rng.random_bool(0.5) { 1.0 } else { -1.0 };
+                st.ang_speed = st.orbit_dir
+                    * self
+                        .rng
+                        .random_range(angular_speed_range[0]..=angular_speed_range[1]);
+                st.orbit_radius = (radius_range[0] + radius_range[1]) * 0.5;
+                st.bob_phase = self.rng.random_range(0.0..TAU);
+                st.reversal_timer = self
+                    .rng
+                    .random_range(flip_interval_range[0]..=flip_interval_range[1]);
+                let pos = DVec3::new(
+                    anchor.x + st.orbit_radius * st.phase_rad.cos(),
+                    base_y,
+                    anchor.z + st.orbit_radius * st.phase_rad.sin(),
+                );
+                if let Collider::Sphere { radius, .. } = target.collider {
+                    target.collider = Collider::Sphere {
+                        center: pos,
+                        radius,
+                    };
+                }
+            }
             MotionProfile::RandomPath {
                 speed_range,
                 turn_interval_range,
@@ -4057,6 +4365,31 @@ impl ScenarioEngine {
                 }
                 best_candidate
             }
+            SpawnerKind::Chain {
+                min,
+                max,
+                step_range,
+            } => {
+                let clamp_box = |p: DVec3| p.clamp(min, max);
+                let Some(prev) = prev_pos else {
+                    return clamp_box((min + max) * 0.5);
+                };
+                for _ in 0..24 {
+                    let ang = self.rng.random_range(0.0..TAU);
+                    let dist = self.rng.random_range(step_range[0]..=step_range[1]);
+                    let cand = DVec3::new(
+                        prev.x + dist * ang.cos(),
+                        prev.y + dist * ang.sin(),
+                        (min.z + max.z) * 0.5,
+                    );
+                    if cand.cmpge(min).all() && cand.cmple(max).all() {
+                        return cand;
+                    }
+                }
+                // Near a wall: step back toward the middle of the box instead.
+                let to_mid = ((min + max) * 0.5 - prev).normalize_or_zero();
+                clamp_box(prev + to_mid * step_range[1])
+            }
             SpawnerKind::FixedPoint { pos, .. } => pos,
             SpawnerKind::AlternatingAnchor { anchor, .. } => anchor,
             SpawnerKind::Grid {
@@ -4395,6 +4728,141 @@ impl ScenarioEngine {
                         radius_y * omega * st.phase_rad.cos(),
                         0.0,
                     );
+                }
+                MotionProfile::Glider {
+                    cruise_range,
+                    boost_speed,
+                    boost_interval_range,
+                    gravity,
+                    hover_y,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    st.bob_phase = (st.bob_phase + 2.1 * effective_dt).rem_euclid(TAU);
+                    st.reversal_timer -= effective_dt;
+                    if st.reversal_timer <= 0.0 {
+                        // Burst: new waypoint, biased upward, launched at boost speed.
+                        st.waypoint =
+                            sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
+                        let mut dir = (st.waypoint - center).normalize_or_zero();
+                        dir.y = dir.y.max(0.0) + self.rng.random_range(0.35..=0.9);
+                        st.vel = dir.normalize_or_zero() * boost_speed;
+                        st.reversal_timer = self
+                            .rng
+                            .random_range(boost_interval_range[0]..=boost_interval_range[1]);
+                    } else if (st.waypoint - center).length() <= 0.6 {
+                        st.waypoint =
+                            sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
+                    }
+                    let cruise = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
+                    let desired = (st.waypoint - center).normalize_or_zero() * cruise;
+                    st.target_vel = desired;
+                    // Floaty horizontal steering.
+                    let alpha = (1.6 * effective_dt).clamp(0.0, 1.0);
+                    st.vel.x += (desired.x - st.vel.x) * alpha;
+                    st.vel.z += (desired.z - st.vel.z) * alpha;
+                    // Soft gravity, lift below the hover height, gentle bob.
+                    let lift = if center.y < hover_y {
+                        gravity * (1.0 + (hover_y - center.y))
+                    } else {
+                        0.0
+                    };
+                    st.vel.y += (lift - gravity + 0.9 * st.bob_phase.sin()) * effective_dt;
+                    // Drag bleeds burst speed back toward cruise.
+                    let speed = st.vel.length();
+                    if speed > cruise_range[1] {
+                        st.vel *= (-1.8 * effective_dt).exp();
+                    }
+                    st.vel.y *= (-0.6 * effective_dt).exp();
+                    center += st.vel * effective_dt;
+                    bounce_in_box(&mut center, &mut st.vel, bounds_min, bounds_max);
+                }
+                MotionProfile::Chaos {
+                    speed_range,
+                    flip_interval_range,
+                    dash_chance,
+                    dash_speed,
+                    snap_rate,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    st.reversal_timer -= effective_dt;
+                    if st.reversal_timer <= 0.0 {
+                        let dashing = self.rng.random_bool(dash_chance.clamp(0.0, 1.0));
+                        let spd = if dashing {
+                            dash_speed
+                        } else {
+                            self.rng.random_range(speed_range[0]..=speed_range[1])
+                        };
+                        st.target_vel = chaos_direction(&mut self.rng) * spd;
+                        let interval = self
+                            .rng
+                            .random_range(flip_interval_range[0]..=flip_interval_range[1]);
+                        // Dashes are short so the target can't leave the play box.
+                        st.reversal_timer = if dashing { interval * 0.6 } else { interval };
+                    }
+                    let alpha = (snap_rate * effective_dt).clamp(0.0, 1.0);
+                    st.vel = st.vel.lerp(st.target_vel, alpha);
+                    center += st.vel * effective_dt;
+                    let before = st.vel;
+                    bounce_in_box(&mut center, &mut st.vel, bounds_min, bounds_max);
+                    if before != st.vel {
+                        // Keep the commanded direction in sync with the bounce.
+                        for axis in 0..3 {
+                            if before[axis].signum() != st.vel[axis].signum() {
+                                st.target_vel[axis] = -st.target_vel[axis];
+                            }
+                        }
+                    }
+                }
+                MotionProfile::Whirl {
+                    anchor,
+                    radius_range,
+                    angular_speed_range,
+                    arc_half_rad,
+                    flip_interval_range,
+                    bob_amp,
+                    base_y,
+                } => {
+                    st.reversal_timer -= effective_dt;
+                    if st.reversal_timer <= 0.0 {
+                        let mag = self
+                            .rng
+                            .random_range(angular_speed_range[0]..=angular_speed_range[1]);
+                        // 55% chance to reverse, otherwise just change speed.
+                        if self.rng.random_bool(0.55) {
+                            st.orbit_dir = -st.orbit_dir;
+                        }
+                        st.ang_speed = st.orbit_dir * mag;
+                        st.reversal_timer = self
+                            .rng
+                            .random_range(flip_interval_range[0]..=flip_interval_range[1]);
+                    }
+                    st.phase_rad += st.ang_speed * effective_dt;
+                    let lo = -FRAC_PI_2 - arc_half_rad;
+                    let hi = -FRAC_PI_2 + arc_half_rad;
+                    if st.phase_rad < lo {
+                        st.phase_rad = lo;
+                        st.orbit_dir = 1.0;
+                        st.ang_speed = st.ang_speed.abs();
+                    } else if st.phase_rad > hi {
+                        st.phase_rad = hi;
+                        st.orbit_dir = -1.0;
+                        st.ang_speed = -st.ang_speed.abs();
+                    }
+                    st.bob_phase = (st.bob_phase + 1.7 * effective_dt).rem_euclid(TAU);
+                    let mid_r = (radius_range[0] + radius_range[1]) * 0.5;
+                    let half_r = (radius_range[1] - radius_range[0]) * 0.5;
+                    st.orbit_radius = mid_r + half_r * (0.6 * st.bob_phase).sin();
+                    let new_center = DVec3::new(
+                        anchor.x + st.orbit_radius * st.phase_rad.cos(),
+                        (base_y + bob_amp * st.bob_phase.sin()).max(0.4),
+                        anchor.z + st.orbit_radius * st.phase_rad.sin(),
+                    );
+                    if effective_dt > 0.0 {
+                        st.vel = (new_center - center) / effective_dt;
+                    }
+                    center = new_center;
                 }
                 MotionProfile::RandomPath {
                     speed_range,
@@ -4987,6 +5455,27 @@ fn sample_box_point(rng: &mut SmallRng, bounds_min: DVec3, bounds_max: DVec3) ->
     p
 }
 
+/// Random direction for chaos tracking: mostly horizontal, some vertical, a little depth.
+fn chaos_direction(rng: &mut SmallRng) -> DVec3 {
+    let x: f64 = if rng.random_bool(0.5) { 1.0 } else { -1.0 } * rng.random_range(0.55..=1.0);
+    let y: f64 = rng.random_range(-0.7..=0.7);
+    let z: f64 = rng.random_range(-0.35..=0.35);
+    DVec3::new(x, y, z).normalize_or_zero()
+}
+
+/// Clamp `center` inside the box and reflect the velocity on any wall it touched.
+fn bounce_in_box(center: &mut DVec3, vel: &mut DVec3, bounds_min: DVec3, bounds_max: DVec3) {
+    for axis in 0..3 {
+        if center[axis] <= bounds_min[axis] {
+            center[axis] = bounds_min[axis];
+            vel[axis] = vel[axis].abs();
+        } else if center[axis] >= bounds_max[axis] {
+            center[axis] = bounds_max[axis];
+            vel[axis] = -vel[axis].abs();
+        }
+    }
+}
+
 fn sample_random_waypoint(
     rng: &mut SmallRng,
     center: DVec3,
@@ -5057,6 +5546,182 @@ mod tests {
     fn ray_at_target(origin: DVec3, target: &TargetState) -> Ray {
         let center = target.aim_point();
         Ray::new(origin, center - origin)
+    }
+
+    // ---- Fun pack scenarios (Skyglider, Chaos Track, Pinpoint Chain, Close Orbit) ----
+
+    fn run_track(kind: ScenarioKind, secs: f64, seed: u64) -> Vec<(DVec3, DVec3)> {
+        let mut eng = ScenarioEngine::new(ScenarioConfig {
+            kind,
+            duration_secs: secs + 5.0,
+            seed,
+        });
+        let dt = 1.0 / 240.0;
+        let mut out = Vec::new();
+        for _ in 0..(secs / dt) as usize {
+            eng.tick(dt);
+            let t = &eng.targets()[0];
+            let (c, _) = sphere_center_and_radius(t.collider);
+            out.push((c, eng.motion_states[0].vel));
+        }
+        out
+    }
+
+    #[test]
+    fn fun_pack_kinds_round_trip_and_are_listed() {
+        for kind in ScenarioKind::FUN_PACK {
+            assert!(ScenarioKind::ALL.contains(&kind));
+            assert_eq!(kind.as_str().parse::<ScenarioKind>().unwrap(), kind);
+            assert!(!kind.summary().is_empty());
+            let r = kind.rules();
+            assert!(r.target_radius > 0.0 && r.target_count == 1);
+        }
+        assert!(ScenarioKind::Skyglider.is_tracking());
+        assert!(ScenarioKind::ChaosTrack.is_tracking());
+        assert!(ScenarioKind::CloseOrbit.is_tracking());
+        assert!(!ScenarioKind::PinpointChain.is_tracking());
+        assert_eq!(
+            "glider".parse::<ScenarioKind>().unwrap(),
+            ScenarioKind::Skyglider
+        );
+    }
+
+    #[test]
+    fn skyglider_stays_in_box_floats_and_bursts_upward() {
+        let MotionProfile::Glider {
+            bounds_min,
+            bounds_max,
+            boost_speed,
+            ..
+        } = ScenarioKind::Skyglider.rules().motion
+        else {
+            panic!("skyglider must use Glider motion");
+        };
+        for seed in [1, 7, 99] {
+            let samples = run_track(ScenarioKind::Skyglider, 30.0, seed);
+            let mut max_up = 0.0_f64;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for (c, v) in &samples {
+                assert!(c.is_finite() && v.is_finite());
+                for a in 0..3 {
+                    assert!(c[a] >= bounds_min[a] - 1e-9 && c[a] <= bounds_max[a] + 1e-9);
+                }
+                max_up = max_up.max(v.y);
+                min_y = min_y.min(c.y);
+                max_y = max_y.max(c.y);
+            }
+            // Bursts happen and are mostly upward.
+            assert!(
+                max_up > boost_speed * 0.3,
+                "seed {seed}: no upward burst ({max_up})"
+            );
+            // It actually travels vertically (a flier, not a strafer).
+            assert!(
+                max_y - min_y > 1.5,
+                "seed {seed}: vertical span {}",
+                max_y - min_y
+            );
+        }
+    }
+
+    #[test]
+    fn chaos_track_changes_direction_often_and_dashes() {
+        let MotionProfile::Chaos {
+            bounds_min,
+            bounds_max,
+            speed_range,
+            ..
+        } = ScenarioKind::ChaosTrack.rules().motion
+        else {
+            panic!("chaos track must use Chaos motion");
+        };
+        let samples = run_track(ScenarioKind::ChaosTrack, 30.0, 5);
+        let mut flips = 0;
+        let mut top_speed = 0.0_f64;
+        for w in samples.windows(2) {
+            let (_, v0) = w[0];
+            let (c1, v1) = w[1];
+            for a in 0..3 {
+                assert!(c1[a] >= bounds_min[a] - 1e-9 && c1[a] <= bounds_max[a] + 1e-9);
+            }
+            if v0.x.signum() != v1.x.signum() {
+                flips += 1;
+            }
+            top_speed = top_speed.max(v1.length());
+        }
+        // Flip interval is 0.10..0.45 s, so far more reversals than a normal strafer.
+        assert!(flips >= 40, "only {flips} horizontal reversals in 30 s");
+        assert!(top_speed > speed_range[1], "never dashed (top {top_speed})");
+    }
+
+    #[test]
+    fn pinpoint_chain_spawns_next_target_close_to_last_kill() {
+        let SpawnerKind::Chain {
+            min,
+            max,
+            step_range,
+        } = ScenarioKind::PinpointChain.rules().spawner
+        else {
+            panic!("pinpoint chain must use Chain spawner");
+        };
+        let origin = DVec3::new(0.0, 1.6, 0.0);
+        let mut eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::PinpointChain,
+            duration_secs: 60.0,
+            seed: 11,
+        });
+        eng.tick(1.0 / 240.0);
+        let mut prev = eng.targets()[0].center();
+        let mut now = 1_000_000;
+        for _ in 0..60 {
+            let ray = ray_at_target(origin, &eng.targets()[0]);
+            now += 50_000_000;
+            let out = eng.handle_shot(&ray, now);
+            assert!(matches!(out, ShotOutcome::Hit { .. }), "{out:?}");
+            eng.tick(1.0 / 240.0);
+            let next = eng.targets()[0].center();
+            let d = (next - prev).length();
+            assert!(next.cmpge(min - DVec3::splat(1e-9)).all());
+            assert!(next.cmple(max + DVec3::splat(1e-9)).all());
+            assert!(d > 1e-6, "target did not move");
+            assert!(d <= step_range[1] + 1e-6, "step {d} too far");
+            prev = next;
+        }
+        assert!(ScenarioKind::PinpointChain.rules().target_radius < 0.1);
+    }
+
+    #[test]
+    fn close_orbit_stays_in_front_arc_at_close_range() {
+        let MotionProfile::Whirl {
+            anchor,
+            radius_range,
+            arc_half_rad,
+            ..
+        } = ScenarioKind::CloseOrbit.rules().motion
+        else {
+            panic!("close orbit must use Whirl motion");
+        };
+        let samples = run_track(ScenarioKind::CloseOrbit, 30.0, 3);
+        let mut reversals = 0;
+        let mut last_sign = 0.0;
+        for (c, v) in samples.iter().skip(1) {
+            let flat = DVec3::new(c.x - anchor.x, 0.0, c.z - anchor.z);
+            let r = flat.length();
+            assert!(
+                r >= radius_range[0] - 1e-6 && r <= radius_range[1] + 1e-6,
+                "r={r}"
+            );
+            // Angle from straight ahead (-Z).
+            let off = flat.x.atan2(-flat.z).abs();
+            assert!(off <= arc_half_rad + 1e-6, "left front arc: {off}");
+            let s = v.x.signum();
+            if last_sign != 0.0 && s != last_sign {
+                reversals += 1;
+            }
+            last_sign = s;
+        }
+        assert!(reversals >= 5, "only {reversals} reversals");
     }
 
     #[test]
@@ -5664,7 +6329,7 @@ mod tests {
     #[test]
     fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
         assert_eq!(ScenarioKind::PARITY_18.len(), 18);
-        assert_eq!(ScenarioKind::ALL.len(), 34);
+        assert_eq!(ScenarioKind::ALL.len(), 38);
 
         struct ParityRow {
             kind: ScenarioKind,
@@ -6634,8 +7299,8 @@ mod tests {
     }
 
     #[test]
-    fn arena_depth_bounds_valid_for_all_34_scenarios() {
-        assert_eq!(ScenarioKind::ALL.len(), 34);
+    fn arena_depth_bounds_valid_for_all_38_scenarios() {
+        assert_eq!(ScenarioKind::ALL.len(), 38);
         for kind in ScenarioKind::ALL {
             let depth = kind.arena_depth();
             for axis in 0..3 {
