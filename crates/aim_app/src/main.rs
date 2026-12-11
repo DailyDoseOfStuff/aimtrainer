@@ -10,6 +10,8 @@ mod theme;
 
 use crate::config::{CliMode, help_text, parse_and_load_interactive};
 use aim_core::camera::{Camera, focal_length_zoom_scale};
+use aim_core::hit::Ray;
+use aim_core::scenario::{BatteryPhase, CalibrationBattery, ScorecardMetrics, SessionStats};
 use aim_core::sensitivity::{APP_YAW_DEG_PER_COUNT, GameId, SensitivityConfig};
 use glam::DVec3;
 use serde::Serialize;
@@ -132,6 +134,142 @@ fn build_eval_sens_json(
         .map_err(|e| format!("failed to serialize --eval-sens-json output: {e}"))
 }
 
+#[derive(Debug, Serialize)]
+struct BatteryProbeReport {
+    phase: BatteryPhase,
+    duration_secs: f64,
+    stats: SessionStats,
+    scorecard: ScorecardMetrics,
+}
+
+#[derive(Debug, Serialize)]
+struct WashoutReport {
+    required_clicks: u32,
+    required_secs: f64,
+    clicks_discarded: u32,
+    elapsed_secs: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct CalibrationBatteryOutput {
+    step_ratio: f64,
+    seed: u64,
+    complete: bool,
+    simulated_steps: usize,
+    washout: WashoutReport,
+    probes: Vec<BatteryProbeReport>,
+    stats: SessionStats,
+    scorecard: ScorecardMetrics,
+}
+
+/// Deterministically drive a `CalibrationBattery` with a synthetic perfect aimer and report each
+/// probe phase. Used by `--calibration-battery` so the battery is reachable without the UI.
+fn run_calibration_battery(step_ratio: f64, seed: u64) -> Result<String, String> {
+    const DT_SECS: f64 = 1.0 / 240.0;
+    const SHOT_INTERVAL_SECS: f64 = 0.125;
+    const MAX_STEPS: usize = 240 * 360;
+    const EYE: DVec3 = DVec3::new(0.0, 1.6, 0.0);
+
+    let is_probe = |phase: BatteryPhase| {
+        matches!(
+            phase,
+            BatteryPhase::PhaseAMicroClick
+                | BatteryPhase::PhaseBWideSwitch
+                | BatteryPhase::PhaseCReactiveStrafe
+        )
+    };
+
+    let mut battery = CalibrationBattery::new(step_ratio, seed);
+    let mut probes = Vec::new();
+    let mut last_phase = battery.phase();
+    let mut snap_stats = *battery.stats();
+    let mut snap_scorecard = battery.scorecard();
+    let mut snap_elapsed = battery.phase_elapsed_secs();
+    let mut shot_cooldown = 0.0_f64;
+    let mut now_ns = 0_u64;
+    let mut simulated_steps = 0_usize;
+
+    while !battery.is_complete() && simulated_steps < MAX_STEPS {
+        let phase = battery.phase();
+        if is_probe(phase) {
+            snap_stats = *battery.stats();
+            snap_scorecard = battery.scorecard();
+            snap_elapsed = battery.phase_elapsed_secs();
+        }
+
+        let target = battery.targets().first().map(|t| t.aim_point());
+        let ray = match target {
+            Some(point) => {
+                let delta = point - EYE;
+                let dir = if delta.length_squared() > 1e-12 {
+                    delta.normalize()
+                } else {
+                    DVec3::NEG_Z
+                };
+                Ray { origin: EYE, dir }
+            }
+            None => Ray {
+                origin: EYE,
+                dir: DVec3::NEG_Z,
+            },
+        };
+
+        shot_cooldown -= DT_SECS;
+        if shot_cooldown <= 0.0 && (target.is_some() || phase == BatteryPhase::Washout) {
+            battery.handle_shot(&ray, now_ns);
+            shot_cooldown = SHOT_INTERVAL_SECS;
+        }
+        if phase == BatteryPhase::PhaseCReactiveStrafe {
+            battery.handle_tracking_sample(&ray, DT_SECS, true);
+        }
+
+        battery.tick(DT_SECS);
+        simulated_steps += 1;
+        now_ns = now_ns.saturating_add((DT_SECS * 1e9) as u64);
+
+        let next_phase = battery.phase();
+        if next_phase != last_phase {
+            if is_probe(last_phase) {
+                probes.push(BatteryProbeReport {
+                    phase: last_phase,
+                    duration_secs: snap_elapsed,
+                    stats: snap_stats,
+                    scorecard: snap_scorecard,
+                });
+            }
+            last_phase = next_phase;
+        }
+    }
+
+    if battery.is_complete() && is_probe(last_phase) {
+        probes.push(BatteryProbeReport {
+            phase: last_phase,
+            duration_secs: battery.phase_elapsed_secs(),
+            stats: *battery.stats(),
+            scorecard: battery.scorecard(),
+        });
+    }
+
+    let washout = battery.washout();
+    let output = CalibrationBatteryOutput {
+        step_ratio,
+        seed,
+        complete: battery.is_complete(),
+        simulated_steps,
+        washout: WashoutReport {
+            required_clicks: washout.required_clicks,
+            required_secs: washout.required_secs,
+            clicks_discarded: washout.clicks_discarded,
+            elapsed_secs: washout.elapsed_secs,
+        },
+        probes,
+        stats: *battery.stats(),
+        scorecard: battery.scorecard(),
+    };
+    serde_json::to_string_pretty(&output)
+        .map_err(|e| format!("failed to serialize --calibration-battery output: {e}"))
+}
+
 fn run_cli(args: &[String]) -> Result<(), String> {
     let cfg = parse_and_load_interactive(args).map_err(|e| e.to_string())?;
     match cfg.mode {
@@ -146,6 +284,11 @@ fn run_cli(args: &[String]) -> Result<(), String> {
         }
         CliMode::EvalSensJson => {
             let json = build_eval_sens_json(&cfg.sensitivity, cfg.dx, cfg.dy, cfg.ads_active)?;
+            println!("{json}");
+            Ok(())
+        }
+        CliMode::CalibrationBattery => {
+            let json = run_calibration_battery(cfg.battery_step_ratio, cfg.scenario.seed)?;
             println!("{json}");
             Ok(())
         }
@@ -264,5 +407,30 @@ mod tests {
         assert!(
             (disabled_val["app_sens_x"].as_f64().unwrap() - sens.app_sensitivity()).abs() < 1e-12
         );
+    }
+
+    #[test]
+    fn calibration_battery_cli_report_is_deterministic_and_complete() {
+        let first = run_calibration_battery(0.10, 7).unwrap();
+        let second = run_calibration_battery(0.10, 7).unwrap();
+        assert_eq!(first, second);
+
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert!(value["complete"].as_bool().unwrap());
+        let probes = value["probes"].as_array().unwrap();
+        assert_eq!(probes.len(), 3);
+        let phases: Vec<&str> = probes
+            .iter()
+            .map(|p| p["phase"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                "phase_a_micro_click",
+                "phase_b_wide_switch",
+                "phase_c_reactive_strafe"
+            ]
+        );
+        assert!(probes[0]["stats"]["shots"].as_u64().unwrap() > 0);
     }
 }

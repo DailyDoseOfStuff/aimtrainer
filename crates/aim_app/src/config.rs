@@ -1,5 +1,9 @@
 use crate::audio::AudioConfig;
 use crate::monitor::MonitorPreference;
+use aim_core::formats::{
+    BrushMesh, PaletteIni, VisualTheme, parse_palette_ini, parse_reflex_map, parse_sce,
+    parse_visual_theme,
+};
 use aim_core::scenario::{ScenarioConfig, ScenarioKind};
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
@@ -20,6 +24,7 @@ pub enum CliMode {
     Run,
     ListGames,
     EvalSensJson,
+    CalibrationBattery,
     Help,
 }
 
@@ -367,6 +372,12 @@ struct CliOverrides {
     height: Option<u32>,
     config_path: Option<PathBuf>,
     telemetry_json: Option<PathBuf>,
+    load_map_path: Option<PathBuf>,
+    load_theme_path: Option<PathBuf>,
+    load_palette_path: Option<PathBuf>,
+    export_replay_path: Option<PathBuf>,
+    export_perf_path: Option<PathBuf>,
+    battery_step_ratio: Option<f64>,
     scripted_run: bool,
     scripted_profile: Option<ScriptedProfile>,
     dx: Option<f64>,
@@ -426,6 +437,10 @@ pub struct AppConfig {
     pub hud_mode: HudMode,
     pub countdown_secs: f64,
     pub user_prefs_path: Option<PathBuf>,
+    pub world_brushes: Vec<BrushMesh>,
+    pub export_replay_path: Option<PathBuf>,
+    pub export_perf_path: Option<PathBuf>,
+    pub battery_step_ratio: f64,
 }
 
 impl AppConfig {
@@ -468,6 +483,10 @@ impl Default for AppConfig {
             hud_mode: HudMode::Standard,
             countdown_secs: 3.0,
             user_prefs_path: None,
+            world_brushes: Vec::new(),
+            export_replay_path: None,
+            export_perf_path: None,
+            battery_step_ratio: 0.10,
         }
     }
 }
@@ -487,6 +506,187 @@ impl From<String> for ConfigError {
     fn from(value: String) -> Self {
         Self(value)
     }
+}
+
+fn read_text_file(path: &Path, kind: &str) -> Result<String, ConfigError> {
+    fs::read_to_string(path)
+        .map_err(|e| ConfigError(format!("failed to read {kind} '{}': {e}", path.display())))
+}
+
+fn rgba_u8_to_f32(color: [u8; 4]) -> [f32; 4] {
+    [
+        f32::from(color[0]) / 255.0,
+        f32::from(color[1]) / 255.0,
+        f32::from(color[2]) / 255.0,
+        f32::from(color[3]) / 255.0,
+    ]
+}
+
+/// Resolve a palette entry by key, preferring the listed sections (case-insensitive).
+fn palette_color(palette: &PaletteIni, sections: &[&str], keys: &[&str]) -> Option<[u8; 4]> {
+    let matches_section = |section: &str| {
+        sections
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(section))
+    };
+    for preference in [true, false] {
+        for (section, entries) in &palette.sections {
+            if matches_section(section) != preference {
+                continue;
+            }
+            for (key, value) in entries {
+                if keys
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(key))
+                {
+                    return Some(*value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Apply Reflex `Palette.ini` colors on top of persisted preferences. Explicit CLI/config values
+/// are applied later and therefore still take priority.
+fn apply_palette(
+    palette: &PaletteIni,
+    cosmetics: &mut ArenaTargetCosmetics,
+    crosshair: &mut CrosshairBuilderConfig,
+) {
+    if let Some(color) = palette_color(
+        palette,
+        &["Crosshair", "Hud", "HUD", "Colors"],
+        &["Crosshair", "CrosshairColor", "CrosshairRGBA", "Color"],
+    ) {
+        crosshair.color = rgba_u8_to_f32(color);
+    }
+    if let Some(color) = palette_color(
+        palette,
+        &["Target", "Targets", "Colors"],
+        &["Target", "TargetColor"],
+    ) {
+        cosmetics.target_color = rgba_u8_to_f32(color);
+    }
+    if let Some(color) = palette_color(
+        palette,
+        &["Target", "Targets", "Colors"],
+        &["Hit", "HitColor", "HitTarget", "TargetHit"],
+    ) {
+        cosmetics.hit_target_color = rgba_u8_to_f32(color);
+    }
+    if let Some(color) = palette_color(
+        palette,
+        &["Target", "Targets", "Colors"],
+        &["Miss", "MissColor", "MissTarget", "TargetMiss"],
+    ) {
+        cosmetics.miss_target_color = rgba_u8_to_f32(color);
+    }
+    if let Some(color) = palette_color(
+        palette,
+        &["Arena", "World", "Colors"],
+        &["Floor", "FloorTint", "ArenaFloor"],
+    ) {
+        cosmetics.floor_tint = rgba_u8_to_f32(color);
+    }
+    if let Some(color) = palette_color(
+        palette,
+        &["Arena", "World", "Colors"],
+        &["Wall", "WallTint", "ArenaWall"],
+    ) {
+        cosmetics.wall_tint = rgba_u8_to_f32(color);
+    }
+    if let Some(color) = palette_color(
+        palette,
+        &["Arena", "World", "Colors"],
+        &["Sky", "SkyTint", "ArenaSky"],
+    ) {
+        cosmetics.sky_tint = rgba_u8_to_f32(color);
+    }
+}
+
+/// Apply `Themes/*.json` arena/target colors and material parameters.
+fn apply_visual_theme(theme: &VisualTheme, cosmetics: &mut ArenaTargetCosmetics) {
+    cosmetics.target_color = theme.target_color;
+    cosmetics.floor_tint = theme.floor_tint;
+    cosmetics.wall_tint = theme.wall_tint;
+    cosmetics.sky_tint = theme.sky_tint;
+    cosmetics.target_metallic = theme.metallic.clamp(0.0, 1.0);
+    cosmetics.target_smoothness = (1.0 - theme.roughness).clamp(0.0, 1.0);
+}
+
+fn map_candidate_paths(scenario_path: &Path, map_name: &str) -> Vec<PathBuf> {
+    let map_name = map_name.trim();
+    let raw = Path::new(map_name);
+    let mut names = vec![raw.to_path_buf()];
+    if raw.extension().is_none() {
+        names.push(PathBuf::from(format!("{map_name}.map")));
+    }
+    let mut candidates = Vec::with_capacity(names.len() * 2);
+    if let Some(parent) = scenario_path.parent() {
+        for name in &names {
+            candidates.push(parent.join(name));
+        }
+    }
+    for name in &names {
+        candidates.push(name.clone());
+    }
+    candidates
+}
+
+/// Load `world_brushes` from a Reflex `.map`, or from a KovaaK `.sce` that names one.
+fn load_world_brushes(path: &Path) -> Result<Vec<BrushMesh>, ConfigError> {
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let raw = read_text_file(path, "map")?;
+
+    let mesh = match extension.as_str() {
+        "sce" => {
+            let scenario = parse_sce(&raw)
+                .map_err(|e| ConfigError(format!("invalid scenario '{}': {e}", path.display())))?;
+            if scenario.map_name.trim().is_empty() {
+                return Err(ConfigError(format!(
+                    "scenario '{}' does not reference a map",
+                    path.display()
+                )));
+            }
+            let mut loaded = None;
+            for candidate in map_candidate_paths(path, &scenario.map_name) {
+                if !candidate.is_file() {
+                    continue;
+                }
+                let map_raw = read_text_file(&candidate, "map")?;
+                let map = parse_reflex_map(&map_raw).map_err(|e| {
+                    ConfigError(format!("invalid map '{}': {e}", candidate.display()))
+                })?;
+                loaded = Some(map.to_brush_mesh());
+                break;
+            }
+            loaded.ok_or_else(|| {
+                ConfigError(format!(
+                    "scenario '{}' references map '{}', which was not found next to it",
+                    path.display(),
+                    scenario.map_name
+                ))
+            })?
+        }
+        _ => {
+            let map = parse_reflex_map(&raw)
+                .map_err(|e| ConfigError(format!("invalid map '{}': {e}", path.display())))?;
+            map.to_brush_mesh()
+        }
+    };
+
+    if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+        return Err(ConfigError(format!(
+            "map '{}' contains no renderable world brushes",
+            path.display()
+        )));
+    }
+    Ok(vec![mesh])
 }
 
 pub fn parse_present_mode(s: &str) -> Result<PresentModePreference, ConfigError> {
@@ -602,6 +802,13 @@ pub fn help_text() -> &'static str {
        --background-test[=<bool>]    Run unfocused/non-interrupting (env: AIMTRAINER_BACKGROUND_TEST)\n\
        --config <path>               Optional JSON configuration file\n\
        --telemetry-json <path>       Write run stats and latency/memory telemetry JSON on exit\n\
+       --load-map <path>             Load Reflex .map world brushes (or a .sce that references one)\n\
+       --load-theme <path>           Load a Themes/*.json visual theme for arena/target colors\n\
+       --load-palette <path>         Load a Palette.ini color table (crosshair/target/arena keys)\n\
+       --export-replay <path>        Write a Calibre .calibre_replay binary on exit\n\
+       --export-perf <path>          Write a Kovaak .perf binary on exit\n\
+       --calibration-battery         Run a deterministic calibration battery report and exit\n\
+       --battery-step-ratio <f64>    Calibration battery washout step ratio (default: 0.10)\n\
        --scripted-run                Run real GPU window with deterministic scripted input\n\
        --scripted-profile <aim-hits|mixed|miss-only|sens-sweep|rapid-turn>  Scripted profile (default: aim-hits)\n\
        --list-games                  Print supported game presets and conversion factors as JSON\n\
@@ -1009,6 +1216,38 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.telemetry_json = Some(PathBuf::from(v));
             }
+            "--load-map" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.load_map_path = Some(PathBuf::from(v));
+            }
+            "--load-theme" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.load_theme_path = Some(PathBuf::from(v));
+            }
+            "--load-palette" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.load_palette_path = Some(PathBuf::from(v));
+            }
+            "--export-replay" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.export_replay_path = Some(PathBuf::from(v));
+            }
+            "--export-perf" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.export_perf_path = Some(PathBuf::from(v));
+            }
+            "--battery-step-ratio" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.battery_step_ratio = Some(parse_f64_arg(flag, v)?);
+            }
+            "--calibration-battery" => {
+                if inline_val.is_some() {
+                    return Err(ConfigError(format!("flag '{flag}' does not take a value")));
+                }
+                if out.mode == CliMode::Run {
+                    out.mode = CliMode::CalibrationBattery;
+                }
+            }
             "--scripted-profile" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 let profile = ScriptedProfile::from_str(v).map_err(ConfigError)?;
@@ -1129,14 +1368,29 @@ fn parse_and_load_with_env_and_loader(
 
     let default_sens = SensitivityConfig::default();
     let default_scenario = ScenarioConfig::default();
-    let default_ch = loaded_prefs
+    let mut default_ch = loaded_prefs
         .as_ref()
         .map(|p| p.crosshair)
         .unwrap_or_default();
-    let default_cos = loaded_prefs
+    let mut default_cos = loaded_prefs
         .as_ref()
         .map(|p| p.cosmetics)
         .unwrap_or_default();
+
+    // Explicit `--load-palette` / `--load-theme` flags override persisted preferences but
+    // still yield to per-property config-file and CLI values below.
+    if let Some(path) = cli.load_palette_path.as_deref() {
+        let raw = read_text_file(path, "palette")?;
+        let palette = parse_palette_ini(&raw)
+            .map_err(|e| ConfigError(format!("invalid palette '{}': {e}", path.display())))?;
+        apply_palette(&palette, &mut default_cos, &mut default_ch);
+    }
+    if let Some(path) = cli.load_theme_path.as_deref() {
+        let raw = read_text_file(path, "theme")?;
+        let theme = parse_visual_theme(&raw)
+            .map_err(|e| ConfigError(format!("invalid theme '{}': {e}", path.display())))?;
+        apply_visual_theme(&theme, &mut default_cos);
+    }
     let default_ro = loaded_prefs
         .as_ref()
         .map(|p| p.render_options)
@@ -1565,6 +1819,17 @@ fn parse_and_load_with_env_and_loader(
             .clamp(0.0, 10.0)
     };
 
+    let world_brushes = match cli.load_map_path.as_deref() {
+        Some(path) => load_world_brushes(path)?,
+        None => Vec::new(),
+    };
+    let battery_step_ratio = cli.battery_step_ratio.unwrap_or(0.10);
+    if !battery_step_ratio.is_finite() || !(0.0..=1.0).contains(&battery_step_ratio) {
+        return Err(ConfigError(format!(
+            "invalid battery step ratio {battery_step_ratio}: expected 0.0..=1.0"
+        )));
+    }
+
     Ok(AppConfig {
         mode: cli.mode,
         sensitivity,
@@ -1593,6 +1858,10 @@ fn parse_and_load_with_env_and_loader(
         hud_mode,
         countdown_secs,
         user_prefs_path,
+        world_brushes,
+        export_replay_path: cli.export_replay_path,
+        export_perf_path: cli.export_perf_path,
+        battery_step_ratio,
     })
 }
 
@@ -1895,5 +2164,99 @@ mod tests {
         assert_eq!(migrated.thickness_px, 1.0);
         assert_eq!(migrated.center_gap_px, 2.0);
         assert_eq!(migrated.inner_length_px, 0.0);
+    }
+
+    #[test]
+    fn palette_and_theme_override_cosmetics_before_explicit_values() {
+        let palette = parse_palette_ini(
+            "[Crosshair]\nColor=FF00FF00\n[Target]\nTargetColor=FFFF0000\n[Arena]\nFloorTint=FF101010\n",
+        )
+        .unwrap();
+        let mut cosmetics = ArenaTargetCosmetics::default();
+        let mut crosshair = CrosshairBuilderConfig::default();
+        apply_palette(&palette, &mut cosmetics, &mut crosshair);
+        assert_eq!(crosshair.color, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(cosmetics.target_color, [1.0, 0.0, 0.0, 1.0]);
+        assert!((cosmetics.floor_tint[0] - 16.0 / 255.0).abs() < 1e-6);
+
+        let theme = parse_visual_theme(
+            r#"{"FloorTint":"FF102030","WallTint":"FF203040","SkyTint":"FF304050",
+                "TargetColor":"FF00FF00","Metallic":0.5,"Roughness":0.25}"#,
+        )
+        .unwrap();
+        apply_visual_theme(&theme, &mut cosmetics);
+        assert_eq!(cosmetics.target_color, [0.0, 1.0, 0.0, 1.0]);
+        assert!((cosmetics.target_metallic - 0.5).abs() < 1e-6);
+        assert!((cosmetics.target_smoothness - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn load_world_brushes_reads_map_and_resolves_sce_map_name() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_cfg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let map_text = "\
+reflex map version 8
+global
+    string skybox default
+entity
+    type WorldSpawn
+    brush
+        vertices
+            0 0 0
+            1 0 0
+            1 1 0
+            0 1 0
+        faces
+            0 0 1 1 0 0 1 2 3 00000000 wall_mat
+";
+        let map_path = dir.join("arena.map");
+        fs::write(&map_path, map_text).unwrap();
+        let sce_path = dir.join("drill.sce");
+        fs::write(&sce_path, "[Header]\nName=Drill\nMapName=arena\n").unwrap();
+
+        let direct = load_world_brushes(&map_path).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].vertices.len(), 4);
+        assert_eq!(direct[0].indices.len(), 6);
+
+        let via_sce = load_world_brushes(&sce_path).unwrap();
+        assert_eq!(via_sce.len(), 1);
+        assert_eq!(via_sce[0].indices.len(), 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_cli_flags_populate_export_map_theme_and_battery_fields() {
+        let parsed = parse_and_load(&args(&[
+            "--calibration-battery",
+            "--battery-step-ratio",
+            "0.2",
+            "--export-replay",
+            "out/run.replay",
+            "--export-perf",
+            "out/run.perf",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.mode, CliMode::CalibrationBattery);
+        assert!((parsed.battery_step_ratio - 0.2).abs() < 1e-12);
+        assert_eq!(
+            parsed.export_replay_path.as_deref(),
+            Some(Path::new("out/run.replay"))
+        );
+        assert_eq!(
+            parsed.export_perf_path.as_deref(),
+            Some(Path::new("out/run.perf"))
+        );
+        assert!(parsed.world_brushes.is_empty());
+
+        assert!(parse_and_load(&args(&["--battery-step-ratio", "1.5"])).is_err());
+        assert!(parse_and_load(&args(&["--load-map", "does_not_exist.map"])).is_err());
     }
 }

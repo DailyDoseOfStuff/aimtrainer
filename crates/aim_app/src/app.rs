@@ -14,7 +14,11 @@ use crate::raw_input::{RawInputAction, RawInputManager, RawMouseEvent, drain_and
 use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
 use aim_core::hit::Ray;
-use aim_core::replay::{StatsCsvRow, export_stats_csv};
+use aim_core::replay::{
+    CalibreReplay, CalibreReplayHeader, ChallengeProfileSnapshot, PERF_SCHEMA_VERSION, PerfEvent,
+    PerfEventKind, PerfHeader, PerformanceFile, RawMouseDeltaRecord, ReplayEvent, ReplayEventKind,
+    StatsCsvRow, export_stats_csv,
+};
 use aim_core::scenario::{
     BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScorecardMetrics,
     SessionStats, ShotOutcome,
@@ -166,6 +170,11 @@ struct AimApp {
     target_pill_half_lengths: Vec<f32>,
     crosshair: CrosshairStyle,
     crosshair_builder: CrosshairBuilderConfig,
+    world_brushes: Vec<aim_core::formats::BrushMesh>,
+    replay_mouse_deltas: Vec<RawMouseDeltaRecord>,
+    replay_events: Vec<ReplayEvent>,
+    record_replay: bool,
+    exports_written: bool,
     cosmetics: ArenaTargetCosmetics,
     render_options: LowLatencyRenderOptions,
     audio_cfg: AudioConfig,
@@ -238,6 +247,11 @@ impl AimApp {
             ads_active: cfg.ads_active,
             randomizer,
             crosshair_builder: cfg.crosshair,
+            world_brushes: cfg.world_brushes.clone(),
+            replay_mouse_deltas: Vec::new(),
+            replay_events: Vec::new(),
+            record_replay: cfg.export_replay_path.is_some() || cfg.export_perf_path.is_some(),
+            exports_written: false,
             cosmetics: cfg.cosmetics,
             render_options: cfg.render_options,
             audio_cfg: cfg.audio,
@@ -385,6 +399,15 @@ impl AimApp {
         if self.raw_input_scratch.is_empty() {
             return;
         }
+        if self.record_replay {
+            self.replay_mouse_deltas
+                .extend(self.raw_input_scratch.iter().map(|ev| RawMouseDeltaRecord {
+                    timestamp_ns: ev.timestamp_ns,
+                    dx: ev.dx,
+                    dy: ev.dy,
+                    button_flags: u32::from(ev.button_flags),
+                }));
+        }
         let mut scratch = std::mem::take(&mut self.raw_input_scratch);
         drain_and_interleave(scratch.iter().copied(), |action| match action {
             RawInputAction::Delta(dx, dy) => {
@@ -456,6 +479,44 @@ impl AimApp {
     ) {
         if !matches!(outcome, ShotOutcome::Ignored) {
             self.weapon_recoil = 1.0;
+        }
+        if self.record_replay {
+            let timestamp_ns = self.run_start_instant.elapsed().as_nanos() as u64;
+            let yaw_rad = ray.dir.x.atan2(ray.dir.z) as f32;
+            let pitch_rad = (ray.dir.y.clamp(-1.0, 1.0)).asin() as f32;
+            self.replay_events.push(ReplayEvent {
+                timestamp_ns,
+                kind: ReplayEventKind::ShotFired {
+                    yaw_rad,
+                    pitch_rad,
+                    is_hit: matches!(outcome, ShotOutcome::Hit { .. }),
+                },
+            });
+            if let ShotOutcome::Hit {
+                target_id,
+                distance,
+            } = outcome
+            {
+                let impact = (ray.origin + ray.dir * distance).as_vec3().to_array();
+                self.replay_events.push(ReplayEvent {
+                    timestamp_ns,
+                    kind: ReplayEventKind::TargetHit {
+                        target_id: target_id as u32,
+                        pos: impact,
+                        damage: 100.0,
+                        is_headshot: self.engine.stats().headshots > prev_headshots,
+                    },
+                });
+                if self.engine.stats().kill_total > prev_kills {
+                    self.replay_events.push(ReplayEvent {
+                        timestamp_ns,
+                        kind: ReplayEventKind::TargetKill {
+                            target_id: target_id as u32,
+                            ttk_ms: 0.0,
+                        },
+                    });
+                }
+            }
         }
         match outcome {
             ShotOutcome::Hit {
@@ -733,7 +794,7 @@ impl AimApp {
 
     fn handle_ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
         if action == UiAction::Quit {
-            self.write_telemetry_if_needed();
+            self.write_artifacts_if_needed();
             self.exited = true;
             event_loop.exit();
             return;
@@ -989,6 +1050,154 @@ impl AimApp {
         } else {
             self.telemetry_written = true;
         }
+    }
+
+    fn write_exports_if_needed(&mut self) {
+        if self.exports_written {
+            return;
+        }
+        if self.cfg.export_replay_path.is_none() && self.cfg.export_perf_path.is_none() {
+            self.exports_written = true;
+            return;
+        }
+
+        let now_utc_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let scenario_name = self.scenario_cfg.kind.display_name().to_string();
+        let mut error = None;
+
+        if let Some(path) = self.cfg.export_replay_path.clone() {
+            let replay = CalibreReplay {
+                header: CalibreReplayHeader {
+                    scenario_name: scenario_name.clone(),
+                    seed: self.scenario_cfg.seed,
+                    tick_rate_hz: 240,
+                    dpi: self.sens_cfg.dpi.round().max(0.0) as u32,
+                    cm_per_360: self.sens_cfg.cm_per_360(),
+                    hfov_deg: self.sens_cfg.fov_deg,
+                    start_utc_ns: now_utc_secs.saturating_mul(1_000_000_000),
+                },
+                mouse_deltas: self.replay_mouse_deltas.clone(),
+                events: self.replay_events.clone(),
+            };
+            match replay.encode() {
+                Ok(bytes) => {
+                    if let Err(e) = write_bytes_with_parent(&path, &bytes) {
+                        error = Some(e);
+                    }
+                }
+                Err(e) => error = Some(format!("failed to encode replay: {e}")),
+            }
+        }
+
+        if let Some(path) = self.cfg.export_perf_path.clone() {
+            let events = self
+                .replay_events
+                .iter()
+                .map(|ev| {
+                    let (kind, target_name, damage, yaw_deg, pitch_deg, distance_m) = match ev.kind
+                    {
+                        ReplayEventKind::ShotFired {
+                            yaw_rad,
+                            pitch_rad,
+                            is_hit,
+                        } => (
+                            PerfEventKind::ShotFired,
+                            if is_hit {
+                                "hit".to_string()
+                            } else {
+                                "miss".to_string()
+                            },
+                            0.0,
+                            yaw_rad.to_degrees(),
+                            pitch_rad.to_degrees(),
+                            0.0,
+                        ),
+                        ReplayEventKind::TargetHit {
+                            target_id,
+                            pos,
+                            damage,
+                            is_headshot,
+                        } => (
+                            PerfEventKind::TargetHit,
+                            format!(
+                                "target{target_id}{}",
+                                if is_headshot { "_head" } else { "" }
+                            ),
+                            damage,
+                            0.0,
+                            pos[1],
+                            0.0,
+                        ),
+                        ReplayEventKind::TargetKill { target_id, ttk_ms } => (
+                            PerfEventKind::TargetKill,
+                            format!("target{target_id}"),
+                            0.0,
+                            ttk_ms,
+                            0.0,
+                            0.0,
+                        ),
+                        ReplayEventKind::TargetSpawn {
+                            target_id,
+                            pos,
+                            radius,
+                        } => (
+                            PerfEventKind::TargetSpawn,
+                            format!("target{target_id}"),
+                            radius,
+                            0.0,
+                            pos[1],
+                            0.0,
+                        ),
+                    };
+                    PerfEvent {
+                        timestamp_ms: (ev.timestamp_ns / 1_000_000) as i64,
+                        kind,
+                        target_name,
+                        damage,
+                        yaw_deg,
+                        pitch_deg,
+                        distance_m,
+                    }
+                })
+                .collect();
+            let perf = PerformanceFile {
+                header: PerfHeader {
+                    scenario_name,
+                    scenario_hash: self.scenario_cfg.kind.as_str().to_string(),
+                    challenge_start_utc: now_utc_secs,
+                    schema_version: PERF_SCHEMA_VERSION,
+                    profile: ChallengeProfileSnapshot {
+                        timelimit_secs: self.scenario_cfg.duration_secs as f32,
+                        dpi: self.sens_cfg.dpi.round().max(0.0) as u32,
+                        cm_per_360: self.sens_cfg.cm_per_360() as f32,
+                        hfov_deg: self.sens_cfg.fov_deg as f32,
+                        weapon_name: if self.scenario_cfg.kind.is_tracking() {
+                            "Track".to_string()
+                        } else {
+                            "Click".to_string()
+                        },
+                    },
+                },
+                events,
+            };
+            if let Err(e) = write_bytes_with_parent(&path, &perf.encode_proto()) {
+                error = Some(e);
+            }
+        }
+
+        if let Some(err) = error {
+            self.fatal_error = Some(err);
+        } else {
+            self.exports_written = true;
+        }
+    }
+
+    fn write_artifacts_if_needed(&mut self) {
+        self.write_telemetry_if_needed();
+        self.write_exports_if_needed();
     }
 
     fn stats_csv_row_for_run(
@@ -1316,7 +1525,8 @@ impl AimApp {
             cosmetics_override: Some(self.cosmetics),
             post_processing_fx: Some(self.render_options.post_processing_fx),
             arena_bounds: Some((depth.arena_bounds_min, depth.arena_bounds_max)),
-            world_brushes: None,
+            world_brushes: (!self.world_brushes.is_empty())
+                .then_some(self.world_brushes.as_slice()),
             hitmarker: Some(self.hitmarker),
             shot_vision: None,
             viewmodel: Some(viewmodel),
@@ -1433,7 +1643,7 @@ impl AimApp {
                     && self.engine.is_finished()
                     && self.telemetry.frame_sample_count() >= 1
                 {
-                    self.write_telemetry_if_needed();
+                    self.write_artifacts_if_needed();
                     self.exited = true;
                     event_loop.exit();
                 }
@@ -1660,7 +1870,7 @@ impl ApplicationHandler for AimApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                self.write_telemetry_if_needed();
+                self.write_artifacts_if_needed();
                 self.exited = true;
                 event_loop.exit();
             }
@@ -1759,6 +1969,16 @@ fn write_telemetry_json(path: &Path, report: &TelemetryReport) -> Result<(), Str
         .map_err(|e| format!("failed to serialize telemetry JSON: {e}"))?;
     fs::write(path, json)
         .map_err(|e| format!("failed to write telemetry JSON '{}': {e}", path.display()))
+}
+
+fn write_bytes_with_parent(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    }
+    fs::write(path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -2335,6 +2555,57 @@ mod tests {
                 .unwrap_or_default()
                 .starts_with("Exported ")
         );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn replay_and_perf_exports_and_world_brushes_are_wired() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "calibre_export_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let replay_path = tmp_dir.join("run.calibre_replay");
+        let perf_path = tmp_dir.join("run.perf");
+        let cfg = AppConfig {
+            export_replay_path: Some(replay_path.clone()),
+            export_perf_path: Some(perf_path.clone()),
+            world_brushes: vec![aim_core::formats::BrushMesh {
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                indices: vec![0, 1, 2],
+            }],
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+        assert_eq!(app.world_brushes.len(), 1);
+        assert!(app.record_replay);
+
+        let origin = default_camera_pos();
+        let ray = app
+            .engine
+            .targets()
+            .first()
+            .map(|t| {
+                let dir = (t.aim_point() - origin).normalize_or_zero();
+                Ray { origin, dir }
+            })
+            .unwrap_or(Ray {
+                origin,
+                dir: DVec3::NEG_Z,
+            });
+        let outcome = app.engine.handle_shot(&ray, 1);
+        app.emit_shot_outcome_feedback(outcome, &ray, &[], 0, 0);
+        app.write_artifacts_if_needed();
+
+        assert!(replay_path.exists());
+        let decoded = CalibreReplay::decode(&fs::read(&replay_path).unwrap()).unwrap();
+        assert_eq!(decoded.events, app.replay_events);
+        assert!(perf_path.exists());
+        assert!(!fs::read(&perf_path).unwrap().is_empty());
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
