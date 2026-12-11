@@ -45,7 +45,7 @@ pub fn draw_countdown_overlay(ctx: &egui::Context, d: &UiDrawContext<'_>, remain
     let subtitle = if let Some(h) = &d.ui_state.drill.hud {
         format!(
             "{} · {} (level {})  |  {:.2} cm/360°",
-            h.kind.game().name(),
+            h.game.name(),
             h.kind.name(),
             h.level,
             d.sens_cfg.cm_per_360(),

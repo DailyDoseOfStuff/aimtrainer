@@ -5,7 +5,7 @@ use super::{
     NavTab, UiAction, UiDrawContext, UiFrameResult, modals::modal, settings::SettingsSection,
 };
 use crate::theme::{self, calibre_card, primary_pill_button, secondary_pill_button};
-use aim_core::drills::{DrillCategory, DrillKind, DrillMetrics};
+use aim_core::drills::{DrillCategory, DrillKind, DrillMetrics, DrillTag};
 use aim_core::history::{DrillHistory, RecordOutcome};
 use aim_core::profile::{Game, GameProfile};
 use std::path::PathBuf;
@@ -18,6 +18,8 @@ pub fn game_idx(game: Game) -> usize {
 #[derive(Debug, Clone)]
 pub struct DrillHud {
     pub kind: DrillKind,
+    /// Profile in use (General drills run on the selected game's profile).
+    pub game: Game,
     pub level: u8,
     pub time_left: f64,
     pub duration: f64,
@@ -34,6 +36,7 @@ pub struct DrillHud {
 #[derive(Debug, Clone)]
 pub struct DrillResult {
     pub kind: DrillKind,
+    pub game: Game,
     pub metrics: DrillMetrics,
     pub outcome: RecordOutcome,
 }
@@ -41,6 +44,7 @@ pub struct DrillResult {
 pub struct DrillUi {
     /// `None` = nothing is read or written (scripted runs, tests).
     pub prefs_dir: Option<PathBuf>,
+    /// Selected game profile: the one General drills run with.
     pub game: Game,
     pub profiles: [GameProfile; 2],
     pub histories: [DrillHistory; 2],
@@ -50,6 +54,11 @@ pub struct DrillUi {
     pub result: Option<DrillResult>,
     /// Category chip on the drills page; `None` = all.
     pub category: Option<DrillCategory>,
+    /// Game tag chip on the drills page; `None` = all.
+    pub tag: Option<DrillTag>,
+    /// Running playlist (empty = none) and the index of the drill being played.
+    pub playlist: Vec<DrillKind>,
+    pub playlist_pos: usize,
 }
 
 impl DrillUi {
@@ -75,7 +84,37 @@ impl DrillUi {
             hud: None,
             result: None,
             category: None,
+            tag: None,
+            playlist: Vec::new(),
+            playlist_pos: 0,
         }
+    }
+
+    /// Starts a tag's playlist; returns its first drill.
+    pub fn start_playlist(&mut self, tag: DrillTag) -> Option<DrillKind> {
+        self.playlist = tag.playlist().to_vec();
+        self.playlist_pos = 0;
+        self.playlist.first().copied()
+    }
+
+    /// The playlist's next drill, if one is left after the current one.
+    pub fn playlist_next(&self) -> Option<DrillKind> {
+        if self.playlist.is_empty() {
+            return None;
+        }
+        self.playlist.get(self.playlist_pos + 1).copied()
+    }
+
+    /// Moves the playlist on; returns the drill to start.
+    pub fn advance_playlist(&mut self) -> Option<DrillKind> {
+        let next = self.playlist_next()?;
+        self.playlist_pos += 1;
+        Some(next)
+    }
+
+    pub fn clear_playlist(&mut self) {
+        self.playlist.clear();
+        self.playlist_pos = 0;
     }
 
     pub fn profile(&self, game: Game) -> &GameProfile {
@@ -97,11 +136,12 @@ impl DrillUi {
     }
 
     /// Records one finished run (in memory, and on disk when a prefs dir is set).
-    pub fn record(&mut self, kind: DrillKind, metrics: DrillMetrics) {
-        let i = game_idx(kind.game());
+    /// `game` is the profile the run used, so General drills keep a history per game.
+    pub fn record(&mut self, game: Game, kind: DrillKind, metrics: DrillMetrics) {
+        let i = game_idx(game);
         let outcome = self.histories[i].record(kind, &metrics);
         if let Some(dir) = &self.prefs_dir {
-            let path = DrillHistory::path(dir, kind.game());
+            let path = DrillHistory::path(dir, game);
             if let Err(e) = self.histories[i].save(&path) {
                 self.status
                     .push(format!("history save failed ({}): {e}", path.display()));
@@ -109,6 +149,7 @@ impl DrillUi {
         }
         self.result = Some(DrillResult {
             kind,
+            game,
             metrics,
             outcome,
         });
@@ -181,6 +222,21 @@ fn stat(ui: &mut egui::Ui, label: &str, value: String) {
     });
 }
 
+fn tag_badge(ui: &mut egui::Ui, tag: DrillTag) {
+    let color = match tag {
+        DrillTag::Valorant => theme::ERROR,
+        DrillTag::Overwatch => theme::TERTIARY,
+        DrillTag::General => theme::SUCCESS,
+    };
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, color))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(theme::label_sm(tag.name()).color(color));
+        });
+}
+
 fn draw_drill_card(ui: &mut egui::Ui, kind: DrillKind, h: &DrillHistory, res: &mut UiFrameResult) {
     let level = h.level(kind);
     let avg = h.average(kind);
@@ -196,6 +252,7 @@ fn draw_drill_card(ui: &mut egui::Ui, kind: DrillKind, h: &DrillHistory, res: &m
                     .show(ui, |ui| {
                         ui.label(theme::label_sm(format!("Level {level}")).color(theme::PRIMARY));
                     });
+                tag_badge(ui, kind.tag());
             });
         });
         ui.add(
@@ -246,9 +303,28 @@ fn draw_drill_card(ui: &mut egui::Ui, kind: DrillKind, h: &DrillHistory, res: &m
     });
 }
 
+/// Drill kinds shown under the current tag and category chips, in menu order.
+pub fn visible_drills(tag: Option<DrillTag>, category: Option<DrillCategory>) -> Vec<DrillKind> {
+    DrillKind::ALL
+        .into_iter()
+        .filter(|k| tag.is_none_or(|t| k.tag() == t))
+        .filter(|k| category.is_none_or(|c| k.category() == c))
+        .collect()
+}
+
+/// Categories that hold at least one drill under `tag`, in menu order.
+pub fn categories_for(tag: Option<DrillTag>) -> Vec<DrillCategory> {
+    let mut v = Vec::new();
+    for k in visible_drills(tag, None) {
+        if !v.contains(&k.category()) {
+            v.push(k.category());
+        }
+    }
+    v
+}
+
 pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    let game = d.ui_state.drill.game;
-    let cats = DrillCategory::for_game(game);
+    let cats = categories_for(d.ui_state.drill.tag);
     if d.ui_state
         .drill
         .category
@@ -257,7 +333,8 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
         d.ui_state.drill.category = None;
     }
 
-    // Header: game title + profile pill (opens Settings > Game profiles).
+    // Header: title + the profile General drills use (pill opens Settings > Game profiles).
+    let game = d.ui_state.drill.game;
     let p = d.ui_state.drill.profile(game);
     let pill = format!(
         "{:.3} @ {:.0} DPI · {:.1} cm/360 · FOV {:.0}°",
@@ -267,8 +344,17 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
         p.fov_h
     );
     ui.horizontal_wrapped(|ui| {
-        ui.label(theme::headline_md(format!("{} drills", game.name())));
+        ui.label(theme::headline_md("Drills"));
         ui.add_space(theme::SP_M);
+        ui.label(theme::body_sm("General drills use").color(theme::ON_SURFACE_VARIANT));
+        for g in Game::ALL {
+            if chip(ui, g.name(), d.ui_state.drill.game == g)
+                .on_hover_text(format!("Run General drills with the {} profile", g.name()))
+                .clicked()
+            {
+                d.ui_state.drill.game = g;
+            }
+        }
         let r = ui
             .add(
                 egui::Button::new(theme::mono_sm(pill))
@@ -276,13 +362,14 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
                     .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
                     .corner_radius(16.0),
             )
-            .on_hover_text("Edit this game's profile in Settings");
+            .on_hover_text("Edit this profile in Settings");
         if r.clicked() {
             d.ui_state.nav_tab = NavTab::Settings;
             d.ui_state.settings_section = SettingsSection::Profiles;
         }
     });
-    let p = d.ui_state.drill.profile(game);
+    // Overwatch hitscan weapon (only the Overwatch profile has weapons).
+    let p = d.ui_state.drill.profile(Game::Overwatch);
     let choices = weapon_choices(p);
     if !choices.is_empty() {
         let current = p.weapon.clone();
@@ -294,7 +381,7 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
         };
         let mut pick = current.clone();
         ui.horizontal(|ui| {
-            ui.label(theme::body_sm("Hitscan weapon").color(theme::ON_SURFACE_VARIANT));
+            ui.label(theme::body_sm("Overwatch hitscan weapon").color(theme::ON_SURFACE_VARIANT));
             egui::ComboBox::from_id_salt("ow_weapon")
                 .selected_text(label(&current))
                 .show_ui(ui, |ui| {
@@ -303,22 +390,55 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
                     }
                 })
                 .response
-                .on_hover_text("Used by the hitscan drills; Drill default picks one per drill");
+                .on_hover_text(
+                    "Used by the Overwatch hitscan drills; Drill default picks one per drill",
+                );
         });
         if pick != current {
-            d.ui_state.drill.set_weapon(game, pick);
+            d.ui_state.drill.set_weapon(Game::Overwatch, pick);
         }
     }
     ui.label(
-        theme::body_sm("Pick a skill, press Start. Three runs over target moves you up a level.")
-            .color(theme::ON_SURFACE_VARIANT),
+        theme::body_sm(
+            "Each drill uses its game's profile and sens. Three runs over target moves you up a level.",
+        )
+        .color(theme::ON_SURFACE_VARIANT),
     );
     ui.add_space(theme::SP_S);
 
-    // Category chips.
+    // Playlists: one per tag, run back to back from the results screen.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::label_md("PLAYLISTS").color(theme::ON_SURFACE_VARIANT));
+        for t in DrillTag::ALL {
+            let n = t.playlist().len();
+            if secondary_pill_button(ui, &format!("{} ({n})", t.name()))
+                .on_hover_text(format!(
+                    "Play all {n} {} drills in order, one round each",
+                    t.name()
+                ))
+                .clicked()
+            {
+                res.action = Some(UiAction::StartDrillPlaylist(t));
+            }
+        }
+    });
+    ui.add_space(theme::SP_S);
+
+    // Tag chips, then category chips.
     ui.horizontal_wrapped(|ui| {
         let dui = &mut d.ui_state.drill;
-        if chip(ui, "All", dui.category.is_none()).clicked() {
+        if chip(ui, "All games", dui.tag.is_none()).clicked() {
+            dui.tag = None;
+        }
+        for t in DrillTag::ALL {
+            if chip(ui, t.name(), dui.tag == Some(t)).clicked() {
+                dui.tag = Some(t);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let dui = &mut d.ui_state.drill;
+        if chip(ui, "All skills", dui.category.is_none()).clicked() {
             dui.category = None;
         }
         for &c in &cats {
@@ -332,19 +452,17 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
 
     let cols = grid_columns(ui.available_width());
     let dui = &d.ui_state.drill;
-    let h = dui.history(game);
     for &c in cats
         .iter()
         .filter(|&&c| dui.category.is_none_or(|s| s == c))
     {
         ui.label(theme::label_md(c.name().to_uppercase()).color(theme::ON_SURFACE_VARIANT));
         ui.add_space(theme::SP_XS);
-        let kinds: Vec<DrillKind> = DrillKind::for_game(game)
-            .filter(|k| k.category() == c)
-            .collect();
+        let kinds = visible_drills(dui.tag, Some(c));
         for row in kinds.chunks(cols) {
             ui.columns(cols, |colui| {
                 for (i, &k) in row.iter().enumerate() {
+                    let h = dui.history(k.profile_game(dui.game));
                     draw_drill_card(&mut colui[i], k, h, res);
                 }
             });
@@ -355,12 +473,8 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
 
     ui.separator();
     ui.label(
-        theme::body_sm(if game == Game::Overwatch {
-            "W/A/S/D move · Space jump · Left mouse fire · Esc pause"
-        } else {
-            "W/A/S/D move · Left mouse fire · Esc pause"
-        })
-        .color(theme::ON_SURFACE_VARIANT),
+        theme::body_sm("W/A/S/D move · Space jump (Overwatch) · Left mouse fire · Esc pause")
+            .color(theme::ON_SURFACE_VARIANT),
     );
 }
 
@@ -535,7 +649,7 @@ pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>,
                         return; // HUD mode Minimal: one line, no key hints
                     }
                     ui.label(
-                        egui::RichText::new(hud_key_hint(h.kind.game()))
+                        egui::RichText::new(hud_key_hint(h.game))
                             .size(12.0)
                             .color(theme::ON_SURFACE_VARIANT),
                     );
@@ -549,14 +663,22 @@ pub fn draw_drill_results(
     r: &DrillResult,
     res: &mut UiFrameResult,
 ) {
-    let h = d.ui_state.drill.history(r.kind.game());
+    let h = d.ui_state.drill.history(r.game);
     let max_w = (ctx.content_rect().width() - theme::SP_XL).clamp(280.0, 560.0);
     modal(ctx, egui::Id::unique("drill_results_modal"), max_w, |ui| {
         ui.label(theme::headline_md(format!(
             "{} — {}",
-            r.kind.game().name(),
+            r.game.name(),
             r.kind.name()
         )));
+        let dui = &d.ui_state.drill;
+        if !dui.playlist.is_empty() {
+            ui.label(theme::body_sm(format!(
+                "Playlist: drill {} of {}",
+                dui.playlist_pos + 1,
+                dui.playlist.len()
+            )));
+        }
         ui.label(theme::body_sm(format!("Score = {}", r.kind.score_label())));
         ui.add_space(theme::SP_S);
         egui::Grid::new("drill_results_grid")
@@ -590,8 +712,21 @@ pub fn draw_drill_results(
         draw_status(ui, &d.ui_state.drill.status);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            if primary_pill_button(ui, "Retry").clicked() {
-                res.action = Some(UiAction::RestartRound);
+            let dui = &d.ui_state.drill;
+            if let Some(next) = dui.playlist_next() {
+                if primary_pill_button(ui, &format!("Next: {}", next.name())).clicked() {
+                    res.action = Some(UiAction::NextPlaylistDrill);
+                }
+                if secondary_pill_button(ui, "Retry").clicked() {
+                    res.action = Some(UiAction::RestartRound);
+                }
+            } else {
+                if !dui.playlist.is_empty() {
+                    ui.label(theme::label_md("Playlist done").color(theme::SUCCESS));
+                }
+                if primary_pill_button(ui, "Retry").clicked() {
+                    res.action = Some(UiAction::RestartRound);
+                }
             }
             if secondary_pill_button(ui, "Back").clicked() {
                 res.action = Some(UiAction::BackToMainMenu);
@@ -623,6 +758,7 @@ mod tests {
         );
         let h = DrillHud {
             kind: DrillKind::ReactiveStrafe,
+            game: Game::Overwatch,
             level: 1,
             time_left: 1.0,
             duration: 30.0,
@@ -641,6 +777,35 @@ mod tests {
     fn hud_key_hint_offers_jump_only_where_it_works() {
         assert!(hud_key_hint(Game::Overwatch).contains("Space jump"));
         assert!(!hud_key_hint(Game::Valorant).contains("jump"));
+    }
+
+    #[test]
+    fn tag_and_category_filters_match_the_drill_tags() {
+        assert_eq!(visible_drills(None, None).len(), DrillKind::ALL.len());
+        for t in DrillTag::ALL {
+            let v = visible_drills(Some(t), None);
+            assert_eq!(v.len(), t.playlist().len());
+            for c in categories_for(Some(t)) {
+                assert!(!visible_drills(Some(t), Some(c)).is_empty());
+            }
+        }
+        assert!(!categories_for(Some(DrillTag::Valorant)).contains(&DrillCategory::Tracking));
+    }
+
+    #[test]
+    fn playlist_steps_then_stops() {
+        let mut ui = DrillUi::load(None);
+        assert!(ui.playlist_next().is_none() && ui.advance_playlist().is_none());
+        let first = ui.start_playlist(DrillTag::General);
+        assert_eq!(first, DrillTag::General.playlist().first().copied());
+        let mut n = 1;
+        while ui.advance_playlist().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, DrillTag::General.playlist().len());
+        assert_eq!(ui.playlist_pos + 1, n);
+        ui.clear_playlist();
+        assert!(ui.playlist.is_empty() && ui.playlist_pos == 0);
     }
 
     #[test]

@@ -154,7 +154,9 @@ pub struct ModeRunRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     StartPlaylist,
-    OpenSettings { from_pause: bool },
+    OpenSettings {
+        from_pause: bool,
+    },
     BackFromSettings,
     ResetDefaults,
     Resume,
@@ -171,6 +173,9 @@ pub enum UiAction {
     TestRecommendedSens,
     ExportStatsCsv,
     StartDrill(aim_core::drills::DrillKind),
+    /// Runs one tag's drills back to back.
+    StartDrillPlaylist(aim_core::drills::DrillTag),
+    NextPlaylistDrill,
     Quit,
 }
 
@@ -576,60 +581,39 @@ fn draw_top_command_bar(
                     .inner_margin(egui::Margin::symmetric(4, 3))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            use aim_core::profile::Game;
-                            #[derive(Clone, Copy, PartialEq)]
-                            enum Tab {
-                                Game(Game),
-                                Nav(NavTab),
-                            }
                             let tabs = [
                                 (
-                                    Tab::Game(Game::Valorant),
-                                    "Valorant",
-                                    "Valorant drills, by skill",
+                                    NavTab::Drills,
+                                    "Drills",
+                                    "Valorant, Overwatch and General drills, playlists",
                                 ),
+                                (NavTab::Play, "Free play", "Quick start and recent sessions"),
                                 (
-                                    Tab::Game(Game::Overwatch),
-                                    "Overwatch",
-                                    "Overwatch drills, by skill",
-                                ),
-                                (
-                                    Tab::Nav(NavTab::Play),
-                                    "Free play",
-                                    "Quick start and recent sessions",
-                                ),
-                                (
-                                    Tab::Nav(NavTab::Programs),
+                                    NavTab::Programs,
                                     "Programs",
                                     "Scenario library and playlists",
                                 ),
                                 (
-                                    Tab::Nav(NavTab::Crosshair),
+                                    NavTab::Crosshair,
                                     "Crosshair",
                                     "Crosshair editor with preview",
                                 ),
                                 (
-                                    Tab::Nav(NavTab::Settings),
+                                    NavTab::Settings,
                                     "Settings",
                                     "Sens, profiles, video, HUD, audio, controls",
                                 ),
                             ];
                             for (i, (tab, label, tip)) in tabs.into_iter().enumerate() {
-                                if i == 2 {
+                                if i == 1 {
                                     ui.add(
                                         egui::Separator::default().vertical().spacing(theme::SP_S),
                                     );
                                 }
-                                let on_tab = match tab {
-                                    Tab::Game(g) => {
-                                        d.ui_state.nav_tab == NavTab::Drills
-                                            && d.ui_state.drill.game == g
-                                    }
-                                    Tab::Nav(t) => d.ui_state.nav_tab == t,
-                                };
+                                let on_tab = d.ui_state.nav_tab == tab;
                                 let active = match d.ui_state.phase {
                                     AppPhase::MainMenu => on_tab,
-                                    AppPhase::Settings { .. } => tab == Tab::Nav(NavTab::Settings),
+                                    AppPhase::Settings { .. } => tab == NavTab::Settings,
                                     _ => false,
                                 };
                                 let btn = egui::Button::new(
@@ -653,13 +637,7 @@ fn draw_top_command_bar(
                                     .on_hover_text(tip)
                                     .clicked()
                                 {
-                                    match tab {
-                                        Tab::Game(g) => {
-                                            d.ui_state.nav_tab = NavTab::Drills;
-                                            d.ui_state.drill.game = g;
-                                        }
-                                        Tab::Nav(t) => d.ui_state.nav_tab = t,
-                                    }
+                                    d.ui_state.nav_tab = tab;
                                     d.ui_state.phase = AppPhase::MainMenu;
                                 }
                             }
@@ -1141,7 +1119,7 @@ mod tests {
             ui_state.nav_tab = tab;
             run_frame(&mut ui_state);
         }
-        // Drills tab for the other game too (Settings above already drew both profiles).
+        // Drills page with the Overwatch profile selected for General drills.
         ui_state.drill.game = aim_core::profile::Game::Overwatch;
         ui_state.nav_tab = NavTab::Drills;
         run_frame(&mut ui_state);
@@ -1159,27 +1137,30 @@ mod tests {
                 run_frame(&mut ui_state);
             }
             ui_state.nav_tab = NavTab::Drills;
-            for g in aim_core::profile::Game::ALL {
-                ui_state.drill.game = g;
+            let tags = aim_core::drills::DrillTag::ALL.map(Some);
+            for t in [None].into_iter().chain(tags) {
+                ui_state.drill.tag = t;
                 ui_state.drill.category = None;
                 run_frame(&mut ui_state);
-                for c in aim_core::drills::DrillCategory::for_game(g) {
+                for c in drills::categories_for(t) {
                     ui_state.drill.category = Some(c);
                     run_frame(&mut ui_state);
                 }
             }
         }
-        // A category from the other game is cleared, not left as an empty page.
-        ui_state.drill.game = aim_core::profile::Game::Valorant;
+        // A category with no drills under the chosen tag is cleared, not left as an empty page.
+        ui_state.drill.tag = Some(aim_core::drills::DrillTag::Valorant);
         ui_state.drill.category = Some(aim_core::drills::DrillCategory::Tracking);
         run_frame(&mut ui_state);
         assert_eq!(ui_state.drill.category, None);
+        ui_state.drill.tag = None;
         screen.set(egui::vec2(1280.0, 720.0));
 
         // Drill HUD (countdown, playing, paused) and the drill results panel.
         let kind = aim_core::drills::DrillKind::MultiTap;
         ui_state.drill.hud = Some(drills::DrillHud {
             kind,
+            game: kind.profile_game(ui_state.drill.game),
             level: 1,
             time_left: 20.0,
             duration: 30.0,
@@ -1204,6 +1185,7 @@ mod tests {
             run_frame(&mut ui_state);
         }
         ui_state.drill.record(
+            kind.profile_game(ui_state.drill.game),
             kind,
             aim_core::drills::DrillMetrics {
                 score: 12.5,

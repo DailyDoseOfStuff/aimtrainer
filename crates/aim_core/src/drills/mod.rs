@@ -82,6 +82,59 @@ impl DrillCategory {
     }
 }
 
+/// Menu tag: the game a drill is built for, or General for drills that suit both.
+/// General drills run with whichever game profile the player has selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DrillTag {
+    Valorant,
+    Overwatch,
+    General,
+}
+
+impl DrillTag {
+    pub const ALL: [DrillTag; 3] = [Self::Valorant, Self::Overwatch, Self::General];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Valorant => "Valorant",
+            Self::Overwatch => "Overwatch",
+            Self::General => "General",
+        }
+    }
+
+    /// This tag's playlist, warm-up first: aim basics, then movement and tracking, then
+    /// full fights.
+    pub fn playlist(self) -> &'static [DrillKind] {
+        use DrillKind::*;
+        match self {
+            Self::Valorant => &[
+                CounterStrafeClick,
+                PreAimWalk,
+                ElevationPreAim,
+                CorridorPeek,
+                WallPeek,
+                SliceThePie,
+                JiggleDuel,
+                PeekersAdvantage,
+                DefenderHold,
+                BaitPunish,
+            ],
+            Self::Overwatch => &[
+                ReactiveStrafe,
+                AerialTrack,
+                BlinkReacquire,
+                JumpStrafeDuel,
+                TargetSwitch,
+                CoverDance,
+                HighGround,
+                ScopedDuel,
+                ProjectileLead,
+            ],
+            Self::General => &[MicroFlick, FlickTrack, MultiTap],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrillKind {
@@ -433,6 +486,26 @@ impl DrillKind {
                 Game::Overwatch
             }
             _ => Game::Valorant,
+        }
+    }
+
+    /// Menu tag. Plain flicks, taps and flick-tracking suit both games.
+    pub fn tag(self) -> DrillTag {
+        use DrillKind::*;
+        match self {
+            MicroFlick | MultiTap | FlickTrack => DrillTag::General,
+            k if k.game() == Game::Overwatch => DrillTag::Overwatch,
+            _ => DrillTag::Valorant,
+        }
+    }
+
+    /// The profile (sens, FOV, hitbox, history) a run uses: the drill's own game, or the
+    /// player's selected game for General drills.
+    pub fn profile_game(self, selected: Game) -> Game {
+        if self.tag() == DrillTag::General {
+            selected
+        } else {
+            self.game()
         }
     }
 
@@ -934,6 +1007,10 @@ impl Drill {
     }
     pub fn profile(&self) -> &GameProfile {
         &self.profile
+    }
+    /// Game whose profile this run uses (differs from `kind().game()` for General drills).
+    pub fn game(&self) -> Game {
+        self.profile.game
     }
     pub fn elapsed(&self) -> f64 {
         self.elapsed
@@ -2025,6 +2102,56 @@ mod tests {
                     assert!(!DrillCategory::for_game(o).contains(&c), "{c:?} shared");
                 }
                 assert!(!c.name().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn tags_and_playlists_cover_every_drill_once() {
+        let mut seen = Vec::new();
+        for t in DrillTag::ALL {
+            let list = t.playlist();
+            assert!(!list.is_empty() && !t.name().is_empty());
+            for &k in list {
+                assert_eq!(k.tag(), t, "{} in the wrong playlist", k.slug());
+                assert!(!seen.contains(&k), "{} twice", k.slug());
+                seen.push(k);
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            DrillKind::ALL.len(),
+            "a drill is in no playlist"
+        );
+    }
+
+    #[test]
+    fn general_drills_run_on_either_profile_and_others_keep_their_own() {
+        for k in DrillKind::ALL {
+            for g in Game::ALL {
+                let want = if k.tag() == DrillTag::General {
+                    g
+                } else {
+                    k.game()
+                };
+                assert_eq!(k.profile_game(g), want, "{}", k.slug());
+            }
+        }
+        for &k in DrillTag::General.playlist() {
+            for g in Game::ALL {
+                let mut d = Drill::new(k, GameProfile::default_for(g), 1, 9, 30.0);
+                assert_eq!(d.game(), g);
+                let dt = 1.0 / 120.0;
+                while !d.is_finished() {
+                    let a = d.autopilot();
+                    d.tick(dt, &a.input);
+                    if a.shoot {
+                        d.shoot(a.input.aim);
+                    }
+                }
+                let m = d.metrics();
+                sane(&m);
+                assert!(m.score > 50.0, "{} on {g:?}: {m:?}", k.slug());
             }
         }
     }

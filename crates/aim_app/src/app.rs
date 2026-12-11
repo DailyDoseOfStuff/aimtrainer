@@ -887,10 +887,11 @@ impl AimApp {
             });
         }
         let dui = &mut self.ui_state.drill;
-        dui.game = kind.game();
         dui.result = None;
-        let profile = dui.profile(kind.game()).clone();
-        let level = dui.history(kind.game()).level(kind);
+        // Game drills use their own profile; General drills the selected one.
+        let game = kind.profile_game(dui.game);
+        let profile = dui.profile(game).clone();
+        let level = dui.history(game).level(kind);
         let seed = if self.is_scripted {
             self.scenario_cfg.seed
         } else {
@@ -969,6 +970,7 @@ impl AimApp {
             let m = d.metrics();
             crate::menu::drills::DrillHud {
                 kind: d.kind(),
+                game: d.game(),
                 level: d.level(),
                 time_left: (d.duration() - d.elapsed()).max(0.0),
                 duration: d.duration(),
@@ -1011,7 +1013,7 @@ impl AimApp {
         };
         let out = serde_json::json!({
             "drill": d.kind().slug(),
-            "game": d.kind().game().slug(),
+            "game": d.game().slug(),
             "level": d.level(),
             "duration_secs": d.duration(),
             "metrics": d.metrics(),
@@ -1024,8 +1026,8 @@ impl AimApp {
         let Some(d) = &self.drill else {
             return;
         };
-        let (kind, metrics) = (d.kind(), d.metrics());
-        self.ui_state.drill.record(kind, metrics);
+        let (game, kind, metrics) = (d.game(), d.kind(), d.metrics());
+        self.ui_state.drill.record(game, kind, metrics);
         self.ui_state.phase = AppPhase::RoundComplete;
         if let Some(window) = &self.window {
             self.sync_cursor(window);
@@ -1180,7 +1182,20 @@ impl AimApp {
                 Some(kind) => self.start_drill(kind),
                 None => self.start_round_with_countdown(),
             },
-            UiAction::StartDrill(kind) => self.start_drill(kind),
+            UiAction::StartDrill(kind) => {
+                self.ui_state.drill.clear_playlist();
+                self.start_drill(kind);
+            }
+            UiAction::StartDrillPlaylist(tag) => {
+                if let Some(kind) = self.ui_state.drill.start_playlist(tag) {
+                    self.start_drill(kind);
+                }
+            }
+            UiAction::NextPlaylistDrill => {
+                if let Some(kind) = self.ui_state.drill.advance_playlist() {
+                    self.start_drill(kind);
+                }
+            }
             UiAction::NextPlaylistMode => {
                 if self.ui_state.playlist_index + 1 < self.ui_state.selected_modes.len() {
                     self.ui_state.playlist_index += 1;
@@ -1197,6 +1212,7 @@ impl AimApp {
                 self.start_round_with_countdown();
             }
             UiAction::BackToMainMenu => {
+                self.ui_state.drill.clear_playlist();
                 self.ui_state.playlist_index = 0;
                 self.ui_state.playlist_results.clear();
                 self.end_drill();
@@ -2511,6 +2527,64 @@ mod tests {
         app.on_interactive_round_finished();
         assert_eq!(app.ui_state.phase, AppPhase::PlaylistComplete);
         assert_eq!(app.ui_state.playlist_results.len(), 2);
+    }
+
+    #[test]
+    fn drill_playlist_runs_in_order_and_general_drills_use_the_selected_profile() {
+        use aim_core::drills::DrillTag;
+        use aim_core::profile::Game;
+        let mut app = AimApp::new(AppConfig {
+            background_test: true,
+            ..Default::default()
+        });
+        app.scenario_cfg.duration_secs = 5.0;
+        let finish = |app: &mut AimApp| {
+            app.ui_state.phase = AppPhase::Playing;
+            let d = app.drill.as_mut().unwrap();
+            while !d.is_finished() {
+                let a = d.autopilot();
+                d.tick(0.05, &a.input);
+            }
+            app.handle_round_end_once();
+            assert_eq!(app.ui_state.phase, AppPhase::RoundComplete);
+        };
+
+        // General playlist on the Overwatch profile: every drill runs with OW sens.
+        app.ui_state.drill.game = Game::Overwatch;
+        app.apply_ui_action(UiAction::StartDrillPlaylist(DrillTag::General));
+        let list = DrillTag::General.playlist();
+        for (i, &kind) in list.iter().enumerate() {
+            let d = app.drill.as_ref().unwrap();
+            assert_eq!((d.kind(), d.game()), (kind, Game::Overwatch));
+            finish(&mut app);
+            let r = app.ui_state.drill.result.as_ref().unwrap();
+            assert_eq!(r.game, Game::Overwatch);
+            let last = i + 1 == list.len();
+            assert_eq!(app.ui_state.drill.playlist_next().is_none(), last);
+            app.apply_ui_action(UiAction::NextPlaylistDrill);
+        }
+        // Past the end nothing new starts; the selected game was never changed.
+        assert_eq!(app.drill.as_ref().unwrap().kind(), *list.last().unwrap());
+        assert_eq!(app.ui_state.drill.game, Game::Overwatch);
+        let ow = app.ui_state.drill.history(Game::Overwatch);
+        assert!(ow.record_of(DrillKind::MicroFlick).is_some());
+        assert!(
+            app.ui_state
+                .drill
+                .history(Game::Valorant)
+                .record_of(DrillKind::MicroFlick)
+                .is_none()
+        );
+
+        // A game drill keeps its own profile whatever is selected, and Back ends the playlist.
+        app.apply_ui_action(UiAction::StartDrillPlaylist(DrillTag::Valorant));
+        assert_eq!(app.drill.as_ref().unwrap().game(), Game::Valorant);
+        app.apply_ui_action(UiAction::BackToMainMenu);
+        assert!(app.ui_state.drill.playlist.is_empty());
+        // A single Start drops any playlist.
+        app.apply_ui_action(UiAction::StartDrillPlaylist(DrillTag::Overwatch));
+        app.apply_ui_action(UiAction::StartDrill(DrillKind::ReactiveStrafe));
+        assert!(app.ui_state.drill.playlist_next().is_none());
     }
 
     #[test]
