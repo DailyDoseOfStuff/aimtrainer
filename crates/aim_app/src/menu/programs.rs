@@ -210,6 +210,9 @@ pub fn draw_programs_page(
             MotionProfile::ForwardBack { .. } => "ForwardBack",
             MotionProfile::Jumper { .. } => "Jumper",
             MotionProfile::Chasing { .. } => "Chasing",
+            MotionProfile::Glider { .. } => "Glider",
+            MotionProfile::Chaos { .. } => "Chaos",
+            MotionProfile::Whirl { .. } => "Orbit",
         };
 
         calibre_card(ui, |ui| {

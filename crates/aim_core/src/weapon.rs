@@ -273,11 +273,21 @@ impl RecoilState {
         if !self.ready() {
             return None;
         }
+        Some(self.fire_inner(true))
+    }
+
+    /// Fire one shot ignoring the weapon's own fire rate (the scenario sets the
+    /// rate). Spray pattern and kick still apply.
+    pub fn fire_unlimited(&mut self) -> Kick {
+        self.fire_inner(false)
+    }
+
+    fn fire_inner(&mut self, use_rate: bool) -> Kick {
         let p = self.profile;
         if self.since_last_shot >= p.spray_reset_s {
             self.shots_in_spray = 0;
         }
-        if let Some(rps) = p.rounds_per_sec.filter(|r| *r > 0.0) {
+        if let Some(rps) = p.rounds_per_sec.filter(|r| use_rate && *r > 0.0) {
             // Carry the remainder so frame rate doesn't change the real fire rate.
             self.cooldown += 1.0 / rps;
         }
@@ -301,11 +311,11 @@ impl RecoilState {
         self.outstanding[1] += pitch;
         self.shots_in_spray += 1;
         self.since_last_shot = 0.0;
-        Some(Kick {
+        Kick {
             yaw_deg: yaw,
             pitch_deg: pitch,
             visual: p.visual_kick,
-        })
+        }
     }
 
     /// Advance timers; returns the recovery to add to the view this step
@@ -354,8 +364,8 @@ pub fn apply_view_kick(camera: &mut Camera, yaw_deg: f64, pitch_deg: f64) {
         return;
     }
     camera.yaw_rad = (camera.yaw_rad + yaw_deg.to_radians()).rem_euclid(std::f64::consts::TAU);
-    let limit = 89.0_f64.to_radians();
-    camera.pitch_rad = (camera.pitch_rad + pitch_deg.to_radians()).clamp(-limit, limit);
+    camera.pitch_rad = (camera.pitch_rad + pitch_deg.to_radians())
+        .clamp(-crate::camera::MAX_PITCH_RAD, crate::camera::MAX_PITCH_RAD);
 }
 
 #[cfg(test)]
@@ -388,7 +398,10 @@ mod tests {
             assert_eq!(k.as_str().parse::<WeaponKind>().unwrap(), k);
             assert!(!k.display_name().is_empty() && !k.summary().is_empty());
         }
-        assert_eq!("Tactical Rifle".parse::<WeaponKind>().unwrap(), WeaponKind::TacticalRifle);
+        assert_eq!(
+            "Tactical Rifle".parse::<WeaponKind>().unwrap(),
+            WeaponKind::TacticalRifle
+        );
         assert_eq!("none".parse::<WeaponKind>().unwrap(), WeaponKind::NoRecoil);
         assert!("laser".parse::<WeaponKind>().is_err());
         assert_eq!(WeaponKind::default(), WeaponKind::Classic);
@@ -439,7 +452,10 @@ mod tests {
         let mut st = RecoilState::new(WeaponKind::Revolver, 2);
         let k = st.try_fire().unwrap();
         assert!(k.pitch_deg > 2.0 && k.visual > 1.0);
-        assert!(st.try_fire().is_none(), "second click right away must not fire");
+        assert!(
+            st.try_fire().is_none(),
+            "second click right away must not fire"
+        );
         for _ in 0..49 {
             st.tick(0.01);
         }
@@ -457,7 +473,10 @@ mod tests {
         for _ in 0..100 {
             back += st.tick(0.01)[1];
         }
-        assert!((back + k.pitch_deg).abs() < 1e-6, "kick {k:?} recovered {back}");
+        assert!(
+            (back + k.pitch_deg).abs() < 1e-6,
+            "kick {k:?} recovered {back}"
+        );
         assert!(st.outstanding_deg()[1].abs() < 1e-9);
     }
 
@@ -471,7 +490,10 @@ mod tests {
         for _ in 0..100 {
             back += st.tick(0.01)[1];
         }
-        assert!(back.abs() < 1e-9, "recovery moved view {back} after full compensation");
+        assert!(
+            back.abs() < 1e-9,
+            "recovery moved view {back} after full compensation"
+        );
         // Moving the same way as the kick cancels nothing.
         let k2 = {
             st.tick(1.0);
