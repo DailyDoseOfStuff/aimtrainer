@@ -21,3 +21,4 @@ pub mod scenario;
 pub mod sens_finder;
 pub mod sensitivity;
 pub mod telemetry;
+pub mod weapon;
