@@ -1,9 +1,11 @@
 //! Valorant / Overwatch drills: per-game profiles + history state, the Drills tab, the
 //! drill HUD and the drill results panel. The running `Drill` itself lives on `AimApp`.
 
-use super::{UiAction, UiDrawContext, UiFrameResult, modals::modal};
+use super::{
+    NavTab, UiAction, UiDrawContext, UiFrameResult, modals::modal, settings::SettingsSection,
+};
 use crate::theme::{self, calibre_card, primary_pill_button, secondary_pill_button};
-use aim_core::drills::{DrillKind, DrillMetrics};
+use aim_core::drills::{DrillCategory, DrillKind, DrillMetrics};
 use aim_core::history::{DrillHistory, RecordOutcome};
 use aim_core::profile::{Game, GameProfile};
 use std::path::PathBuf;
@@ -43,6 +45,8 @@ pub struct DrillUi {
     pub status: Vec<String>,
     pub hud: Option<DrillHud>,
     pub result: Option<DrillResult>,
+    /// Category chip on the drills page; `None` = all.
+    pub category: Option<DrillCategory>,
 }
 
 impl DrillUi {
@@ -67,6 +71,7 @@ impl DrillUi {
             status,
             hud: None,
             result: None,
+            category: None,
         }
     }
 
@@ -125,53 +130,198 @@ fn draw_status(ui: &mut egui::Ui, status: &[String]) {
     }
 }
 
-pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    let dui = &mut d.ui_state.drill;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(theme::headline_md("Drills"));
-        ui.add_space(theme::SP_M);
-        for g in Game::ALL {
-            ui.selectable_value(&mut dui.game, g, g.name());
-        }
+/// Columns for the drill card grid: one per ~340 px, 1..=3. Pure so it can be tested.
+pub fn grid_columns(width: f32) -> usize {
+    (((width + theme::SP_M) / (340.0 + theme::SP_M)).floor() as usize).clamp(1, 3)
+}
+
+/// Avg(10) as a share of the target, for the card's progress bar (0 when no runs yet).
+pub fn target_progress(avg: Option<f64>, target: f64) -> f32 {
+    match avg {
+        Some(a) if target > 0.0 => (a / target).clamp(0.0, 1.0) as f32,
+        _ => 0.0,
+    }
+}
+
+fn chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.add(
+        egui::Button::selectable(
+            active,
+            egui::RichText::new(label)
+                .size(13.0)
+                .strong()
+                .color(if active {
+                    theme::ON_PRIMARY
+                } else {
+                    theme::ON_SURFACE_VARIANT
+                }),
+        )
+        .corner_radius(16.0)
+        .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+fn stat(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.vertical(|ui| {
+        ui.label(theme::label_sm(label).color(theme::ON_SURFACE_VARIANT));
+        ui.label(theme::mono_sm(value));
     });
-    let p = dui.profile(dui.game);
-    ui.label(theme::body_sm(format!(
-        "Profile: sens {:.3} @ {:.0} DPI · FOV {:.0}° · {:.1} cm/360 (edit in Settings)",
+}
+
+fn draw_drill_card(ui: &mut egui::Ui, kind: DrillKind, h: &DrillHistory, res: &mut UiFrameResult) {
+    let level = h.level(kind);
+    let avg = h.average(kind);
+    calibre_card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(theme::headline_sm(kind.name()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::Frame::new()
+                    .fill(theme::SURFACE_CONTAINER_HIGH)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(theme::label_sm(format!("Level {level}")).color(theme::PRIMARY));
+                    });
+            });
+        });
+        ui.add(
+            egui::Label::new(theme::body_sm(kind.purpose()).color(theme::ON_SURFACE_VARIANT))
+                .wrap(),
+        );
+        ui.add_space(theme::SP_S);
+        ui.horizontal(|ui| {
+            stat(ui, "Best", fmt_opt(h.best(kind)));
+            ui.add_space(theme::SP_L);
+            stat(ui, "Avg (10)", fmt_opt(avg));
+            ui.add_space(theme::SP_L);
+            stat(ui, "Target", format!("{:.0}", kind.target_score()));
+        });
+        let frac = target_progress(avg, kind.target_score());
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .desired_height(4.0)
+                .fill(if frac >= 1.0 {
+                    theme::SUCCESS
+                } else {
+                    theme::PRIMARY
+                }),
+        );
+        ui.add(
+            egui::Label::new(
+                theme::label_sm(format!(
+                    "Score: {} · {} {:.2}",
+                    kind.score_label(),
+                    kind.knob(),
+                    kind.knob_value(level)
+                ))
+                .color(theme::ON_SURFACE_VARIANT),
+            )
+            .wrap(),
+        );
+        ui.add_space(theme::SP_XS);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if primary_pill_button(ui, "Start")
+                    .on_hover_text(format!("Start {} at level {level}", kind.name()))
+                    .clicked()
+                {
+                    res.action = Some(UiAction::StartDrill(kind));
+                }
+            });
+        });
+    });
+}
+
+pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
+    let game = d.ui_state.drill.game;
+    let cats = DrillCategory::for_game(game);
+    if d.ui_state
+        .drill
+        .category
+        .is_some_and(|c| !cats.contains(&c))
+    {
+        d.ui_state.drill.category = None;
+    }
+
+    // Header: game title + profile pill (opens Settings > Game profiles).
+    let p = d.ui_state.drill.profile(game);
+    let pill = format!(
+        "{:.3} @ {:.0} DPI · {:.1} cm/360 · FOV {:.0}°",
         p.sens,
         p.dpi,
-        p.fov_h,
-        p.cm_per_360()
-    )));
-    ui.label(theme::body_sm(
-        "Move: W/A/S/D, jump: Space (physical keys). Step up a level after 3 runs over target.",
-    ));
-    draw_status(ui, &dui.status);
+        p.cm_per_360(),
+        p.fov_h
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::headline_md(format!("{} drills", game.name())));
+        ui.add_space(theme::SP_M);
+        let r = ui
+            .add(
+                egui::Button::new(theme::mono_sm(pill))
+                    .fill(theme::SURFACE_CONTAINER_LOW)
+                    .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                    .corner_radius(16.0),
+            )
+            .on_hover_text("Edit this game's profile in Settings");
+        if r.clicked() {
+            d.ui_state.nav_tab = NavTab::Settings;
+            d.ui_state.settings_section = SettingsSection::Profiles;
+        }
+    });
+    ui.label(
+        theme::body_sm("Pick a skill, press Start. Three runs over target moves you up a level.")
+            .color(theme::ON_SURFACE_VARIANT),
+    );
     ui.add_space(theme::SP_S);
-    let h = dui.history(dui.game);
-    for kind in DrillKind::for_game(dui.game) {
-        let level = h.level(kind);
-        calibre_card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(theme::headline_sm(kind.name()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary_pill_button(ui, "Start").clicked() {
-                        res.action = Some(UiAction::StartDrill(kind));
-                    }
-                });
+
+    // Category chips.
+    ui.horizontal_wrapped(|ui| {
+        let dui = &mut d.ui_state.drill;
+        if chip(ui, "All", dui.category.is_none()).clicked() {
+            dui.category = None;
+        }
+        for &c in &cats {
+            if chip(ui, c.name(), dui.category == Some(c)).clicked() {
+                dui.category = Some(c);
+            }
+        }
+    });
+    draw_status(ui, &d.ui_state.drill.status);
+    ui.add_space(theme::SP_M);
+
+    let cols = grid_columns(ui.available_width());
+    let dui = &d.ui_state.drill;
+    let h = dui.history(game);
+    for &c in cats
+        .iter()
+        .filter(|&&c| dui.category.is_none_or(|s| s == c))
+    {
+        ui.label(theme::label_md(c.name().to_uppercase()).color(theme::ON_SURFACE_VARIANT));
+        ui.add_space(theme::SP_XS);
+        let kinds: Vec<DrillKind> = DrillKind::for_game(game)
+            .filter(|k| k.category() == c)
+            .collect();
+        for row in kinds.chunks(cols) {
+            ui.columns(cols, |colui| {
+                for (i, &k) in row.iter().enumerate() {
+                    draw_drill_card(&mut colui[i], k, h, res);
+                }
             });
-            ui.add(egui::Label::new(theme::body_md(kind.purpose())).wrap());
-            ui.label(theme::mono_sm(format!(
-                "Level {level} ({} {:.2}) · Best {} · Avg(10) {} · Target {:.0} {}",
-                kind.knob(),
-                kind.knob_value(level),
-                fmt_opt(h.best(kind)),
-                fmt_opt(h.average(kind)),
-                kind.target_score(),
-                kind.score_label(),
-            )));
-        });
+            ui.add_space(theme::SP_M);
+        }
         ui.add_space(theme::SP_S);
     }
+
+    ui.separator();
+    ui.label(
+        theme::body_sm(if game == Game::Overwatch {
+            "W/A/S/D move · Space jump · Left mouse fire · Esc pause"
+        } else {
+            "W/A/S/D move · Left mouse fire · Esc pause"
+        })
+        .color(theme::ON_SURFACE_VARIANT),
+    );
 }
 
 /// Settings section: both game profiles, editable, with cm/360 and Save.
@@ -339,7 +489,7 @@ pub fn draw_drill_results(
             .num_columns(2)
             .spacing([theme::SP_L, theme::SP_XS])
             .show(ui, |ui| {
-                for (k, v) in r.metrics.rows() {
+                for (k, v) in r.metrics.rows().into_iter().filter(|(_, v)| v != "-") {
                     ui.label(k);
                     ui.label(theme::mono_sm(v));
                     ui.end_row();
@@ -374,4 +524,36 @@ pub fn draw_drill_results(
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_columns_follow_width() {
+        assert_eq!(grid_columns(200.0), 1);
+        assert_eq!(grid_columns(500.0), 1);
+        assert_eq!(grid_columns(720.0), 2);
+        assert_eq!(grid_columns(1100.0), 3);
+        assert_eq!(grid_columns(4000.0), 3);
+        assert_eq!(grid_columns(0.0), 1);
+    }
+
+    #[test]
+    fn target_progress_clamps_and_handles_no_runs() {
+        assert_eq!(target_progress(None, 60.0), 0.0);
+        assert_eq!(target_progress(Some(30.0), 60.0), 0.5);
+        assert_eq!(target_progress(Some(90.0), 60.0), 1.0);
+        assert_eq!(target_progress(Some(-5.0), 60.0), 0.0);
+        assert_eq!(target_progress(Some(5.0), 0.0), 0.0);
+    }
+
+    #[test]
+    fn default_ui_opens_on_valorant_drills() {
+        let s = super::super::UiState::new(aim_core::scenario::ScenarioKind::Gridshot, false);
+        assert_eq!(s.nav_tab, NavTab::Drills);
+        assert_eq!(s.drill.game, Game::Valorant);
+        assert_eq!(s.drill.category, None);
+    }
 }

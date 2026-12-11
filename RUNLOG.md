@@ -42,3 +42,31 @@ Source: user's Gemini plan (design input only). Skipped: local REA of game/Aimla
 - Replaced: angle_hold (superseded by defender_hold + corridor_peek). Its old history entry is ignored.
 - Cut/simplified: Mode 9 utility (optional) not built; head-height trim strip not rendered (needs a render colour); hitbox is head sphere + one body capsule (no separate leg capsule); peek bots move kinematically along a lane; holders react on the peeker's head/body centre, not a shoulder edge; bots "shoot" as an instant death after their reaction.
 - Tests: aim_core 113 pass (new: decay curve, tangent solver x5, fixed step, shoulder bait, bot reaction, false positive, crouch, view delay, holder cover, two-angle flag, ledges, placement grading). aim_app 62 pass (raw-input Windows test skipped). Clippy aim_core clean; workspace still the 15 pre-existing Windows-only errors.
+
+## Round 3b: menu and Settings redesign (Dec 11, cloud)
+
+Ask (relayed): redesign the whole menu so it looks good and is easy to navigate, Settings included.
+
+New structure:
+- Top bar: `Valorant | Overwatch | Free play  Programs  Crosshair  Settings` (thin divider after the two games). Game tabs open the drills page for that game. Each tab has a hover tip. App now opens on Valorant drills (was Play hub, now "Free play").
+- Drills page: "<Game> drills" title, profile pill (sens @ DPI · cm/360 · FOV, click = Settings > Game profiles), one-line how-to, category chips (All + the game's categories), then a section per category with a card grid.
+  - Valorant categories: Peeks & angle holds (defender_hold, corridor_peek, peekers_advantage, bait_punish, jiggle_duel); Taking fights (wall_peek, slice_the_pie, counter_strafe_click); Crosshair placement (pre_aim_walk, elevation_pre_aim); Flicks & taps (micro_flick, multi_tap).
+  - Overwatch categories: Tracking (strafe_track, vertical_track, close_erratic); Flick & track (flick_track, jump_strafe_duel); Projectiles (projectile_lead).
+  - Card: name, Level badge, short description, Best / Avg(10) / Target, progress bar (avg vs target, green at target), score + knob line, Start.
+  - Grid columns = floor((w+12)/(340+12)) clamped 1..3; rows via `ui.columns`, so no absolute positioning.
+  - Footer: controls line for that game.
+- Results panel: only rows that apply to the drill (skips "-").
+- Settings: side list (200 px) on Medium/Wide, wrapped chips on Compact; one section at a time, footer (conversion line, Back, Reset All, Saved) always under it. Sections: Sensitivity (sens + cm/360, ADS, randomizer), Game profiles (Valorant/Overwatch sens, DPI, FOV, cm/360), Video & display (display/FOV/frame rate + visuals & arena), Crosshair (button to the editor page; disabled from pause), HUD, Audio, Controls (read-only key list: no rebinding exists in the app).
+- aim_core: `DrillCategory` + `DrillKind::category()`.
+
+Tests: aim_core 114 pass (new: categories_group_each_game_without_mixing). aim_app 65 pass (new: grid_columns_follow_width, target_progress_clamps_and_handles_no_runs, default_ui_opens_on_valorant_drills; headless egui pass now draws every Settings section and every drill category at 600x640, 960x720 and 1920x1080, and checks a stale category chip is cleared). aim_core clippy clean; workspace clippy = same 15 Windows-only pre-existing errors.
+
+Eyeball on Windows:
+1. Top bar: 6 tabs fit on one line at your normal window size; active tab orange; hover tips show.
+2. App opens on Valorant drills; clicking Overwatch swaps the list and the profile pill.
+3. Drill cards: 3 per row on a wide window, 2 at ~1000 px, 1 when narrow; Start buttons line up at the card bottom-right; cards in a row may differ in height (expected).
+4. Category chips filter; "All" brings everything back.
+5. Profile pill opens Settings on Game profiles.
+6. Settings: side list on the left, one section on the right, footer always visible under it; narrow window switches to chips on top.
+7. Settings > Crosshair button opens the crosshair page; from pause it shows a note instead.
+8. Results panel after a drill: only relevant metrics listed.

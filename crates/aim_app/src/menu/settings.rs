@@ -1,7 +1,7 @@
 use super::{Breakpoint, UiAction, UiDrawContext, UiFrameResult};
 use crate::audio::AudioConfig;
 use crate::config::{HudMode, UiScaleSetting};
-use crate::theme::{self, calibre_card, secondary_pill_button};
+use crate::theme::{self, calibre_card, primary_pill_button, secondary_pill_button};
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
@@ -28,6 +28,83 @@ fn section_header(ui: &mut egui::Ui, title: &str, can_reset: bool, on_reset: imp
     ui.add_space(theme::SP_XS);
 }
 
+/// Settings page sections, shown one at a time from a side list (top chips when narrow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Sensitivity,
+    Profiles,
+    Video,
+    Crosshair,
+    Hud,
+    Audio,
+    Controls,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 7] = [
+        Self::Sensitivity,
+        Self::Profiles,
+        Self::Video,
+        Self::Crosshair,
+        Self::Hud,
+        Self::Audio,
+        Self::Controls,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sensitivity => "Sensitivity",
+            Self::Profiles => "Game profiles",
+            Self::Video => "Video & display",
+            Self::Crosshair => "Crosshair",
+            Self::Hud => "HUD",
+            Self::Audio => "Audio",
+            Self::Controls => "Controls",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Self::Sensitivity => "Free-play sens, cm/360, ADS and the sens randomizer.",
+            Self::Profiles => "Valorant and Overwatch drill sens, DPI, FOV and cm/360.",
+            Self::Video => "Display, frame rate, FOV and arena look.",
+            Self::Crosshair => "Shape, colour and size, with a live preview.",
+            Self::Hud => "How much the in-run HUD shows.",
+            Self::Audio => "Hit, kill and UI sounds.",
+            Self::Controls => "Keys and mouse buttons.",
+        }
+    }
+}
+
+/// Fixed key reference (no rebinding exists yet).
+pub const CONTROLS: [(&str, &str); 6] = [
+    ("Left mouse", "Fire"),
+    ("Right mouse", "Aim down sights (toggle, when ADS is on)"),
+    ("W / A / S / D", "Move (drills)"),
+    ("Space", "Jump (Overwatch drills)"),
+    ("Esc", "Pause, or back out of a menu"),
+    ("Mouse", "Look (raw input)"),
+];
+
+fn section_nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.add(
+        egui::Button::selectable(
+            active,
+            egui::RichText::new(label)
+                .size(13.5)
+                .strong()
+                .color(if active {
+                    theme::ON_PRIMARY
+                } else {
+                    theme::ON_SURFACE_VARIANT
+                }),
+        )
+        .corner_radius(8.0)
+        .min_size(egui::vec2(0.0, 34.0)),
+    )
+}
+
 pub fn draw_settings_content(
     ui: &mut egui::Ui,
     d: &mut UiDrawContext<'_>,
@@ -36,6 +113,12 @@ pub fn draw_settings_content(
     bp: Breakpoint,
 ) {
     let finder_locked = d.ui_state.finder_session.is_some();
+    ui.label(theme::headline_md(if from_pause {
+        "Settings (paused)"
+    } else {
+        "Settings"
+    }));
+    ui.add_space(theme::SP_S);
     if finder_locked {
         egui::Frame::new()
             .fill(theme::SURFACE_VARIANT)
@@ -58,19 +141,75 @@ pub fn draw_settings_content(
 
     let total_w = ui.available_width().max(260.0);
     let gap = theme::SP_L;
-    let stacked = bp == Breakpoint::Compact;
+    let side_w = 200.0;
+    let mut section = d.ui_state.settings_section;
 
-    let draw_left = |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
-        calibre_card(ui, |ui| {
-            section_header(
-                ui,
-                if from_pause {
-                    "Sensitivity (Paused)"
-                } else {
-                    "Sensitivity"
+    if bp == Breakpoint::Compact {
+        ui.horizontal_wrapped(|ui| {
+            for s in SettingsSection::ALL {
+                if section_nav_button(ui, s.name(), s == section).clicked() {
+                    section = s;
+                }
+            }
+        });
+        ui.add_space(theme::SP_M);
+        draw_section(ui, d, section, from_pause, finder_locked, res);
+        ui.add_space(theme::SP_M);
+        draw_footer(ui, d, from_pause, finder_locked, res);
+    } else {
+        let content_w = (total_w - side_w - gap).clamp(280.0, 860.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(side_w, 0.0),
+                egui::Layout::top_down_justified(egui::Align::Min),
+                |ui| {
+                    ui.set_width(side_w);
+                    for s in SettingsSection::ALL {
+                        if section_nav_button(ui, s.name(), s == section)
+                            .on_hover_text(s.blurb())
+                            .clicked()
+                        {
+                            section = s;
+                        }
+                    }
                 },
-                !finder_locked,
-                || {
+            );
+            ui.add_space(gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(content_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(content_w);
+                    draw_section(ui, d, section, from_pause, finder_locked, res);
+                    ui.add_space(theme::SP_M);
+                    draw_footer(ui, d, from_pause, finder_locked, res);
+                },
+            );
+        });
+    }
+    d.ui_state.settings_section = section;
+}
+
+fn draw_section(
+    ui: &mut egui::Ui,
+    d: &mut UiDrawContext<'_>,
+    section: SettingsSection,
+    from_pause: bool,
+    finder_locked: bool,
+    res: &mut UiFrameResult,
+) {
+    ui.label(theme::body_sm(section.blurb()).color(theme::ON_SURFACE_VARIANT));
+    ui.add_space(theme::SP_S);
+    let divider = |ui: &mut egui::Ui| {
+        ui.add_space(theme::SP_M);
+        ui.separator();
+        ui.add_space(theme::SP_S);
+    };
+    match section {
+        SettingsSection::Sensitivity => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_header(ui, "Sensitivity", !finder_locked, || {
                     let def = SensitivityConfig::default();
                     d.sens_cfg.game = def.game;
                     d.sens_cfg.in_game_sens = def.in_game_sens;
@@ -85,137 +224,156 @@ pub fn draw_settings_content(
                         .position(|g| g.cli_name() == def.game.cli_name())
                         .unwrap_or(0);
                     res.sens_changed = true;
-                },
-            );
-            draw_sensitivity_section(ui, d, res);
-
-            ui.add_space(theme::SP_M);
-            ui.separator();
-            ui.add_space(theme::SP_S);
-
-            section_header(ui, "ADS (Aim Down Sights)", !finder_locked, || {
-                d.sens_cfg.ads = AdsConfig::default();
-                res.sens_changed = true;
-            });
-            draw_ads_section(ui, d, res);
-
-            ui.add_space(theme::SP_M);
-            ui.separator();
-            ui.add_space(theme::SP_S);
-
-            section_header(ui, "Sensitivity Randomizer", !finder_locked, || {
-                d.sens_cfg.randomizer = SensitivityRandomizerConfig::default();
-                res.rand_changed = true;
-            });
-            draw_randomizer_section(ui, d, res);
-        });
-
-        ui.add_space(theme::SP_M);
-        calibre_card(ui, |ui| {
-            section_header(ui, "Visuals & Arena", true, || {
-                *d.cosmetics = ArenaTargetCosmetics::default();
-                res.cosmetics_changed = true;
-            });
-            draw_settings_visuals_section(ui, d, res);
-        });
-    };
-
-    let draw_right = |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
-        calibre_card(ui, |ui| {
-            section_header(ui, "Display & Performance", true, || {
-                *d.render_options = LowLatencyRenderOptions::default();
-                *d.ui_scale = UiScaleSetting::Auto;
-                d.ui_state.countdown_secs = 3.0;
-                res.render_opts_changed = true;
-                res.prefs_changed = true;
-            });
-            draw_display_section(ui, d, res);
-
-            ui.add_space(theme::SP_M);
-            ui.separator();
-            ui.add_space(theme::SP_S);
-
-            section_header(ui, "HUD", true, || {
-                *d.hud_mode = HudMode::Standard;
-                res.prefs_changed = true;
-            });
-            draw_hud_section(ui, d, res);
-
-            ui.add_space(theme::SP_M);
-            ui.separator();
-            ui.add_space(theme::SP_S);
-
-            section_header(ui, "Audio", true, || {
-                *d.audio_cfg = AudioConfig::default();
-                res.audio_changed = true;
-            });
-            draw_audio_section(ui, d, res);
-        });
-
-        ui.add_space(theme::SP_M);
-        super::drills::draw_profiles_card(ui, d);
-
-        ui.add_space(theme::SP_M);
-        calibre_card(ui, |ui| {
-            ui.add(
-                egui::Label::new(theme::mono_sm(format!(
-                    "Conversion: {:.5}  ·  App Sens: {:.4}  ·  {:.2} cm/360°",
-                    d.sens_cfg.conversion_factor(),
-                    d.sens_cfg.app_sensitivity(),
-                    d.sens_cfg.cm_per_360(),
-                )))
-                .wrap(),
-            );
-            ui.add_space(theme::SP_M);
-            ui.horizontal_wrapped(|ui| {
-                let back_label = if from_pause { "Back to Pause" } else { "Back" };
-                if secondary_pill_button(ui, back_label).clicked() {
-                    res.action = Some(UiAction::BackFromSettings);
-                }
-                ui.add_enabled_ui(!finder_locked, |ui| {
-                    if secondary_pill_button(ui, "Reset All Defaults").clicked() {
-                        res.action = Some(UiAction::ResetDefaults);
-                    }
                 });
-                if let Some(until) = d.ui_state.saved_toast_until {
-                    let now = Instant::now();
-                    if until > now {
-                        let alpha = ((until - now).as_secs_f32() / 2.0).clamp(0.0, 1.0);
-                        let color = egui::Color32::from_rgba_unmultiplied(
-                            theme::SUCCESS.r(),
-                            theme::SUCCESS.g(),
-                            theme::SUCCESS.b(),
-                            (alpha * 255.0) as u8,
-                        );
-                        ui.label(theme::label_md("Saved").color(color));
-                    } else {
-                        d.ui_state.saved_toast_until = None;
-                    }
+                draw_sensitivity_section(ui, d, res);
+                divider(ui);
+                section_header(ui, "ADS (Aim Down Sights)", !finder_locked, || {
+                    d.sens_cfg.ads = AdsConfig::default();
+                    res.sens_changed = true;
+                });
+                draw_ads_section(ui, d, res);
+                divider(ui);
+                section_header(ui, "Sensitivity Randomizer", !finder_locked, || {
+                    d.sens_cfg.randomizer = SensitivityRandomizerConfig::default();
+                    res.rand_changed = true;
+                });
+                draw_randomizer_section(ui, d, res);
+            });
+        }
+        SettingsSection::Profiles => super::drills::draw_profiles_card(ui, d),
+        SettingsSection::Video => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_header(ui, "Display & Performance", true, || {
+                    *d.render_options = LowLatencyRenderOptions::default();
+                    *d.ui_scale = UiScaleSetting::Auto;
+                    d.ui_state.countdown_secs = 3.0;
+                    res.render_opts_changed = true;
+                    res.prefs_changed = true;
+                });
+                draw_display_section(ui, d, res);
+                divider(ui);
+                section_header(ui, "Visuals & Arena", true, || {
+                    *d.cosmetics = ArenaTargetCosmetics::default();
+                    res.cosmetics_changed = true;
+                });
+                draw_settings_visuals_section(ui, d, res);
+            });
+        }
+        SettingsSection::Crosshair => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::headline_sm("Crosshair"));
+                ui.add(
+                    egui::Label::new(theme::body_md(
+                        "The crosshair editor has its own page with a live preview and share codes.",
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(theme::SP_S);
+                if from_pause {
+                    ui.label(
+                        theme::body_sm("Open it from the main menu after this run.")
+                            .color(theme::ON_SURFACE_VARIANT),
+                    );
+                } else if primary_pill_button(ui, "Open crosshair editor").clicked() {
+                    d.ui_state.nav_tab = super::NavTab::Crosshair;
+                    d.ui_state.phase = super::AppPhase::MainMenu;
                 }
             });
-        });
-    };
-
-    if stacked {
-        draw_left(ui, d, res);
-        ui.add_space(theme::SP_L);
-        draw_right(ui, d, res);
-    } else {
-        let col_w = ((total_w - gap) * 0.5).max(280.0);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(col_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| draw_left(ui, d, res),
-            );
-            ui.add_space(gap);
-            ui.allocate_ui_with_layout(
-                egui::vec2(col_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| draw_right(ui, d, res),
-            );
-        });
+        }
+        SettingsSection::Hud => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_header(ui, "HUD", true, || {
+                    *d.hud_mode = HudMode::Standard;
+                    res.prefs_changed = true;
+                });
+                draw_hud_section(ui, d, res);
+            });
+        }
+        SettingsSection::Audio => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_header(ui, "Audio", true, || {
+                    *d.audio_cfg = AudioConfig::default();
+                    res.audio_changed = true;
+                });
+                draw_audio_section(ui, d, res);
+            });
+        }
+        SettingsSection::Controls => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::headline_sm("Controls"));
+                ui.add_space(theme::SP_XS);
+                egui::Grid::new("settings_controls_grid")
+                    .num_columns(2)
+                    .spacing([theme::SP_XL, theme::SP_S])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (key, what) in CONTROLS {
+                            ui.label(theme::mono_sm(key));
+                            ui.label(theme::body_md(what));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(theme::SP_S);
+                ui.label(
+                    theme::body_sm("Keys are fixed for now; movement uses physical key positions.")
+                        .color(theme::ON_SURFACE_VARIANT),
+                );
+            });
+        }
     }
+}
+
+fn draw_footer(
+    ui: &mut egui::Ui,
+    d: &mut UiDrawContext<'_>,
+    from_pause: bool,
+    finder_locked: bool,
+    res: &mut UiFrameResult,
+) {
+    calibre_card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(
+            egui::Label::new(theme::mono_sm(format!(
+                "Conversion: {:.5}  ·  App Sens: {:.4}  ·  {:.2} cm/360°",
+                d.sens_cfg.conversion_factor(),
+                d.sens_cfg.app_sensitivity(),
+                d.sens_cfg.cm_per_360(),
+            )))
+            .wrap(),
+        );
+        ui.add_space(theme::SP_M);
+        ui.horizontal_wrapped(|ui| {
+            let back_label = if from_pause { "Back to Pause" } else { "Back" };
+            if secondary_pill_button(ui, back_label).clicked() {
+                res.action = Some(UiAction::BackFromSettings);
+            }
+            ui.add_enabled_ui(!finder_locked, |ui| {
+                if secondary_pill_button(ui, "Reset All Defaults").clicked() {
+                    res.action = Some(UiAction::ResetDefaults);
+                }
+            });
+            if let Some(until) = d.ui_state.saved_toast_until {
+                let now = Instant::now();
+                if until > now {
+                    let alpha = ((until - now).as_secs_f32() / 2.0).clamp(0.0, 1.0);
+                    let color = egui::Color32::from_rgba_unmultiplied(
+                        theme::SUCCESS.r(),
+                        theme::SUCCESS.g(),
+                        theme::SUCCESS.b(),
+                        (alpha * 255.0) as u8,
+                    );
+                    ui.label(theme::label_md("Saved").color(color));
+                } else {
+                    d.ui_state.saved_toast_until = None;
+                }
+            }
+        });
+    });
 }
 
 fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {

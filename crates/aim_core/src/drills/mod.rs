@@ -42,6 +42,43 @@ const AUTOPILOT_REACTION: f64 = 0.2;
 
 mod peeks;
 
+/// Menu category a drill sits under, inside its game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DrillCategory {
+    PeeksAndHolds,
+    TakingFights,
+    CrosshairPlacement,
+    FlicksAndTaps,
+    Tracking,
+    FlickAndTrack,
+    Projectiles,
+}
+
+impl DrillCategory {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PeeksAndHolds => "Peeks & angle holds",
+            Self::TakingFights => "Taking fights",
+            Self::CrosshairPlacement => "Crosshair placement",
+            Self::FlicksAndTaps => "Flicks & taps",
+            Self::Tracking => "Tracking",
+            Self::FlickAndTrack => "Flick & track",
+            Self::Projectiles => "Projectiles",
+        }
+    }
+
+    /// Categories of one game's drills, in menu order (first appearance in `DrillKind::ALL`).
+    pub fn for_game(game: Game) -> Vec<DrillCategory> {
+        let mut v = Vec::new();
+        for k in DrillKind::for_game(game) {
+            if !v.contains(&k.category()) {
+                v.push(k.category());
+            }
+        }
+        v
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrillKind {
@@ -313,6 +350,23 @@ impl DrillKind {
 
     pub fn from_slug(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|k| k.slug() == s)
+    }
+
+    /// Menu grouping: game first, then this category.
+    pub fn category(self) -> DrillCategory {
+        use DrillCategory::*;
+        use DrillKind::*;
+        match self {
+            DefenderHold | CorridorPeek | PeekersAdvantage | BaitPunish | JiggleDuel => {
+                PeeksAndHolds
+            }
+            WallPeek | SliceThePie | CounterStrafeClick => TakingFights,
+            PreAimWalk | ElevationPreAim => CrosshairPlacement,
+            MicroFlick | MultiTap => FlicksAndTaps,
+            StrafeTrack | VerticalTrack | CloseErratic => Tracking,
+            FlickTrack | JumpStrafeDuel => FlickAndTrack,
+            ProjectileLead => Projectiles,
+        }
     }
 
     pub fn slug(self) -> &'static str {
@@ -1850,6 +1904,25 @@ mod tests {
 
     fn profile(kind: DrillKind) -> GameProfile {
         GameProfile::default_for(kind.game())
+    }
+
+    #[test]
+    fn categories_group_each_game_without_mixing() {
+        for g in Game::ALL {
+            let cats = DrillCategory::for_game(g);
+            assert!(cats.len() >= 2, "{g:?} needs 2+ categories");
+            let total: usize = cats
+                .iter()
+                .map(|&c| DrillKind::for_game(g).filter(|k| k.category() == c).count())
+                .sum();
+            assert_eq!(total, DrillKind::for_game(g).count());
+            for c in cats {
+                for o in Game::ALL.into_iter().filter(|&o| o != g) {
+                    assert!(!DrillCategory::for_game(o).contains(&c), "{c:?} shared");
+                }
+                assert!(!c.name().is_empty());
+            }
+        }
     }
 
     fn run_autopilot(kind: DrillKind, level: u8, seed: u64) -> DrillMetrics {
