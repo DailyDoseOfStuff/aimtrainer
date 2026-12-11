@@ -231,7 +231,7 @@ impl RecoilState {
             shots_in_spray: 0,
             since_last_shot: f64::INFINITY,
             cooldown: 0.0,
-            rng: SmallRng::seed_from_u64(seed ^ 0x5EED_0F_6A),
+            rng: SmallRng::seed_from_u64(seed ^ 0x5EED_0F6A),
         }
     }
 
@@ -300,7 +300,7 @@ impl RecoilState {
             yaw += self.rng.random_range(-p.yaw_jitter_deg..=p.yaw_jitter_deg);
         }
         if p.yaw_drift_deg > 0.0 && self.shots_in_spray >= 4 {
-            let dir = if (self.shots_in_spray / 8) % 2 == 0 {
+            let dir = if (self.shots_in_spray / 8).is_multiple_of(2) {
                 1.0
             } else {
                 -1.0
