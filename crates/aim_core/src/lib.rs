@@ -10,6 +10,7 @@ pub mod camera;
 pub mod dsp;
 pub mod formats;
 pub mod hit;
+pub mod movement;
 pub mod physics;
 pub mod profile;
 pub mod replay;
