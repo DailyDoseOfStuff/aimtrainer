@@ -12,7 +12,7 @@ use aim_core::sensitivity::{
 use aim_core::weapon::WeaponKind;
 use aim_render::{
     ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, LowLatencyRenderOptions,
-    PresentModePreference, RendererConfig, WeaponHand,
+    PresentModePreference, RendererConfig, WeaponHand, WeaponSkin,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -329,6 +329,7 @@ pub struct FileConfig {
     pub arena_sky_tint: Option<[f32; 4]>,
     pub weapon_hand: Option<String>,
     pub show_weapon: Option<bool>,
+    pub weapon_skin: Option<String>,
     pub max_queued_frames: Option<u32>,
     pub fps_limit: Option<u32>,
     pub post_processing_fx: Option<bool>,
@@ -408,6 +409,7 @@ struct CliOverrides {
     arena_sky_tint: Option<[f32; 4]>,
     weapon_hand: Option<WeaponHand>,
     weapon: Option<WeaponKind>,
+    weapon_skin: Option<WeaponSkin>,
     show_weapon: Option<bool>,
     max_queued_frames: Option<u32>,
     fps_limit: Option<u32>,
@@ -733,6 +735,16 @@ pub fn parse_weapon_hand(s: &str) -> Result<WeaponHand, ConfigError> {
     }
 }
 
+pub fn parse_weapon_skin(s: &str) -> Result<WeaponSkin, ConfigError> {
+    WeaponSkin::parse(s).ok_or_else(|| {
+        let names: Vec<&str> = WeaponSkin::ALL.iter().map(|w| w.as_str()).collect();
+        ConfigError(format!(
+            "unknown weapon skin '{s}': expected one of {}",
+            names.join(", ")
+        ))
+    })
+}
+
 pub fn parse_weapon_kind(s: &str) -> Result<WeaponKind, ConfigError> {
     s.parse::<WeaponKind>().map_err(|_| {
         let names: Vec<&str> = WeaponKind::ALL.iter().map(|w| w.as_str()).collect();
@@ -812,6 +824,7 @@ pub fn help_text() -> &'static str {
        --wall-tint <hex|rgba>        Arena wall RGB tint + tile scale\n\
        --sky-tint <hex|rgba>         Arena ceiling/fog RGB tint + fog scale\n\
        --weapon-hand <left|right>    Deagle viewmodel hand (default: right)\n\
+       --weapon-skin <name>          Gun finish: stock|carbon|gold_rush|arctic_camo|neon_pulse|ember|prism\n\
        --weapon <name>               Recoil profile: no_recoil|classic|tactical_rifle|revolver|pulse_smg (default: classic)\n\
        --show-weapon[=<bool>]        Show first-person Deagle viewmodel (default: true)\n\
        --audio-enabled[=<bool>]      Enable synthesized hit feedback audio (default: true)\n\
@@ -1230,6 +1243,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
             "--weapon-hand" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.weapon_hand = Some(parse_weapon_hand(v)?);
+            }
+            "--weapon-skin" | "--skin" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.weapon_skin = Some(parse_weapon_skin(v)?);
             }
             "--weapon" | "--recoil" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
@@ -1725,6 +1742,13 @@ fn parse_and_load_with_env_and_loader(
             .show_weapon
             .or(file.show_weapon)
             .unwrap_or(default_cos.show_weapon),
+        weapon_skin: match cli.weapon_skin {
+            Some(skin) => skin,
+            None => match file.weapon_skin.as_deref() {
+                Some(name) => parse_weapon_skin(name)?,
+                None => default_cos.weapon_skin,
+            },
+        },
     };
     validate_color("target_color", cosmetics.target_color, 1.0)?;
     validate_color("hit_target_color", cosmetics.hit_target_color, 1.0)?;
@@ -2108,6 +2132,18 @@ mod tests {
         let err = parse_and_load(&args(&["--scripted-run", "--weapon", "bazooka"])).unwrap_err();
         assert!(err.0.contains("pulse_smg"), "{}", err.0);
         assert!(help_text().contains("--weapon <name>"));
+    }
+
+    #[test]
+    fn weapon_skin_flag_parses_and_rejects_unknown() {
+        let cfg = parse_and_load(&args(&["--scripted-run"])).unwrap();
+        assert_eq!(cfg.cosmetics.weapon_skin, WeaponSkin::Stock);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--weapon-skin", "gold"])).unwrap();
+        assert_eq!(cfg.cosmetics.weapon_skin, WeaponSkin::GoldRush);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--skin=neon_pulse"])).unwrap();
+        assert_eq!(cfg.cosmetics.weapon_skin, WeaponSkin::NeonPulse);
+        let err = parse_and_load(&args(&["--scripted-run", "--skin", "rainbow"])).unwrap_err();
+        assert!(err.0.contains("arctic_camo"), "{}", err.0);
     }
 
     #[test]

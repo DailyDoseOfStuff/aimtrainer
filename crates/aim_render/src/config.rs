@@ -601,6 +601,127 @@ impl WeaponHand {
     }
 }
 
+/// Cosmetic finish for the first-person gun. `Stock` is the original look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeaponSkin {
+    #[default]
+    Stock,
+    Carbon,
+    GoldRush,
+    ArcticCamo,
+    NeonPulse,
+    Ember,
+    Prism,
+}
+
+impl WeaponSkin {
+    pub const ALL: [Self; 7] = [
+        Self::Stock,
+        Self::Carbon,
+        Self::GoldRush,
+        Self::ArcticCamo,
+        Self::NeonPulse,
+        Self::Ember,
+        Self::Prism,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stock => "stock",
+            Self::Carbon => "carbon",
+            Self::GoldRush => "gold_rush",
+            Self::ArcticCamo => "arctic_camo",
+            Self::NeonPulse => "neon_pulse",
+            Self::Ember => "ember",
+            Self::Prism => "prism",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stock => "Stock",
+            Self::Carbon => "Carbon",
+            Self::GoldRush => "Gold Rush",
+            Self::ArcticCamo => "Arctic Camo",
+            Self::NeonPulse => "Neon Pulse",
+            Self::Ember => "Ember",
+            Self::Prism => "Prism",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let norm = s.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        let norm = match norm.as_str() {
+            "default" | "none" => "stock",
+            "gold" => "gold_rush",
+            "camo" | "arctic" => "arctic_camo",
+            "neon" => "neon_pulse",
+            other => other,
+        }
+        .to_string();
+        Self::ALL.into_iter().find(|k| k.as_str() == norm)
+    }
+
+    /// Shader inputs: `[frame, metal, accent, misc]`.
+    /// frame: rgb + pattern id (0 = untouched stock look).
+    /// metal: rgb + how far slide/barrel blend toward it.
+    /// accent: rgb + glow strength. misc: x = time (s), y = pattern scale.
+    pub fn shader_params(self, time_secs: f32) -> [[f32; 4]; 4] {
+        let t = if time_secs.is_finite() {
+            time_secs.rem_euclid(3600.0)
+        } else {
+            0.0
+        };
+        let (frame, metal, accent, scale) = match self {
+            Self::Stock => ([0.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], 0.0),
+            Self::Carbon => (
+                [0.10, 0.105, 0.115, 1.0],
+                [0.20, 0.21, 0.23, 0.9],
+                [0.0; 4],
+                55.0,
+            ),
+            Self::GoldRush => (
+                [0.09, 0.06, 0.045, 2.0],
+                [1.0, 0.74, 0.30, 1.0],
+                [1.0, 0.80, 0.40, 0.0],
+                0.0,
+            ),
+            Self::ArcticCamo => (
+                [0.86, 0.89, 0.93, 3.0],
+                [0.62, 0.66, 0.72, 0.85],
+                [0.0; 4],
+                9.0,
+            ),
+            Self::NeonPulse => (
+                [0.05, 0.05, 0.09, 4.0],
+                [0.12, 0.12, 0.18, 0.9],
+                [0.10, 0.95, 1.0, 1.3],
+                14.0,
+            ),
+            Self::Ember => (
+                [0.06, 0.05, 0.05, 5.0],
+                [0.22, 0.17, 0.15, 0.85],
+                [1.0, 0.38, 0.06, 1.4],
+                18.0,
+            ),
+            Self::Prism => (
+                [0.75, 0.75, 0.75, 6.0],
+                [0.85, 0.85, 0.9, 0.55],
+                [0.0; 4],
+                6.0,
+            ),
+        };
+        [frame, metal, accent, [t, scale, 0.0, 0.0]]
+    }
+}
+
+impl std::fmt::Display for WeaponSkin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct WeaponViewmodelState {
     pub visible: bool,
@@ -636,6 +757,8 @@ pub struct ArenaTargetCosmetics {
     pub weapon_hand: WeaponHand,
     #[serde(default = "default_true_bool")]
     pub show_weapon: bool,
+    #[serde(default)]
+    pub weapon_skin: WeaponSkin,
 }
 
 fn default_target_color() -> [f32; 4] {
@@ -678,6 +801,7 @@ impl Default for ArenaTargetCosmetics {
             sky_tint: default_tint_one(),
             weapon_hand: WeaponHand::Right,
             show_weapon: true,
+            weapon_skin: WeaponSkin::Stock,
         }
     }
 }
@@ -978,5 +1102,51 @@ mod tests {
         assert!((inst.center_radius[2] - (-8.0)).abs() < 1e-6);
         assert!((inst.center_radius[3] - 0.3).abs() < 1e-6);
         assert!((inst.color_flash[3] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn weapon_skins_parse_round_trip_and_stock_is_untouched() {
+        for skin in WeaponSkin::ALL {
+            assert_eq!(WeaponSkin::parse(skin.as_str()), Some(skin));
+            assert_eq!(WeaponSkin::parse(&skin.label().to_uppercase()), Some(skin));
+        }
+        assert_eq!(WeaponSkin::parse("gold"), Some(WeaponSkin::GoldRush));
+        assert_eq!(WeaponSkin::parse("neon-pulse"), Some(WeaponSkin::NeonPulse));
+        assert_eq!(WeaponSkin::parse("nope"), None);
+
+        // Stock leaves the shader on its original path (pattern 0, no blends or glow).
+        let stock = WeaponSkin::Stock.shader_params(12.0);
+        assert_eq!(stock[0][3], 0.0);
+        assert_eq!(stock[1][3], 0.0);
+        assert_eq!(stock[2][3], 0.0);
+
+        // Every other skin has its own pattern id and valid colours.
+        let mut ids: Vec<i32> = WeaponSkin::ALL[1..]
+            .iter()
+            .map(|s| s.shader_params(0.0)[0][3] as i32)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), WeaponSkin::ALL.len() - 1);
+        for skin in WeaponSkin::ALL {
+            let p = skin.shader_params(f32::NAN);
+            assert!(p.iter().flatten().all(|v| v.is_finite()), "{skin}");
+            for rgb in &p[..3] {
+                assert!(rgb[..3].iter().all(|c| (0.0..=1.0).contains(c)), "{skin}");
+            }
+        }
+    }
+
+    #[test]
+    fn old_cosmetics_json_loads_with_stock_skin() {
+        let c: ArenaTargetCosmetics = serde_json::from_str("{\"show_weapon\": true}").unwrap();
+        assert_eq!(c.weapon_skin, WeaponSkin::Stock);
+        let c = ArenaTargetCosmetics {
+            weapon_skin: WeaponSkin::Ember,
+            ..ArenaTargetCosmetics::default()
+        };
+        let back: ArenaTargetCosmetics =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.weapon_skin, WeaponSkin::Ember);
     }
 }

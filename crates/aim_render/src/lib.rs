@@ -15,7 +15,7 @@ pub use config::{
     HitEffectEvent, HitEffectKind, HitmarkerState, LowLatencyRenderOptions, OffscreenEffectStep,
     OffscreenRenderReport, PresentModePreference, RenderError, RenderSnapshot, RenderTimings,
     RendererConfig, ShotVisionOverlay, TargetComputeMeta, TargetMeshKind, TargetRenderInstance,
-    VramStats, WeaponHand, WeaponViewmodelState, build_crosshair_geometry,
+    VramStats, WeaponHand, WeaponSkin, WeaponViewmodelState, build_crosshair_geometry,
 };
 pub use memory::{ProcessMemoryStats, query_process_memory_stats};
 pub use renderer::Renderer;

@@ -5,7 +5,8 @@ use crate::theme::{self, calibre_card, primary_pill_button, secondary_pill_butto
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
-use aim_render::{ArenaTargetCosmetics, LowLatencyRenderOptions, WeaponHand};
+use aim_core::weapon::WeaponKind;
+use aim_render::{ArenaTargetCosmetics, LowLatencyRenderOptions, WeaponHand, WeaponSkin};
 use std::time::Instant;
 
 fn section_header(ui: &mut egui::Ui, title: &str, can_reset: bool, on_reset: impl FnOnce()) {
@@ -664,6 +665,41 @@ fn draw_weapon_hand_controls(
     });
 }
 
+fn draw_weapon_skin_picker(
+    ui: &mut egui::Ui,
+    cosmetics: &mut ArenaTargetCosmetics,
+    res: &mut UiFrameResult,
+) {
+    egui::ComboBox::from_id_salt("weapon_skin_combo")
+        .selected_text(cosmetics.weapon_skin.label())
+        .show_ui(ui, |ui| {
+            for skin in WeaponSkin::ALL {
+                if ui
+                    .selectable_value(&mut cosmetics.weapon_skin, skin, skin.label())
+                    .changed()
+                {
+                    res.cosmetics_changed = true;
+                }
+            }
+        });
+}
+
+fn draw_weapon_recoil_picker(ui: &mut egui::Ui, weapon: &mut WeaponKind, res: &mut UiFrameResult) {
+    egui::ComboBox::from_id_salt("weapon_recoil_combo")
+        .selected_text(weapon.display_name())
+        .show_ui(ui, |ui| {
+            for kind in WeaponKind::ALL {
+                if ui
+                    .selectable_value(weapon, kind, kind.display_name())
+                    .on_hover_text(kind.summary())
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+            }
+        });
+}
+
 fn edit_tint_rgb(ui: &mut egui::Ui, tint: &mut [f32; 4]) -> bool {
     let mut rgb = [
         tint[0].clamp(0.0, 1.0),
@@ -692,6 +728,18 @@ fn draw_settings_visuals_section(
             ui.label("Viewmodel")
                 .on_hover_text("Toggle first-person Deagle viewmodel and handedness (H in-game).");
             draw_weapon_hand_controls(ui, d.cosmetics, res);
+            ui.end_row();
+
+            ui.label("Weapon Skin")
+                .on_hover_text("Finish for the first-person gun. Stock is the original look.");
+            draw_weapon_skin_picker(ui, d.cosmetics, res);
+            ui.end_row();
+
+            ui.label("Recoil").on_hover_text(
+                "How the gun kicks your aim in the regular scenarios. Classic only kicks the model; \
+                 drills keep their own recoil.",
+            );
+            draw_weapon_recoil_picker(ui, &mut d.ui_state.weapon, res);
             ui.end_row();
 
             ui.label("Target / Hit / Miss Colors")

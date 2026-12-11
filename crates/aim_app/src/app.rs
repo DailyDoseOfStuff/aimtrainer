@@ -269,6 +269,7 @@ impl AimApp {
         };
 
         let mut ui_state = UiState::new(scenario_cfg.kind, is_scripted);
+        ui_state.weapon = cfg.weapon;
         ui_state.drill = crate::menu::drills::DrillUi::load(
             cfg.user_prefs_path
                 .as_deref()
@@ -1937,6 +1938,9 @@ impl AimApp {
         if ui_res.audio_changed {
             self.audio
                 .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
+        }
+        if self.ui_state.weapon != self.recoil.kind() {
+            self.recoil = RecoilState::new(self.ui_state.weapon, 0xA11E);
         }
         if ui_res.any_pref_changed() {
             self.save_user_prefs_if_configured();
