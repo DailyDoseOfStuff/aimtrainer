@@ -27,6 +27,7 @@ use aim_core::scenario::{
 use aim_core::sens_finder::{FINDER_MODE_CYCLE, SensFinderSession};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
+use aim_core::weapon::{Kick, RecoilState, apply_view_kick};
 use aim_render::arena::MAX_TARGET_INSTANCES;
 use aim_render::{
     ArenaTargetCosmetics, CrosshairBuilderConfig, CrosshairStyle, FrameEffects, HitEffectEvent,
@@ -110,6 +111,11 @@ pub(crate) fn build_miss_hit_effect_for_hand(
     HitEffectEvent::miss(muzzle, dir, tracer_len, miss_color)
 }
 
+/// Wrap an angle difference into [-PI, PI].
+fn wrap_angle_rad(a: f64) -> f64 {
+    (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+}
+
 fn default_camera_pos() -> DVec3 {
     DVec3::new(0.0, 1.6, 0.0)
 }
@@ -181,6 +187,8 @@ struct AimApp {
     audio_cfg: AudioConfig,
     ui_scale: UiScaleSetting,
     hud_mode: HudMode,
+    /// Aim recoil for the picked weapon (general scenarios only; drills keep their own).
+    recoil: RecoilState,
     audio: AudioFeedback,
     raw_input: RawInputManager,
     raw_input_scratch: Vec<RawMouseEvent>,
@@ -286,6 +294,7 @@ impl AimApp {
             audio_cfg: cfg.audio,
             ui_scale: cfg.ui_scale,
             hud_mode: cfg.hud_mode,
+            recoil: RecoilState::new(cfg.weapon, 0xA11E),
             audio,
             raw_input,
             raw_input_scratch: Vec::with_capacity(256),
@@ -518,7 +527,7 @@ impl AimApp {
         prev_kills: u64,
     ) {
         if !matches!(outcome, ShotOutcome::Ignored) {
-            self.weapon_recoil = 1.0;
+            self.weapon_recoil = self.recoil.profile().visual_kick;
         }
         if self.record_replay {
             let timestamp_ns = self.run_start_instant.elapsed().as_nanos() as u64;
@@ -628,7 +637,13 @@ impl AimApp {
         let (ax, ay) = self
             .sens_cfg
             .app_sensitivity_xy(self.ads_active, self.randomizer.current_multiplier());
+        let (yaw0, pitch0) = (self.camera.yaw_rad, self.camera.pitch_rad);
         self.camera.apply_raw_mouse_delta_xy(dx, dy, ax, ay);
+        if self.recoil.profile().has_view_kick() {
+            let dyaw = wrap_angle_rad(self.camera.yaw_rad - yaw0).to_degrees();
+            let dpitch = (self.camera.pitch_rad - pitch0).to_degrees();
+            self.recoil.absorb_player_input(dyaw, dpitch);
+        }
         self.weapon_sway[0] = (self.weapon_sway[0] - (dx as f32) * 0.00010).clamp(-0.022, 0.022);
         self.weapon_sway[1] = (self.weapon_sway[1] + (dy as f32) * 0.00010).clamp(-0.018, 0.018);
         let proc_ns = t0.elapsed().as_nanos() as u64;
@@ -653,30 +668,85 @@ impl AimApp {
                 if self.drill.is_some() {
                     self.drill_shoot();
                 } else if !self.engine.config().kind.is_tracking() {
-                    // Snapshot up to 8 target centers on stack so we can compute exact radial normal
-                    // after handle_shot respawns the hit target.
-                    let (center_snap, snap_len) = self.snapshot_target_centers();
-
-                    let prev_headshots = self.engine.stats().headshots;
-                    let prev_kills = self.engine.stats().kill_total;
-                    let t0 = Instant::now();
-                    let ray = self.camera.ray();
-                    let now_ns = self.run_start_instant.elapsed().as_nanos() as u64;
-                    let outcome = self.engine.handle_shot(&ray, now_ns);
-                    let proc_ns = t0.elapsed().as_nanos() as u64;
-                    self.telemetry.record_input_proc(proc_ns);
-
-                    self.emit_shot_outcome_feedback(
-                        outcome,
-                        &ray,
-                        &center_snap[..snap_len],
-                        prev_headshots,
-                        prev_kills,
-                    );
+                    if self.ui_state.phase == AppPhase::Playing {
+                        // The weapon's fire rate decides whether this click fires.
+                        if let Some(kick) = self.recoil.try_fire() {
+                            self.fire_click_shot(Some(kick));
+                        }
+                    } else {
+                        self.fire_click_shot(None);
+                    }
+                } else if self.ui_state.phase == AppPhase::Playing
+                    && !self.recoil.is_automatic()
+                    && self.recoil.profile().has_view_kick()
+                    && let Some(kick) = self.recoil.try_fire()
+                {
+                    // Tracking: the gun "fires" on click so a heavy weapon still kicks.
+                    self.apply_kick(kick);
                 }
             }
             ElementState::Released => {
                 self.left_mouse_held = false;
+            }
+        }
+    }
+
+    /// One click shot against the scenario. `kick` is the weapon's recoil for this
+    /// shot; it lands after the shot so the bullet goes where the crosshair was.
+    fn fire_click_shot(&mut self, kick: Option<Kick>) {
+        // Snapshot up to 8 target centers on stack so we can compute exact radial normal
+        // after handle_shot respawns the hit target.
+        let (center_snap, snap_len) = self.snapshot_target_centers();
+
+        let prev_headshots = self.engine.stats().headshots;
+        let prev_kills = self.engine.stats().kill_total;
+        let t0 = Instant::now();
+        let ray = self.camera.ray();
+        let now_ns = self.run_start_instant.elapsed().as_nanos() as u64;
+        let outcome = self.engine.handle_shot(&ray, now_ns);
+        let proc_ns = t0.elapsed().as_nanos() as u64;
+        self.telemetry.record_input_proc(proc_ns);
+
+        self.emit_shot_outcome_feedback(
+            outcome,
+            &ray,
+            &center_snap[..snap_len],
+            prev_headshots,
+            prev_kills,
+        );
+        if let Some(kick) = kick
+            && !matches!(outcome, ShotOutcome::Ignored)
+        {
+            self.apply_kick(kick);
+        }
+    }
+
+    fn apply_kick(&mut self, kick: Kick) {
+        apply_view_kick(&mut self.camera, kick.yaw_deg, kick.pitch_deg);
+        self.weapon_recoil = self.weapon_recoil.max(kick.visual);
+    }
+
+    /// Full-auto weapons keep firing while the button is held.
+    fn tick_weapon(&mut self, dt_secs: f64) {
+        let [ry, rp] = self.recoil.tick(dt_secs);
+        apply_view_kick(&mut self.camera, ry, rp);
+        if !(self.left_mouse_held && self.recoil.is_automatic()) {
+            return;
+        }
+        if self.engine.active_rules().auto_fire {
+            // The scenario sets its own fire rate; the weapon only adds its kick.
+            return;
+        }
+        let tracking = self.engine.config().kind.is_tracking();
+        // A long frame can owe more than one round; cap it so a hitch can't dump a burst.
+        for _ in 0..4 {
+            let Some(kick) = self.recoil.try_fire() else {
+                break;
+            };
+            if tracking {
+                self.apply_kick(kick);
+            } else {
+                self.fire_click_shot(Some(kick));
             }
         }
     }
@@ -694,6 +764,7 @@ impl AimApp {
         self.hud_summary = LatencySummary::default();
         self.hitmarker = HitmarkerState::default();
         self.weapon_recoil = 0.0;
+        self.recoil.reset();
         self.weapon_sway = [0.0, 0.0];
         self.weapon_ads_blend = if self.ads_active { 1.0 } else { 0.0 };
         self.left_mouse_held = false;
@@ -772,6 +843,7 @@ impl AimApp {
             audio: self.audio_cfg,
             ui_scale: self.ui_scale,
             hud_mode: self.hud_mode,
+            weapon: self.recoil.kind(),
         };
         if save_user_prefs(path, &prefs).is_ok() {
             self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
@@ -1642,9 +1714,14 @@ impl AimApp {
                             prev_hs,
                             prev_kills,
                         );
+                        if self.recoil.profile().has_view_kick() {
+                            let kick = self.recoil.fire_unlimited();
+                            self.apply_kick(kick);
+                        }
                     }
                 }
             }
+            self.tick_weapon(dt_secs);
             self.hitmarker.alpha =
                 (self.hitmarker.alpha - (dt_secs as f32) * self.hitmarker_fade_rate).max(0.0);
         }
@@ -2977,5 +3054,102 @@ mod tests {
         assert!(right_miss.origin_kind[0] > 0.0);
         assert!(left_miss.origin_kind[0] < 0.0);
         assert!((right_miss.origin_kind[0] + left_miss.origin_kind[0]).abs() < 1e-5);
+    }
+
+    fn playing_app_with(weapon: aim_core::weapon::WeaponKind) -> AimApp {
+        let cfg = AppConfig {
+            weapon,
+            ..AppConfig::default()
+        };
+        let mut app = AimApp::new(cfg);
+        app.ui_state.phase = AppPhase::Playing;
+        app.focused = true;
+        app
+    }
+
+    #[test]
+    fn classic_weapon_never_moves_the_view() {
+        let mut app = playing_app_with(aim_core::weapon::WeaponKind::Classic);
+        let (y0, p0) = (app.camera.yaw_rad, app.camera.pitch_rad);
+        for _ in 0..5 {
+            app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+            app.on_mouse_input(MouseButton::Left, ElementState::Released);
+            app.tick_weapon(0.05);
+        }
+        assert_eq!(app.engine.stats().shots, 5);
+        assert_eq!((app.camera.yaw_rad, app.camera.pitch_rad), (y0, p0));
+    }
+
+    #[test]
+    fn revolver_click_kicks_up_limits_fire_rate_and_recovers() {
+        let mut app = playing_app_with(aim_core::weapon::WeaponKind::Revolver);
+        let p0 = app.camera.pitch_rad;
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        app.on_mouse_input(MouseButton::Left, ElementState::Released);
+        assert_eq!(app.engine.stats().shots, 1);
+        let kicked = (app.camera.pitch_rad - p0).to_degrees();
+        assert!(
+            kicked > 1.5,
+            "revolver should kick the view up, got {kicked}"
+        );
+        assert!(app.weapon_recoil > 1.0, "heavy viewmodel kick");
+        // Spam-clicking faster than the hammer allows doesn't fire.
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        app.on_mouse_input(MouseButton::Left, ElementState::Released);
+        assert_eq!(app.engine.stats().shots, 1);
+        // After a second the view has settled back to where it was.
+        for _ in 0..60 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        assert!((app.camera.pitch_rad - p0).to_degrees().abs() < 0.05);
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        assert_eq!(app.engine.stats().shots, 2);
+    }
+
+    #[test]
+    fn tactical_rifle_sprays_while_held_and_climbs() {
+        let mut app = playing_app_with(aim_core::weapon::WeaponKind::TacticalRifle);
+        let p0 = app.camera.pitch_rad;
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        for _ in 0..60 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        let shots = app.engine.stats().shots;
+        assert!(
+            (9..=11).contains(&shots),
+            "about 9.5 rounds a second, got {shots}"
+        );
+        let climb = (app.camera.pitch_rad - p0).to_degrees();
+        assert!(climb > 1.0, "spray should climb, got {climb}");
+        app.on_mouse_input(MouseButton::Left, ElementState::Released);
+        for _ in 0..120 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        assert_eq!(app.engine.stats().shots, shots, "no shots after release");
+        assert!((app.camera.pitch_rad - p0).to_degrees().abs() < 0.05);
+    }
+
+    #[test]
+    fn pulling_down_against_recoil_cancels_it() {
+        let mut app = playing_app_with(aim_core::weapon::WeaponKind::Revolver);
+        let p0 = app.camera.pitch_rad;
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        let kicked = app.camera.pitch_rad - p0;
+        // Player pulls the view back down by the full kick.
+        app.recoil.absorb_player_input(0.0, -kicked.to_degrees());
+        app.camera.pitch_rad = p0;
+        for _ in 0..60 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        assert!(
+            (app.camera.pitch_rad - p0).to_degrees().abs() < 0.01,
+            "recovery must not drag the view below where the player put it"
+        );
+    }
+
+    #[test]
+    fn wrap_angle_handles_the_yaw_seam() {
+        let d = wrap_angle_rad(0.01 - (std::f64::consts::TAU - 0.01));
+        assert!((d - 0.02).abs() < 1e-12);
     }
 }
