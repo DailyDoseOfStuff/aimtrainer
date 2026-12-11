@@ -1,0 +1,23 @@
+{
+  "game": "valorant",
+  "_note": "Our own placeholder numbers (no game data). Movement, hitbox, moving_penalty and recoil values are PLACEHOLDERS: replace with your own measurements.",
+  "sens": 0.35,
+  "dpi": 800.0,
+  "fov_h": 103.0,
+  "zoom": 1.0,
+  "zoom_fov_deg": 70.0,
+  "movement": {
+    "run_speed": 6.75,
+    "accel": 40.0,
+    "stop_time": 0.15,
+    "jump_speed": 4.5,
+    "gravity": 13.5,
+    "air_control": 0.3
+  },
+  "hero_class": "agent",
+  "hitboxes": {
+    "agent": { "head_radius": 0.13, "head_y": 1.62, "body_radius": 0.28, "body_height": 1.45 }
+  },
+  "moving_penalty": { "still_speed": 1.5, "spread_deg": 4.0 },
+  "recoil": { "pitch_kick_deg": 0.9, "yaw_jitter_deg": 0.35, "recovery_per_s": 6.0 }
+}

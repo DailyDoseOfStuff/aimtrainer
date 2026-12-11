@@ -11,6 +11,7 @@ pub mod dsp;
 pub mod formats;
 pub mod hit;
 pub mod physics;
+pub mod profile;
 pub mod replay;
 pub mod scenario;
 pub mod sens_finder;

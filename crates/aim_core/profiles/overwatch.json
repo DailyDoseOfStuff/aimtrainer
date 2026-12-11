@@ -1,0 +1,24 @@
+{
+  "game": "overwatch",
+  "_note": "Our own placeholder numbers (no game data). Base speed 5.5 m/s from spec; jump, air control, hitboxes and projectile speed are PLACEHOLDERS: replace with your own measurements.",
+  "sens": 5.0,
+  "dpi": 800.0,
+  "fov_h": 103.0,
+  "zoom": 30.0,
+  "zoom_fov_deg": 51.0,
+  "movement": {
+    "run_speed": 5.5,
+    "accel": 60.0,
+    "stop_time": 0.1,
+    "jump_speed": 5.0,
+    "gravity": 17.5,
+    "air_control": 0.4
+  },
+  "hero_class": "damage",
+  "hitboxes": {
+    "tank": { "head_radius": 0.22, "head_y": 2.05, "body_radius": 0.55, "body_height": 1.9 },
+    "damage": { "head_radius": 0.16, "head_y": 1.65, "body_radius": 0.35, "body_height": 1.5 },
+    "support": { "head_radius": 0.16, "head_y": 1.65, "body_radius": 0.32, "body_height": 1.5 }
+  },
+  "projectile_speed": 40.0
+}
