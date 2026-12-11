@@ -1166,6 +1166,7 @@ mod tests {
         let mut has_slide = false;
         let mut has_barrel = false;
         let mut has_sight = false;
+        let mut has_glove = false;
         for v in &verts {
             let n = Vec3::from(v.normal);
             assert!(
@@ -1177,10 +1178,11 @@ mod tests {
                 1 => has_slide = true,
                 2 => has_barrel = true,
                 3 => has_sight = true,
+                4 => has_glove = true,
                 other => panic!("unexpected deagle part_id {other}"),
             }
         }
-        assert!(has_frame && has_slide && has_barrel && has_sight);
+        assert!(has_frame && has_slide && has_barrel && has_sight && has_glove);
 
         let (tris, rem) = idx.as_chunks::<3>();
         assert!(rem.is_empty());
