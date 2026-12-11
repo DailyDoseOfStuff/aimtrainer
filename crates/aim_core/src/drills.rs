@@ -33,6 +33,9 @@ pub const MAX_LEVEL: u8 = 10;
 pub const PLAYER_BOX: DVec2 = DVec2::new(3.0, 2.0);
 // shortcut: one fixed fire interval for all hitscan drills; move to profile if weapons matter.
 const HITSCAN_INTERVAL: f64 = 0.1;
+const MULTI_TAP_WAVE: usize = 3;
+/// Player speed (m/s) above which a shot counts as a moving shot in the jump-strafe duel.
+const MOVING_SPEED: f64 = 1.0;
 const AUTOPILOT_REACTION: f64 = 0.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,11 +151,11 @@ impl DrillKind {
             MultiTap => (
                 "multi_tap",
                 "Multi-target tap",
-                "Tap several heads; recoil kicks per shot and recovers, so pace your taps.",
+                "Tap a wave of heads before it vanishes; recoil kicks per shot and recovers.",
                 PTS,
                 80.0,
-                "targets per wave",
-                (3.0, 7.0),
+                "wave time limit (s)",
+                (3.0, 1.2),
                 Style::Click,
             ),
             StrafeTrack => (
@@ -277,7 +280,7 @@ impl DrillKind {
         let t = f64::from(level.clamp(1, MAX_LEVEL) - 1) / f64::from(MAX_LEVEL - 1);
         let (a, b) = self.info().knob_range;
         let v = a + (b - a) * t;
-        if matches!(self, DrillKind::PreAimWalk | DrillKind::MultiTap) {
+        if self == DrillKind::PreAimWalk {
             v.round()
         } else {
             v
@@ -326,6 +329,15 @@ pub struct DrillMetrics {
     pub stop_to_shot_ms: Option<f64>,
     pub preaim_error_deg: Option<f64>,
     pub reacquire_ms: Option<f64>,
+    /// Vertical tracking: mean pitch distance from crosshair to the bot's height span.
+    #[serde(default)]
+    pub vertical_error_deg: Option<f64>,
+    /// Projectile lead: mean angle between each shot and the ideal lead at fire time.
+    #[serde(default)]
+    pub lead_error_deg: Option<f64>,
+    /// Jump-strafe duel: hit % of shots taken while moving or airborne.
+    #[serde(default)]
+    pub moving_accuracy_pct: Option<f64>,
 }
 
 impl DrillMetrics {
@@ -348,6 +360,9 @@ impl DrillMetrics {
             ("Stop-to-shot ms", f(self.stop_to_shot_ms)),
             ("Pre-aim error deg", f(self.preaim_error_deg)),
             ("Reacquire ms", f(self.reacquire_ms)),
+            ("Vertical error deg", f(self.vertical_error_deg)),
+            ("Lead error deg", f(self.lead_error_deg)),
+            ("Moving accuracy %", f(self.moving_accuracy_pct)),
         ]
     }
 }
@@ -448,6 +463,10 @@ struct Stats {
     flicks: u32,
     flick_hits: u32,
     reacquire: Vec<f64>,
+    vert_err: f64,
+    lead_err: Vec<f64>,
+    move_shots: u32,
+    move_hits: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -641,6 +660,18 @@ impl Drill {
     }
     fn body_center(&self, b: &Bot) -> DVec3 {
         b.mover.pos + DVec3::Y * (self.hitbox.body_height * 0.5)
+    }
+
+    /// Where a projectile fired now meets the bot's body centre at its current velocity.
+    fn lead_point(&self, b: &Bot) -> DVec3 {
+        let speed = self.profile.projectile_speed.unwrap_or(40.0);
+        let eye = self.eye();
+        let mut p = self.body_center(b);
+        for _ in 0..4 {
+            let t = (p - eye).length() / speed;
+            p = self.body_center(b) + b.mover.vel * t;
+        }
+        p
     }
 
     fn blocked(&self, from: DVec3, to: DVec3) -> bool {
@@ -996,6 +1027,8 @@ impl Drill {
         let knob = self.kind.knob_value(self.level);
         let (ay, _) = look_angles(self.last_aim.dir);
         let ay = ay.to_degrees();
+        // Flick angles are measured from the player, who may have strafed off the origin.
+        let here = DVec3::new(self.player.pos.x, 0.0, self.player.pos.z);
         let side = if self.rng.random_bool(0.5) { 1.0 } else { -1.0 };
         match self.kind {
             DrillKind::CounterStrafeClick => {
@@ -1012,18 +1045,20 @@ impl Drill {
                 if yaw.abs() > 40.0 {
                     yaw = 2.0 * ay - yaw; // flip to the other side to stay in front
                 }
-                let feet = ground_at(yaw, self.rng.random_range(12.0..20.0));
+                let feet = ground_at(yaw, self.rng.random_range(12.0..20.0)) + here;
                 let b = self.new_bot(feet, knob);
                 self.bots.push(b);
             }
             DrillKind::MultiTap => {
-                let n = knob as usize;
+                // Fixed wave size; the knob shrinks the time to clear it. More targets per
+                // wave would raise points/min as the level rises (less respawn idle).
+                let n = MULTI_TAP_WAVE;
                 for i in 0..n {
                     let yaw = -25.0
                         + 50.0 * i as f64 / (n - 1).max(1) as f64
                         + self.rng.random_range(-3.0..3.0);
                     let feet = ground_at(yaw, self.rng.random_range(14.0..20.0));
-                    let b = self.new_bot(feet, f64::INFINITY);
+                    let b = self.new_bot(feet, knob);
                     self.bots.push(b);
                 }
             }
@@ -1074,13 +1109,13 @@ impl Drill {
                 if yaw.abs() > 60.0 {
                     yaw = 2.0 * ay - yaw;
                 }
-                let feet = ground_at(yaw, self.rng.random_range(10.0..14.0));
+                let feet = ground_at(yaw, self.rng.random_range(10.0..14.0)) + here;
                 let b = self.new_bot(feet, 2.5);
                 self.bots.push(b);
                 self.stats.flicks += 1;
             }
             DrillKind::ProjectileLead => {
-                let feet = ground_at(self.rng.random_range(-20.0..20.0), knob);
+                let feet = ground_at(self.rng.random_range(-20.0..20.0), knob) + here;
                 let b = self.new_bot(feet, f64::INFINITY);
                 self.bots.push(b);
             }
@@ -1132,6 +1167,7 @@ impl Drill {
         let on = self.raycast(&input.aim).map(|(i, _)| i);
         let style = self.kind.style();
         let head_r = self.hitbox.head_radius;
+        let head_y = self.hitbox.head_y;
         let overshoot_on = self.kind != DrillKind::MultiTap;
         for i in 0..self.bots.len() {
             let vis = self.visible(&self.bots[i]);
@@ -1158,6 +1194,12 @@ impl Drill {
             let tracking = style == Style::Track || (style == Style::FlickTrack && b.phase == 1);
             if tracking {
                 self.stats.track_time += dt;
+                if self.kind == DrillKind::VerticalTrack {
+                    let pitch = |y: f64| look_angles(b.mover.pos + DVec3::Y * y - eye).1;
+                    let (lo, hi) = (pitch(0.0), pitch(head_y + head_r));
+                    let err = (lo - ap).max(ap - hi).max(0.0);
+                    self.stats.vert_err += err.to_degrees() * dt;
+                }
                 if on == Some(i) {
                     if input.fire {
                         self.stats.on_target += dt;
@@ -1229,6 +1271,9 @@ impl Drill {
         }
         let mut ray = aim;
         let mut still = true;
+        let moving = self.kind == DrillKind::JumpStrafeDuel
+            && (self.player.horizontal_speed() > MOVING_SPEED || !self.player.grounded);
+        self.stats.move_shots += u32::from(moving);
         if let Some(mp) = self.profile.moving_penalty
             && self.player.horizontal_speed() > mp.still_speed
         {
@@ -1255,6 +1300,12 @@ impl Drill {
             }
         }
         if self.kind.style() == Style::Projectile {
+            if let Some(b) = self.bots.first() {
+                let ideal = self.lead_point(b) - self.eye();
+                self.stats
+                    .lead_err
+                    .push(aim.dir.angle_between(ideal).to_degrees());
+            }
             let speed = self.profile.projectile_speed.unwrap_or(40.0);
             self.projectiles.push(Projectile {
                 pos: ray.origin,
@@ -1266,6 +1317,7 @@ impl Drill {
         let first = std::mem::take(&mut self.first_pending);
         let (i, zone) = self.raycast(&ray)?;
         self.register_hit(i, zone);
+        self.stats.move_hits += u32::from(moving);
         let head = zone == HitZone::Head;
         let pts = if head { 2.0 } else { 1.0 };
         match self.kind {
@@ -1387,6 +1439,15 @@ impl Drill {
             stop_to_shot_ms: only(DrillKind::CounterStrafeClick, ms(&s.stop_to_shot)),
             preaim_error_deg: only(DrillKind::PreAimWalk, mean(&s.preaim_err)),
             reacquire_ms: only(DrillKind::CloseErratic, ms(&s.reacquire)),
+            vertical_error_deg: only(
+                DrillKind::VerticalTrack,
+                (s.track_time > 0.0).then(|| s.vert_err / s.track_time),
+            ),
+            lead_error_deg: only(DrillKind::ProjectileLead, mean(&s.lead_err)),
+            moving_accuracy_pct: only(
+                DrillKind::JumpStrafeDuel,
+                pct(f64::from(s.move_hits), f64::from(s.move_shots)),
+            ),
         }
     }
 
@@ -1406,13 +1467,7 @@ impl Drill {
             |b: &Bot| style == Style::Track || (style == Style::FlickTrack && b.phase == 1);
         let aim_point = target.map(|b| {
             if style == Style::Projectile {
-                let speed = self.profile.projectile_speed.unwrap_or(40.0);
-                let mut p = self.body_center(b);
-                for _ in 0..4 {
-                    let t = (p - eye).length() / speed;
-                    p = self.body_center(b) + b.mover.vel * t;
-                }
-                p
+                self.lead_point(b)
             } else if tracking(b) {
                 self.body_center(b)
             } else {
@@ -1694,6 +1749,85 @@ mod tests {
                 }
             }
             assert!(seen > 0, "{} never visible", kind.slug());
+        }
+    }
+
+    #[test]
+    fn harder_level_never_scores_higher_for_ideal_play() {
+        // Level-up needs runs over a fixed target, so the knob must not inflate the score.
+        for k in DrillKind::ALL {
+            let avg = |lvl| (0..2).map(|s| run_autopilot(k, lvl, s).score).sum::<f64>() / 2.0;
+            let (lo, hi) = (avg(1), avg(MAX_LEVEL));
+            assert!(hi <= lo + 1.0, "{} L1 {lo} L{MAX_LEVEL} {hi}", k.slug());
+        }
+    }
+
+    #[test]
+    fn plan_metrics_for_vertical_lead_and_moving_duel() {
+        let m = run_autopilot(DrillKind::VerticalTrack, 5, 4);
+        assert!(m.vertical_error_deg.unwrap() < 0.5, "{m:?}");
+        // Aiming flat at the horizon misses the jumping bot vertically.
+        let k = DrillKind::VerticalTrack;
+        let mut d = Drill::new(k, profile(k), 5, 4, 10.0);
+        while !d.is_finished() {
+            let mut a = d.autopilot();
+            a.input.aim = Ray::new(
+                d.eye(),
+                DVec3::new(a.input.aim.dir.x, 0.3, a.input.aim.dir.z),
+            );
+            d.tick(1.0 / 60.0, &a.input);
+        }
+        assert!(d.metrics().vertical_error_deg.unwrap() > 1.0);
+
+        let m = run_autopilot(DrillKind::ProjectileLead, 1, 4);
+        assert!(m.lead_error_deg.unwrap() < 0.5, "{m:?}");
+        // Shooting straight at a moving bot (no lead) shows a lead error.
+        let k = DrillKind::ProjectileLead;
+        let mut d = Drill::new(k, profile(k), 1, 4, 10.0);
+        while !d.is_finished() {
+            let a = d.autopilot();
+            d.tick(1.0 / 60.0, &a.input);
+            if let Some(b) = d.bots.first()
+                && b.mover.horizontal_speed() > 3.0
+            {
+                let at = d.body_center(b) - d.eye();
+                d.shoot(Ray::new(d.eye(), at));
+            }
+        }
+        assert!(d.metrics().lead_error_deg.unwrap() > 1.0);
+        assert!(m.vertical_error_deg.is_none() && m.moving_accuracy_pct.is_none());
+
+        // Jump-strafe duel: shots while strafing feed moving accuracy.
+        let k = DrillKind::JumpStrafeDuel;
+        let mut d = Drill::new(k, profile(k), 1, 4, 10.0);
+        while !d.is_finished() {
+            let a = d.autopilot();
+            d.tick(1.0 / 120.0, &input(a.input.aim, true));
+            if a.shoot {
+                d.shoot(a.input.aim);
+            }
+        }
+        let acc = d
+            .metrics()
+            .moving_accuracy_pct
+            .expect("moving shots recorded");
+        assert!(acc > 0.0, "{:?}", d.metrics());
+    }
+
+    #[test]
+    fn flick_spawns_measured_from_player_not_origin() {
+        // Player strafed 3 m right: the flick angle must still be 2..10 deg from the crosshair.
+        for seed in 0..20 {
+            let k = DrillKind::MicroFlick;
+            let mut d = Drill::new(k, profile(k), 1, seed, 30.0);
+            d.player.pos.x = PLAYER_BOX.x;
+            let aim = Ray::new(d.eye(), DVec3::NEG_Z);
+            while d.bots.is_empty() {
+                d.tick(1.0 / 60.0, &input(aim, false));
+            }
+            let v = d.bots[0].mover.pos - d.player.pos;
+            let yaw = v.x.atan2(-v.z).to_degrees().abs();
+            assert!((1.99..=10.01).contains(&yaw), "seed {seed} yaw {yaw}");
         }
     }
 
