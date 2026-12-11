@@ -8,6 +8,10 @@ pub fn draw_active_hud(
     countdown: Option<f64>,
     bp: Breakpoint,
 ) {
+    if let Some(h) = &d.ui_state.drill.hud {
+        super::drills::draw_drill_hud(ctx, h, countdown);
+        return;
+    }
     let stats = d.stats;
     let screen = ctx.content_rect();
     let remaining = (stats.duration_secs - stats.elapsed_secs).max(0.0);

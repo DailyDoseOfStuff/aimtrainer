@@ -1,4 +1,5 @@
 pub mod crosshair;
+pub mod drills;
 pub mod hub;
 pub mod hud;
 pub mod modals;
@@ -55,6 +56,7 @@ pub enum NavTab {
     Play,
     Programs,
     Crosshair,
+    Drills,
     Settings,
 }
 
@@ -168,6 +170,7 @@ pub enum UiAction {
     ApplyRecommendedSens,
     TestRecommendedSens,
     ExportStatsCsv,
+    StartDrill(aim_core::drills::DrillKind),
     Quit,
 }
 
@@ -219,6 +222,7 @@ pub struct UiState {
     pub crosshair_code_status: Option<String>,
     pub paste_code_open: bool,
     pub paste_code_buf: String,
+    pub drill: drills::DrillUi,
 }
 
 impl UiState {
@@ -251,6 +255,7 @@ impl UiState {
             crosshair_code_status: None,
             paste_code_open: false,
             paste_code_buf: String::new(),
+            drill: drills::DrillUi::load(None),
         }
     }
 
@@ -462,6 +467,9 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                                             ui, d, &mut res, avail.y, bp,
                                                         )
                                                     }
+                                                    NavTab::Drills => {
+                                                        drills::draw_drills_page(ui, d, &mut res)
+                                                    }
                                                     NavTab::Settings => {
                                                         settings::draw_settings_content(
                                                             ui, d, false, &mut res, bp,
@@ -567,6 +575,7 @@ fn draw_top_command_bar(
                                 (NavTab::Play, "Play"),
                                 (NavTab::Programs, "Programs"),
                                 (NavTab::Crosshair, "Crosshair"),
+                                (NavTab::Drills, "Drills"),
                                 (NavTab::Settings, "Settings"),
                             ];
                             for (tab, label) in tabs {
@@ -1068,12 +1077,55 @@ mod tests {
             NavTab::Play,
             NavTab::Programs,
             NavTab::Crosshair,
+            NavTab::Drills,
             NavTab::Settings,
         ] {
             ui_state.phase = AppPhase::MainMenu;
             ui_state.nav_tab = tab;
             run_frame(&mut ui_state);
         }
+        // Drills tab for the other game too (Settings above already drew both profiles).
+        ui_state.drill.game = aim_core::profile::Game::Overwatch;
+        ui_state.nav_tab = NavTab::Drills;
+        run_frame(&mut ui_state);
+
+        // Drill HUD (countdown, playing, paused) and the drill results panel.
+        let kind = aim_core::drills::DrillKind::MultiTap;
+        ui_state.drill.hud = Some(drills::DrillHud {
+            kind,
+            level: 1,
+            time_left: 20.0,
+            duration: 30.0,
+            score: 12.5,
+            hits: 4,
+            shots: 6,
+            speed: 0.0,
+            recoil_deg: 1.2,
+        });
+        for phase in [
+            AppPhase::Countdown {
+                remaining_secs: 2.5,
+                total_secs: 3.0,
+                last_beep_sec: Some(3),
+            },
+            AppPhase::Playing,
+            AppPhase::Paused,
+        ] {
+            ui_state.phase = phase;
+            run_frame(&mut ui_state);
+        }
+        ui_state.drill.record(
+            kind,
+            aim_core::drills::DrillMetrics {
+                score: 12.5,
+                ..Default::default()
+            },
+        );
+        assert!(ui_state.drill.result.is_some());
+        ui_state.phase = AppPhase::RoundComplete;
+        run_frame(&mut ui_state);
+        ui_state.drill.hud = None;
+        ui_state.drill.result = None;
 
         for phase in [
             AppPhase::Settings { from_pause: false },

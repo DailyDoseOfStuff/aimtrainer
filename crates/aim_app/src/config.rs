@@ -1,5 +1,6 @@
 use crate::audio::AudioConfig;
 use crate::monitor::MonitorPreference;
+use aim_core::drills::DrillKind;
 use aim_core::formats::{
     BrushMesh, PaletteIni, VisualTheme, parse_palette_ini, parse_reflex_map, parse_sce,
     parse_visual_theme,
@@ -379,6 +380,7 @@ struct CliOverrides {
     export_perf_path: Option<PathBuf>,
     battery_step_ratio: Option<f64>,
     scripted_run: bool,
+    drill: Option<DrillKind>,
     scripted_profile: Option<ScriptedProfile>,
     dx: Option<f64>,
     dy: Option<f64>,
@@ -427,6 +429,8 @@ pub struct AppConfig {
     pub window_width: u32,
     pub window_height: u32,
     pub scripted_run: bool,
+    /// `--drill <slug>`: play a Valorant/Overwatch drill via autopilot (scripted only).
+    pub drill: Option<DrillKind>,
     pub scripted_profile: ScriptedProfile,
     pub telemetry_json: Option<PathBuf>,
     pub dx: f64,
@@ -473,6 +477,7 @@ impl Default for AppConfig {
             window_width: 1280,
             window_height: 720,
             scripted_run: false,
+            drill: None,
             scripted_profile: ScriptedProfile::AimHits,
             telemetry_json: None,
             dx: 0.0,
@@ -810,6 +815,10 @@ pub fn help_text() -> &'static str {
        --calibration-battery         Run a deterministic calibration battery report and exit\n\
        --battery-step-ratio <f64>    Calibration battery washout step ratio (default: 0.10)\n\
        --scripted-run                Run real GPU window with deterministic scripted input\n\
+       --drill <slug>                With --scripted-run: play a Valorant/Overwatch drill by autopilot and\n\
+                                     print its metrics JSON to stdout (default profiles; no files written).\n\
+                                     Valorant: angle_hold|counter_strafe_click|micro_flick|jiggle_duel|pre_aim_walk|multi_tap\n\
+                                     Overwatch: strafe_track|vertical_track|close_erratic|flick_track|projectile_lead|jump_strafe_duel\n\
        --scripted-profile <aim-hits|mixed|miss-only|sens-sweep|rapid-turn>  Scripted profile (default: aim-hits)\n\
        --list-games                  Print supported game presets and conversion factors as JSON\n\
        --eval-sens-json              Evaluate sensitivity + camera delta and print JSON\n\
@@ -1097,6 +1106,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.scenario = Some(v.to_string());
             }
+            "--drill" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.drill = Some(DrillKind::from_slug(v).ok_or_else(|| {
+                    let all: Vec<&str> = DrillKind::ALL.iter().map(|k| k.slug()).collect();
+                    ConfigError(format!(
+                        "unknown drill '{v}' (expected one of: {})",
+                        all.join("|")
+                    ))
+                })?);
+            }
             "--duration" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.duration_secs = Some(parse_f64_arg(flag, v)?);
@@ -1346,6 +1365,9 @@ fn parse_and_load_with_env_and_loader(
     interactive_prefs_path: Option<PathBuf>,
 ) -> Result<AppConfig, ConfigError> {
     let cli = parse_cli_args(args)?;
+    if cli.drill.is_some() && !cli.scripted_run {
+        return Err(ConfigError("--drill requires --scripted-run".to_string()));
+    }
     if cli.mode == CliMode::Help || cli.mode == CliMode::ListGames {
         return Ok(AppConfig {
             mode: cli.mode,
@@ -1848,6 +1870,7 @@ fn parse_and_load_with_env_and_loader(
         window_width,
         window_height,
         scripted_run: cli.scripted_run,
+        drill: cli.drill,
         scripted_profile: cli.scripted_profile.unwrap_or(ScriptedProfile::AimHits),
         telemetry_json: cli.telemetry_json,
         dx,
@@ -2031,6 +2054,14 @@ mod tests {
         assert!(
             parse_and_load(&args(&["--rand-min-mult", "2.0", "--rand-max-mult", "1.0"])).is_err()
         );
+    }
+
+    #[test]
+    fn drill_flag_parses_slug_and_rejects_unknown_or_unscripted() {
+        let cfg = parse_and_load(&args(&["--scripted-run", "--drill", "multi_tap"])).unwrap();
+        assert_eq!(cfg.drill, Some(DrillKind::MultiTap));
+        assert!(parse_and_load(&args(&["--scripted-run", "--drill", "nope"])).is_err());
+        assert!(parse_and_load(&args(&["--drill", "multi_tap"])).is_err());
     }
 
     #[test]

@@ -42,7 +42,15 @@ pub fn modal(
 
 pub fn draw_countdown_overlay(ctx: &egui::Context, d: &UiDrawContext<'_>, remaining_secs: f64) {
     let digit = remaining_secs.ceil().max(1.0) as u32;
-    let subtitle = if let Some(finder) = &d.ui_state.finder_session {
+    let subtitle = if let Some(h) = &d.ui_state.drill.hud {
+        format!(
+            "{} · {} (level {})  |  {:.2} cm/360°",
+            h.kind.game().name(),
+            h.kind.name(),
+            h.level,
+            d.sens_cfg.cm_per_360(),
+        )
+    } else if let Some(finder) = &d.ui_state.finder_session {
         format!(
             "AI Sens Finder · Round {} ({}) · {:.0}% conf  |  {}  |  Sens {:.3} ({:.1} cm/360°)",
             finder.current_round + 1,
@@ -99,12 +107,15 @@ pub fn draw_pause_menu(ctx: &egui::Context, d: &UiDrawContext<'_>, res: &mut UiF
         ui.vertical_centered_justified(|ui| {
             ui.label(theme::headline_md("Paused"));
             ui.add_space(theme::SP_XS);
-            ui.label(theme::body_sm(format!(
-                "{}  ·  Score {}  ·  Acc {:.1}%",
-                d.scenario_cfg.kind.display_name(),
-                d.stats.score,
-                d.stats.accuracy_pct,
-            )));
+            ui.label(theme::body_sm(match &d.ui_state.drill.hud {
+                Some(h) => format!("{}  ·  Score {:.1}", h.kind.name(), h.score),
+                None => format!(
+                    "{}  ·  Score {}  ·  Acc {:.1}%",
+                    d.scenario_cfg.kind.display_name(),
+                    d.stats.score,
+                    d.stats.accuracy_pct,
+                ),
+            }));
             ui.add_space(theme::SP_M);
             if primary_pill_button(ui, "Resume").clicked() {
                 res.action = Some(UiAction::Resume);
@@ -232,6 +243,10 @@ pub fn draw_scorecard_details(
 }
 
 pub fn draw_round_complete(ctx: &egui::Context, d: &UiDrawContext<'_>, res: &mut UiFrameResult) {
+    if let Some(r) = &d.ui_state.drill.result {
+        super::drills::draw_drill_results(ctx, d, r, res);
+        return;
+    }
     let cur_idx = d.ui_state.playlist_index;
     let total = d.ui_state.selected_modes.len();
     let next_name = d

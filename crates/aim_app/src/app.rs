@@ -13,7 +13,8 @@ use crate::pacing::FramePacer;
 use crate::raw_input::{RawInputAction, RawInputManager, RawMouseEvent, drain_and_interleave};
 use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
-use aim_core::hit::Ray;
+use aim_core::drills::{Drill, DrillInput, DrillKind, look_angles};
+use aim_core::hit::{HitZone, Ray};
 use aim_core::replay::{
     CalibreReplay, CalibreReplayHeader, ChallengeProfileSnapshot, PERF_SCHEMA_VERSION, PerfEvent,
     PerfEventKind, PerfHeader, PerformanceFile, RawMouseDeltaRecord, ReplayEvent, ReplayEventKind,
@@ -42,7 +43,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 #[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
 #[cfg(windows)]
@@ -209,6 +210,28 @@ struct AimApp {
     exited: bool,
     fatal_error: Option<String>,
     selected_game_idx: usize,
+    /// Running Valorant/Overwatch drill; replaces `engine` for play while Some.
+    drill: Option<Drill>,
+    /// User state saved when a drill starts, restored when it ends.
+    drill_saved: Option<DrillSaved>,
+    drill_keys: DrillKeys,
+}
+
+/// User sensitivity/camera/ADS/world saved while a drill (with its own profile) runs.
+struct DrillSaved {
+    sens_cfg: SensitivityConfig,
+    camera: Camera,
+    ads_active: bool,
+    world_brushes: Vec<aim_core::formats::BrushMesh>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DrillKeys {
+    forward: bool,
+    back: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
 }
 
 impl AimApp {
@@ -238,10 +261,16 @@ impl AimApp {
         };
 
         let mut ui_state = UiState::new(scenario_cfg.kind, is_scripted);
+        ui_state.drill = crate::menu::drills::DrillUi::load(
+            cfg.user_prefs_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        );
         ui_state.countdown_secs = cfg.countdown_secs;
         let last_ui_interactive = ui_state.is_ui_interactive(is_scripted);
 
-        Self {
+        let mut app = Self {
             surface_size: (cfg.window_width, cfg.window_height),
             r6_multiplier: cfg.r6_multiplier,
             ads_active: cfg.ads_active,
@@ -306,7 +335,16 @@ impl AimApp {
             exited: false,
             fatal_error: None,
             selected_game_idx,
+            drill: None,
+            drill_saved: None,
+            drill_keys: DrillKeys::default(),
+        };
+        if let Some(kind) = app.cfg.drill
+            && app.is_scripted
+        {
+            app.start_drill(kind);
         }
+        app
     }
 
     fn pause_active(&mut self) {
@@ -317,6 +355,7 @@ impl AimApp {
             self.ui_state.pre_pause_phase = Some(self.ui_state.phase);
             self.ui_state.phase = AppPhase::Paused;
             self.left_mouse_held = false;
+            self.drill_keys = DrillKeys::default();
             self.sync_raw_input_capture();
         }
     }
@@ -325,6 +364,7 @@ impl AimApp {
         self.focused = !self.background_mode && focused;
         if !self.focused {
             self.left_mouse_held = false;
+            self.drill_keys = DrillKeys::default();
             if !self.is_scripted && !self.background_mode {
                 self.pause_active();
             }
@@ -376,12 +416,12 @@ impl AimApp {
     }
 
     fn is_active_play(&self) -> bool {
-        self.focused && self.ui_state.phase == AppPhase::Playing && !self.engine.is_finished()
+        self.focused && self.ui_state.phase == AppPhase::Playing && !self.round_finished()
     }
 
     fn is_look_allowed(&self) -> bool {
         self.focused
-            && !self.engine.is_finished()
+            && !self.round_finished()
             && matches!(
                 self.ui_state.phase,
                 AppPhase::Playing | AppPhase::Countdown { .. }
@@ -566,11 +606,9 @@ impl AimApp {
         if self.is_scripted || self.background_mode {
             return;
         }
-        let should_grab = self.ui_state.allows_cursor_lock(
-            self.is_scripted,
-            self.focused,
-            self.engine.is_finished(),
-        );
+        let should_grab =
+            self.ui_state
+                .allows_cursor_lock(self.is_scripted, self.focused, self.round_finished());
         if should_grab {
             if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
                 let _ = window.set_cursor_grab(CursorGrabMode::Confined);
@@ -612,7 +650,9 @@ impl AimApp {
         match state {
             ElementState::Pressed => {
                 self.left_mouse_held = true;
-                if !self.engine.config().kind.is_tracking() {
+                if self.drill.is_some() {
+                    self.drill_shoot();
+                } else if !self.engine.config().kind.is_tracking() {
                     // Snapshot up to 8 target centers on stack so we can compute exact radial normal
                     // after handle_shot respawns the hit target.
                     let (center_snap, snap_len) = self.snapshot_target_centers();
@@ -643,9 +683,11 @@ impl AimApp {
 
     fn reset_session(&mut self, window: Option<&Window>, enter_playing: bool) {
         self.engine = ScenarioEngine::new(self.scenario_cfg);
-        self.ads_active = self.cfg.ads_active;
+        self.ads_active = self.cfg.ads_active && self.drill.is_none();
         self.randomizer.reset();
-        self.camera = Camera::from_sensitivity_config(default_camera_pos(), &self.sens_cfg);
+        let cam_pos = self.drill.as_ref().map_or(default_camera_pos(), Drill::eye);
+        self.camera = Camera::from_sensitivity_config(cam_pos, &self.sens_cfg);
+        self.drill_keys = DrillKeys::default();
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         self.telemetry.clear();
@@ -708,15 +750,20 @@ impl AimApp {
         let Some(path) = self.cfg.user_prefs_path.as_deref() else {
             return;
         };
+        // Never persist a drill's temporary profile sensitivity: save the user's own.
+        let sens = self
+            .drill_saved
+            .as_ref()
+            .map_or(&self.sens_cfg, |s| &s.sens_cfg);
         let prefs = UserPrefs {
-            game: self.sens_cfg.game.cli_name().to_string(),
-            in_game_sens: self.sens_cfg.in_game_sens,
-            dpi: self.sens_cfg.dpi,
+            game: sens.game.cli_name().to_string(),
+            in_game_sens: sens.in_game_sens,
+            dpi: sens.dpi,
             r6_multiplier: self.r6_multiplier,
-            fov_deg: self.sens_cfg.fov_deg,
-            invert_y: self.sens_cfg.invert_y,
-            ads: self.sens_cfg.ads,
-            randomizer: self.sens_cfg.randomizer,
+            fov_deg: sens.fov_deg,
+            invert_y: sens.invert_y,
+            ads: sens.ads,
+            randomizer: sens.randomizer,
             duration_secs: self.scenario_cfg.duration_secs,
             countdown_secs: self.ui_state.countdown_secs,
             crosshair: self.crosshair_builder,
@@ -728,6 +775,162 @@ impl AimApp {
         };
         if save_user_prefs(path, &prefs).is_ok() {
             self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    fn round_finished(&self) -> bool {
+        self.drill
+            .as_ref()
+            .map_or_else(|| self.engine.is_finished(), Drill::is_finished)
+    }
+
+    /// Switches to the drill's game profile (sens, FOV, eye height, cover) and starts a round.
+    fn start_drill(&mut self, kind: DrillKind) {
+        if self.drill_saved.is_none() {
+            self.drill_saved = Some(DrillSaved {
+                sens_cfg: self.sens_cfg,
+                camera: self.camera,
+                ads_active: self.ads_active,
+                world_brushes: std::mem::take(&mut self.world_brushes),
+            });
+        }
+        let dui = &mut self.ui_state.drill;
+        dui.game = kind.game();
+        dui.result = None;
+        let profile = dui.profile(kind.game()).clone();
+        let level = dui.history(kind.game()).level(kind);
+        let seed = if self.is_scripted {
+            self.scenario_cfg.seed
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64)
+        };
+        self.sens_cfg = profile.to_sensitivity_config();
+        let drill = Drill::new(kind, profile, level, seed, self.scenario_cfg.duration_secs);
+        self.world_brushes = drill.cover_meshes();
+        self.drill = Some(drill);
+        self.randomizer.set_config(self.sens_cfg.randomizer);
+        self.update_drill_hud();
+        self.start_round_with_countdown();
+    }
+
+    /// Restores the user's sens/camera/ADS/world after a drill. No-op when none ran.
+    fn end_drill(&mut self) {
+        self.drill = None;
+        self.drill_keys = DrillKeys::default();
+        self.ui_state.drill.hud = None;
+        self.ui_state.drill.result = None;
+        if let Some(s) = self.drill_saved.take() {
+            self.sens_cfg = s.sens_cfg;
+            self.camera = s.camera;
+            self.ads_active = s.ads_active;
+            self.world_brushes = s.world_brushes;
+            self.randomizer.set_config(self.sens_cfg.randomizer);
+        }
+    }
+
+    fn drill_input(&self) -> DrillInput {
+        let k = self.drill_keys;
+        DrillInput {
+            forward: k.forward,
+            back: k.back,
+            left: k.left,
+            right: k.right,
+            jump: k.jump,
+            fire: self.left_mouse_held,
+            aim: self.camera.ray(),
+        }
+    }
+
+    fn drill_shoot(&mut self) {
+        let Some(drill) = &mut self.drill else {
+            return;
+        };
+        if drill.is_finished() {
+            return;
+        }
+        let zone = drill.shoot(self.camera.ray());
+        self.weapon_recoil = 1.0;
+        match zone {
+            Some(HitZone::Head) => self.apply_hit_feedback(true, false),
+            Some(HitZone::Body) => self.apply_hit_feedback(false, false),
+            None => {
+                self.audio.emit_cue(AudioCueKind::Miss, 0);
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.emit_hit_effect(build_miss_hit_effect_for_hand(
+                        &self.camera,
+                        self.cosmetics.miss_target_color,
+                        self.cosmetics.weapon_hand,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn update_drill_hud(&mut self) {
+        self.ui_state.drill.hud = self.drill.as_ref().map(|d| {
+            let m = d.metrics();
+            crate::menu::drills::DrillHud {
+                kind: d.kind(),
+                level: d.level(),
+                time_left: (d.duration() - d.elapsed()).max(0.0),
+                duration: d.duration(),
+                score: m.score,
+                hits: m.hits,
+                shots: m.shots,
+                speed: d.player_speed(),
+                recoil_deg: d.recoil_offset_deg().length(),
+            }
+        });
+    }
+
+    /// Runs the end-of-round work exactly once per round (`was_finished` resets per round).
+    fn handle_round_end_once(&mut self) {
+        if !self.round_finished() || self.was_finished {
+            return;
+        }
+        self.was_finished = true;
+        self.left_mouse_held = false;
+        self.drill_keys = DrillKeys::default();
+        self.sync_raw_input_capture();
+        if self.drill.is_some() {
+            self.update_drill_hud();
+            if self.is_scripted {
+                self.print_drill_metrics_json();
+            } else {
+                self.on_drill_round_finished();
+            }
+        } else if !self.is_scripted {
+            self.on_interactive_round_finished();
+        }
+    }
+
+    /// Scripted `--drill` run end: metrics JSON to stdout. Nothing is written to disk.
+    fn print_drill_metrics_json(&self) {
+        let Some(d) = &self.drill else {
+            return;
+        };
+        let out = serde_json::json!({
+            "drill": d.kind().slug(),
+            "game": d.kind().game().slug(),
+            "level": d.level(),
+            "duration_secs": d.duration(),
+            "metrics": d.metrics(),
+        });
+        println!("{out}");
+    }
+
+    /// Interactive drill round end: record history once, show the results panel.
+    fn on_drill_round_finished(&mut self) {
+        let Some(d) = &self.drill else {
+            return;
+        };
+        let (kind, metrics) = (d.kind(), d.metrics());
+        self.ui_state.drill.record(kind, metrics);
+        self.ui_state.phase = AppPhase::RoundComplete;
+        if let Some(window) = &self.window {
+            self.sync_cursor(window);
         }
     }
 
@@ -808,6 +1011,7 @@ impl AimApp {
                 if self.ui_state.selected_modes.is_empty() {
                     return;
                 }
+                self.end_drill();
                 self.restore_finder_baseline_if_needed();
                 self.ui_state.playlist_index = 0;
                 self.ui_state.playlist_results.clear();
@@ -832,7 +1036,7 @@ impl AimApp {
                 };
             }
             UiAction::ResetDefaults => {
-                if self.ui_state.finder_session.is_some() {
+                if self.ui_state.finder_session.is_some() || self.drill.is_some() {
                     return;
                 }
                 reset_customizations_to_default(
@@ -874,9 +1078,11 @@ impl AimApp {
                     self.sync_cursor(w);
                 }
             }
-            UiAction::RestartRound => {
-                self.start_round_with_countdown();
-            }
+            UiAction::RestartRound => match self.drill.as_ref().map(Drill::kind) {
+                Some(kind) => self.start_drill(kind),
+                None => self.start_round_with_countdown(),
+            },
+            UiAction::StartDrill(kind) => self.start_drill(kind),
             UiAction::NextPlaylistMode => {
                 if self.ui_state.playlist_index + 1 < self.ui_state.selected_modes.len() {
                     self.ui_state.playlist_index += 1;
@@ -895,6 +1101,7 @@ impl AimApp {
             UiAction::BackToMainMenu => {
                 self.ui_state.playlist_index = 0;
                 self.ui_state.playlist_results.clear();
+                self.end_drill();
                 self.restore_finder_baseline_if_needed();
                 self.ui_state.phase = AppPhase::MainMenu;
                 let win = self.window.clone();
@@ -904,6 +1111,7 @@ impl AimApp {
                 self.ui_state.phase = AppPhase::SensFinderSetup;
             }
             UiAction::StartSensFinder => {
+                self.end_drill();
                 if self.ui_state.saved_normal_duration_secs.is_none() {
                     self.ui_state.saved_normal_duration_secs =
                         Some(self.scenario_cfg.duration_secs);
@@ -1017,7 +1225,10 @@ impl AimApp {
             conversion_factor: self.sens_cfg.conversion_factor(),
             app_sens: self.sens_cfg.app_sensitivity(),
             cm_per_360: self.sens_cfg.cm_per_360(),
-            scenario: self.engine.config().kind.as_str().to_string(),
+            scenario: self.drill.as_ref().map_or_else(
+                || self.engine.config().kind.as_str().to_string(),
+                |d| format!("drill:{}", d.kind().slug()),
+            ),
             stats: *self.engine.stats(),
             telemetry: summary,
             memory: MemoryReport {
@@ -1293,7 +1504,31 @@ impl AimApp {
             self.drain_raw_input();
         }
 
-        if self.is_scripted && !self.engine.is_finished() {
+        if self.ui_state.phase == AppPhase::MainMenu && self.drill.is_some() {
+            // Any path back to the menu (e.g. the sens pill from pause settings) ends the drill.
+            self.end_drill();
+        }
+
+        if self.is_scripted
+            && self.ui_state.phase == AppPhase::Playing
+            && let Some(a) = self.drill.as_ref().map(Drill::autopilot)
+        {
+            // Autopilot drives the real loop: look, movement keys, fire and shots.
+            let (yaw, pitch) = look_angles(a.input.aim.dir);
+            self.camera.yaw_rad = yaw.rem_euclid(std::f64::consts::TAU);
+            self.camera.pitch_rad = pitch;
+            self.drill_keys = DrillKeys {
+                forward: a.input.forward,
+                back: a.input.back,
+                left: a.input.left,
+                right: a.input.right,
+                jump: a.input.jump,
+            };
+            self.left_mouse_held = a.input.fire;
+            if a.shoot {
+                self.drill_shoot();
+            }
+        } else if self.is_scripted && self.drill.is_none() && !self.engine.is_finished() {
             let step = self.scripted.step_with_xy(
                 dt_secs,
                 &self.camera,
@@ -1334,7 +1569,21 @@ impl AimApp {
             }
         }
 
-        if self.ui_state.phase == AppPhase::Playing && !self.engine.is_finished() {
+        if self.ui_state.phase == AppPhase::Playing
+            && self.drill.as_ref().is_some_and(|d| !d.is_finished())
+        {
+            let input = self.drill_input();
+            if let Some(d) = &mut self.drill {
+                d.tick(dt_secs, &input);
+                self.camera.position = d.eye();
+            }
+            self.update_drill_hud();
+            self.hitmarker.alpha =
+                (self.hitmarker.alpha - (dt_secs as f32) * self.hitmarker_fade_rate).max(0.0);
+        } else if self.ui_state.phase == AppPhase::Playing
+            && self.drill.is_none()
+            && !self.engine.is_finished()
+        {
             self.randomizer.tick(dt_secs);
             let prev_despawns = self.engine.stats().despawns;
             self.engine.tick(dt_secs);
@@ -1413,15 +1662,7 @@ impl AimApp {
         self.weapon_ads_blend +=
             (ads_target - self.weapon_ads_blend) * (1.0 - (-dt_f32 * 14.0).exp());
 
-        let just_finished = self.engine.is_finished() && !self.was_finished;
-        if just_finished {
-            self.was_finished = true;
-            self.left_mouse_held = false;
-            self.sync_raw_input_capture();
-            if !self.is_scripted {
-                self.on_interactive_round_finished();
-            }
-        }
+        self.handle_round_end_once();
 
         if self.hud_refresh_counter.is_multiple_of(12) {
             self.hud_summary = self.telemetry.summarize_into(&mut self.telemetry_scratch);
@@ -1438,7 +1679,11 @@ impl AimApp {
         self.target_head_flashes.clear();
         self.target_health_ratios.clear();
         self.target_pill_half_lengths.clear();
-        for target in self.engine.targets() {
+        let targets = self
+            .drill
+            .as_ref()
+            .map_or_else(|| self.engine.targets(), Drill::targets);
+        for target in targets {
             if let Some(mut inst) =
                 TargetRenderInstance::from_target_state_with_cosmetics(target, &self.cosmetics)
             {
@@ -1498,9 +1743,14 @@ impl AimApp {
             targets: &self.target_instances,
             crosshair: self.crosshair,
             hitmarker_alpha: self.hitmarker.alpha,
-            show_crosshair: !ui_interactive && (self.is_scripted || !self.engine.is_finished()),
+            show_crosshair: !ui_interactive && (self.is_scripted || !self.round_finished()),
         };
-        let depth = self.engine.config().kind.arena_depth();
+        let mut depth = self.engine.config().kind.arena_depth();
+        if self.drill.is_some() {
+            // Drill bots spawn 2..30 m ahead of the player; walls sit just outside that.
+            depth.arena_bounds_min = [-30.0, 0.0, -34.0];
+            depth.arena_bounds_max = [30.0, 10.0, 8.0];
+        }
         let show_viewmodel = self.cosmetics.show_weapon
             && matches!(
                 self.ui_state.phase,
@@ -1640,7 +1890,7 @@ impl AimApp {
                     .record_frame(frame_ns, timings.encode_submit_ns);
 
                 if self.is_scripted
-                    && self.engine.is_finished()
+                    && self.round_finished()
                     && self.telemetry.frame_sample_count() >= 1
                 {
                     self.write_artifacts_if_needed();
@@ -1903,6 +2153,27 @@ impl ApplicationHandler for AimApp {
                     return;
                 }
                 if !is_synthetic
+                    && !self.is_scripted
+                    && self.drill.is_some()
+                    && let PhysicalKey::Code(code) = key_ev.physical_key
+                {
+                    let down = key_ev.state == ElementState::Pressed
+                        && self.focused
+                        && matches!(
+                            self.ui_state.phase,
+                            AppPhase::Playing | AppPhase::Countdown { .. }
+                        );
+                    let k = &mut self.drill_keys;
+                    match code {
+                        KeyCode::KeyW => k.forward = down,
+                        KeyCode::KeyS => k.back = down,
+                        KeyCode::KeyA => k.left = down,
+                        KeyCode::KeyD => k.right = down,
+                        KeyCode::Space => k.jump = down,
+                        _ => {}
+                    }
+                }
+                if !is_synthetic
                     && key_ev.state == ElementState::Pressed
                     && !key_ev.repeat
                     && !self.is_scripted
@@ -2136,6 +2407,76 @@ mod tests {
         app.on_interactive_round_finished();
         assert_eq!(app.ui_state.phase, AppPhase::PlaylistComplete);
         assert_eq!(app.ui_state.playlist_results.len(), 2);
+    }
+
+    #[test]
+    fn drill_uses_profile_sens_then_restores_user_state_and_records_history_once() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "calibre_drill_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let prefs_path = tmp_dir.join("prefs.json");
+        // background_test: no raw-input worker (its OS registration is process-wide and
+        // would race the raw_input unit test).
+        let mut cfg = AppConfig {
+            user_prefs_path: Some(prefs_path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        cfg.sensitivity.in_game_sens = 7.77;
+        cfg.scenario.duration_secs = 5.0;
+        let mut app = AimApp::new(cfg);
+        let user_sens = app.sens_cfg;
+        app.camera.yaw_rad = 1.0;
+        app.ads_active = true;
+
+        let kind = DrillKind::CounterStrafeClick;
+        app.apply_ui_action(UiAction::StartDrill(kind));
+        assert!(app.drill.is_some());
+        assert_ne!(app.sens_cfg, user_sens);
+        assert!(!app.ads_active);
+        assert!((app.camera.position - app.drill.as_ref().unwrap().eye()).length() < 1e-9);
+
+        // Any prefs save during the drill (e.g. pause-menu settings) keeps the user's sens.
+        app.save_user_prefs_if_configured();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert_eq!(saved["in_game_sens"].as_f64(), Some(7.77));
+
+        app.ui_state.phase = AppPhase::Playing;
+        let d = app.drill.as_mut().unwrap();
+        while !d.is_finished() {
+            let a = d.autopilot();
+            d.tick(0.05, &a.input);
+            if a.shoot {
+                d.shoot(a.input.aim);
+            }
+        }
+        app.handle_round_end_once();
+        app.handle_round_end_once();
+        assert_eq!(app.ui_state.phase, AppPhase::RoundComplete);
+        assert!(app.ui_state.drill.result.is_some());
+        let hist_path =
+            aim_core::history::DrillHistory::path(&tmp_dir, aim_core::profile::Game::Valorant);
+        let (hist, warn) = aim_core::history::DrillHistory::load(&hist_path);
+        assert!(warn.is_none());
+        assert_eq!(hist.record_of(kind).map(|r| r.runs.len()), Some(1));
+
+        app.apply_ui_action(UiAction::BackToMainMenu);
+        assert!(app.drill.is_none());
+        assert_eq!(app.sens_cfg, user_sens);
+        assert!(app.world_brushes.is_empty());
+        assert!((app.camera.position - default_camera_pos()).length() < 1e-9);
+        app.save_user_prefs_if_configured();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&prefs_path).unwrap()).unwrap();
+        assert_eq!(saved["in_game_sens"].as_f64(), Some(7.77));
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

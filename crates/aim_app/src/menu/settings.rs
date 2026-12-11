@@ -153,6 +153,9 @@ pub fn draw_settings_content(
         });
 
         ui.add_space(theme::SP_M);
+        super::drills::draw_profiles_card(ui, d);
+
+        ui.add_space(theme::SP_M);
         calibre_card(ui, |ui| {
             ui.add(
                 egui::Label::new(theme::mono_sm(format!(
