@@ -78,6 +78,11 @@ Or launch with custom options (see `aimtrainer --help` for full flags):
 .\target\release\aimtrainer.exe --game aimlab --sens 0.42 --dpi 800 --scenario motionshot --fov 103
 ```
 
+### Fun pack: new modes, recoil and skins
+- **New scenarios:** `--scenario skyglider` (a floaty flier that drifts and suddenly bursts upward; pure tracking), `chaos_track` (close, erratic strafes with sudden dashes), `pinpoint_chain` (tiny targets; each new one spawns a short hop from the last kill), `close_orbit` (a target circling close around you so you track sideways and up/down).
+- **Recoil:** `--weapon <name>` or Settings → Video & display → Recoil. `classic` (default, the original feel: the model kicks, your aim doesn't), `no_recoil`, `tactical_rifle` (steady full-auto, small even climb with a slow side drift), `revolver` (one heavy shot about every half second, big kick that settles quickly), `pulse_smg` (fast full-auto, tiny kick, lots of side bounce). Full-auto guns fire while you hold the button. Pulling against the kick cancels it, so the gun never drags your aim past where you put it. Drills keep their own recoil. These are generic profiles that only match the general feel of those gun types.
+- **Weapon skins:** `--weapon-skin <name>` or Settings → Video & display → Weapon Skin: `stock`, `carbon`, `gold_rush`, `arctic_camo`, `neon_pulse` (animated glowing bands), `ember` (flickering glowing cracks), `prism` (colour shifts with angle and time). Both choices are saved with your settings.
+
 ### Valorant / Overwatch Drills
 - **Settings → Game Profiles (Drills):** edit sens, DPI, FOV (Overwatch 80–103, Valorant fixed 103), zoom, and for Overwatch hero class + projectile speed. cm/360 = 360 / (dpi × sens × yaw) × 2.54 is shown for each. **Save profiles** writes them.
 - **Drills tab:** pick the game, then Start one of its 6 drills. Each shows its purpose, level, best and 10-run average. Move with W/A/S/D, jump with Space (physical keys), shoot with left mouse, ESC pauses. After a round: all metrics, best, average, Retry / Back. The level goes up after 3 runs over target.

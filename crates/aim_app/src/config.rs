@@ -9,9 +9,10 @@ use aim_core::scenario::{ScenarioConfig, ScenarioKind};
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
+use aim_core::weapon::WeaponKind;
 use aim_render::{
     ArenaTargetCosmetics, BackendPreference, CrosshairBuilderConfig, LowLatencyRenderOptions,
-    PresentModePreference, RendererConfig, WeaponHand,
+    PresentModePreference, RendererConfig, WeaponHand, WeaponSkin,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -205,6 +206,7 @@ pub struct UserPrefs {
     pub audio: AudioConfig,
     pub ui_scale: UiScaleSetting,
     pub hud_mode: HudMode,
+    pub weapon: WeaponKind,
 }
 
 impl Default for UserPrefs {
@@ -228,6 +230,7 @@ impl Default for UserPrefs {
             audio: AudioConfig::default(),
             ui_scale: UiScaleSetting::Auto,
             hud_mode: HudMode::Standard,
+            weapon: WeaponKind::Classic,
         }
     }
 }
@@ -326,6 +329,7 @@ pub struct FileConfig {
     pub arena_sky_tint: Option<[f32; 4]>,
     pub weapon_hand: Option<String>,
     pub show_weapon: Option<bool>,
+    pub weapon_skin: Option<String>,
     pub max_queued_frames: Option<u32>,
     pub fps_limit: Option<u32>,
     pub post_processing_fx: Option<bool>,
@@ -337,6 +341,7 @@ pub struct FileConfig {
     pub ui_scale: Option<UiScaleSetting>,
     pub hud_mode: Option<HudMode>,
     pub countdown_secs: Option<f64>,
+    pub weapon: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -403,6 +408,8 @@ struct CliOverrides {
     arena_wall_tint: Option<[f32; 4]>,
     arena_sky_tint: Option<[f32; 4]>,
     weapon_hand: Option<WeaponHand>,
+    weapon: Option<WeaponKind>,
+    weapon_skin: Option<WeaponSkin>,
     show_weapon: Option<bool>,
     max_queued_frames: Option<u32>,
     fps_limit: Option<u32>,
@@ -439,6 +446,7 @@ pub struct AppConfig {
     pub background_test: bool,
     pub ui_scale: UiScaleSetting,
     pub hud_mode: HudMode,
+    pub weapon: WeaponKind,
     pub countdown_secs: f64,
     pub user_prefs_path: Option<PathBuf>,
     pub world_brushes: Vec<BrushMesh>,
@@ -486,6 +494,7 @@ impl Default for AppConfig {
             background_test: false,
             ui_scale: UiScaleSetting::Auto,
             hud_mode: HudMode::Standard,
+            weapon: WeaponKind::Classic,
             countdown_secs: 3.0,
             user_prefs_path: None,
             world_brushes: Vec::new(),
@@ -726,6 +735,26 @@ pub fn parse_weapon_hand(s: &str) -> Result<WeaponHand, ConfigError> {
     }
 }
 
+pub fn parse_weapon_skin(s: &str) -> Result<WeaponSkin, ConfigError> {
+    WeaponSkin::parse(s).ok_or_else(|| {
+        let names: Vec<&str> = WeaponSkin::ALL.iter().map(|w| w.as_str()).collect();
+        ConfigError(format!(
+            "unknown weapon skin '{s}': expected one of {}",
+            names.join(", ")
+        ))
+    })
+}
+
+pub fn parse_weapon_kind(s: &str) -> Result<WeaponKind, ConfigError> {
+    s.parse::<WeaponKind>().map_err(|_| {
+        let names: Vec<&str> = WeaponKind::ALL.iter().map(|w| w.as_str()).collect();
+        ConfigError(format!(
+            "unknown weapon '{s}': expected one of {}",
+            names.join(", ")
+        ))
+    })
+}
+
 pub fn present_mode_str(mode: wgpu::PresentMode) -> &'static str {
     match mode {
         wgpu::PresentMode::Immediate => "immediate",
@@ -766,7 +795,7 @@ pub fn help_text() -> &'static str {
        --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
        --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
        --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
-       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial>\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit>\n\
                                      Training scenario (default: gridshot)\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
@@ -795,6 +824,8 @@ pub fn help_text() -> &'static str {
        --wall-tint <hex|rgba>        Arena wall RGB tint + tile scale\n\
        --sky-tint <hex|rgba>         Arena ceiling/fog RGB tint + fog scale\n\
        --weapon-hand <left|right>    Deagle viewmodel hand (default: right)\n\
+       --weapon-skin <name>          Gun finish: stock|carbon|gold_rush|arctic_camo|neon_pulse|ember|prism\n\
+       --weapon <name>               Recoil profile: no_recoil|classic|tactical_rifle|revolver|pulse_smg (default: classic)\n\
        --show-weapon[=<bool>]        Show first-person Deagle viewmodel (default: true)\n\
        --audio-enabled[=<bool>]      Enable synthesized hit feedback audio (default: true)\n\
        --no-audio                    Disable audio feedback\n\
@@ -1213,6 +1244,14 @@ fn parse_cli_args(args: &[String]) -> Result<CliOverrides, ConfigError> {
             "--weapon-hand" => {
                 let v = take_flag_value(flag, inline_val, args, &mut i)?;
                 out.weapon_hand = Some(parse_weapon_hand(v)?);
+            }
+            "--weapon-skin" | "--skin" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.weapon_skin = Some(parse_weapon_skin(v)?);
+            }
+            "--weapon" | "--recoil" => {
+                let v = take_flag_value(flag, inline_val, args, &mut i)?;
+                out.weapon = Some(parse_weapon_kind(v)?);
             }
             "--show-weapon" => {
                 out.show_weapon = Some(parse_bool_flag(flag, inline_val)?);
@@ -1704,6 +1743,13 @@ fn parse_and_load_with_env_and_loader(
             .show_weapon
             .or(file.show_weapon)
             .unwrap_or(default_cos.show_weapon),
+        weapon_skin: match cli.weapon_skin {
+            Some(skin) => skin,
+            None => match file.weapon_skin.as_deref() {
+                Some(name) => parse_weapon_skin(name)?,
+                None => default_cos.weapon_skin,
+            },
+        },
     };
     validate_color("target_color", cosmetics.target_color, 1.0)?;
     validate_color("hit_target_color", cosmetics.hit_target_color, 1.0)?;
@@ -1834,6 +1880,13 @@ fn parse_and_load_with_env_and_loader(
         .hud_mode
         .or_else(|| loaded_prefs.as_ref().map(|p| p.hud_mode))
         .unwrap_or(HudMode::Standard);
+    let weapon = match cli.weapon {
+        Some(w) => w,
+        None => match file.weapon.as_deref() {
+            Some(name) => parse_weapon_kind(name)?,
+            None => loaded_prefs.as_ref().map(|p| p.weapon).unwrap_or_default(),
+        },
+    };
     let countdown_secs = if cli.scripted_run {
         0.0
     } else {
@@ -1881,6 +1934,7 @@ fn parse_and_load_with_env_and_loader(
         background_test,
         ui_scale,
         hud_mode,
+        weapon,
         countdown_secs,
         user_prefs_path,
         world_brushes,
@@ -2067,6 +2121,47 @@ mod tests {
     }
 
     #[test]
+    fn weapon_flag_parses_names_and_aliases_and_rejects_unknown() {
+        let cfg = parse_and_load(&args(&["--scripted-run"])).unwrap();
+        assert_eq!(cfg.weapon, WeaponKind::Classic);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--weapon", "revolver"])).unwrap();
+        assert_eq!(cfg.weapon, WeaponKind::Revolver);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--weapon=tactical-rifle"])).unwrap();
+        assert_eq!(cfg.weapon, WeaponKind::TacticalRifle);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--recoil", "none"])).unwrap();
+        assert_eq!(cfg.weapon, WeaponKind::NoRecoil);
+        let err = parse_and_load(&args(&["--scripted-run", "--weapon", "bazooka"])).unwrap_err();
+        assert!(err.0.contains("pulse_smg"), "{}", err.0);
+        assert!(help_text().contains("--weapon <name>"));
+    }
+
+    #[test]
+    fn weapon_skin_flag_parses_and_rejects_unknown() {
+        let cfg = parse_and_load(&args(&["--scripted-run"])).unwrap();
+        assert_eq!(cfg.cosmetics.weapon_skin, WeaponSkin::Stock);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--weapon-skin", "gold"])).unwrap();
+        assert_eq!(cfg.cosmetics.weapon_skin, WeaponSkin::GoldRush);
+        let cfg = parse_and_load(&args(&["--scripted-run", "--skin=neon_pulse"])).unwrap();
+        assert_eq!(cfg.cosmetics.weapon_skin, WeaponSkin::NeonPulse);
+        let err = parse_and_load(&args(&["--scripted-run", "--skin", "rainbow"])).unwrap_err();
+        assert!(err.0.contains("arctic_camo"), "{}", err.0);
+    }
+
+    #[test]
+    fn weapon_pref_round_trips_and_old_prefs_default_to_classic() {
+        let prefs = UserPrefs {
+            weapon: WeaponKind::PulseSmg,
+            ..UserPrefs::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"weapon\":\"pulse_smg\""));
+        let back: UserPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.weapon, WeaponKind::PulseSmg);
+        let old: UserPrefs = serde_json::from_str("{\"dpi\": 800.0}").unwrap();
+        assert_eq!(old.weapon, WeaponKind::Classic);
+    }
+
+    #[test]
     fn monitor_and_background_flags_env_and_scripted_defaults() {
         // Normal interactive launch stays Auto + foreground
         let normal = parse_and_load_with_env(&[], None, None).unwrap();
@@ -2122,7 +2217,7 @@ mod tests {
     #[test]
     fn cli_scenario_flag_and_help_cover_all_18_scenarios() {
         let help = help_text();
-        assert_eq!(ScenarioKind::ALL.len(), 34);
+        assert_eq!(ScenarioKind::ALL.len(), 38);
         for kind in ScenarioKind::ALL {
             let slug = kind.as_str();
             assert!(

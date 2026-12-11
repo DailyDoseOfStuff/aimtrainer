@@ -364,7 +364,8 @@ pub fn build_pill_mesh(stacks: u32, slices: u32) -> (Vec<SphereVertex>, Vec<u16>
 /// Builds a multi-part first-person Desert Eagle (.50 AE) viewmodel mesh in local
 /// right-hand coordinates (`+X` right, `+Y` up, `-Z` forward toward crosshair).
 /// `color_part.w` encodes part type: `0.0` = polymer/frame/hand, `1.0` = blowback slide,
-/// `2.0` = brushed stainless barrel/mag plate, `3.0` = glowing tritium sight dot.
+/// `2.0` = brushed stainless barrel/mag plate, `3.0` = glowing tritium sight dot,
+/// `4.0` = glove/cuff (lit like polymer, never takes a weapon skin).
 pub fn build_deagle_mesh() -> (Vec<WeaponVertex>, Vec<u16>) {
     let mut vertices = Vec::with_capacity(512);
     let mut indices = Vec::with_capacity(768);
@@ -462,8 +463,8 @@ pub fn build_deagle_mesh() -> (Vec<WeaponVertex>, Vec<u16>) {
     let front_sight_body = [0.10, 0.11, 0.13, 2.0];
     let tritium_green = [0.18, 1.0, 0.42, 3.0];
     let tritium_rear = [0.88, 0.94, 1.0, 3.0];
-    let glove_dark = [0.11, 0.115, 0.13, 0.0];
-    let cuff_dark = [0.075, 0.08, 0.092, 0.0];
+    let glove_dark = [0.11, 0.115, 0.13, 4.0];
+    let cuff_dark = [0.075, 0.08, 0.092, 4.0];
 
     // 1. Lower Receiver & Full-Length Heavy Dust Cover (fixed frame)
     push_box(
@@ -1165,6 +1166,7 @@ mod tests {
         let mut has_slide = false;
         let mut has_barrel = false;
         let mut has_sight = false;
+        let mut has_glove = false;
         for v in &verts {
             let n = Vec3::from(v.normal);
             assert!(
@@ -1176,10 +1178,11 @@ mod tests {
                 1 => has_slide = true,
                 2 => has_barrel = true,
                 3 => has_sight = true,
+                4 => has_glove = true,
                 other => panic!("unexpected deagle part_id {other}"),
             }
         }
-        assert!(has_frame && has_slide && has_barrel && has_sight);
+        assert!(has_frame && has_slide && has_barrel && has_sight && has_glove);
 
         let (tris, rem) = idx.as_chunks::<3>();
         assert!(rem.is_empty());
@@ -1202,5 +1205,13 @@ mod tests {
                 "deagle triangle winding does not match outward normal"
             );
         }
+    }
+
+    #[test]
+    fn deagle_parts_keep_glove_separate_from_the_skinnable_frame() {
+        let (verts, _) = build_deagle_mesh();
+        let ids: std::collections::BTreeSet<i32> =
+            verts.iter().map(|v| v.color_part[3] as i32).collect();
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
     }
 }

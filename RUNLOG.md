@@ -105,3 +105,11 @@ Windows play test:
 6. High ground: on glitch peeks only the head clears the ledge.
 7. Scoped duel: right mouse zooms to the scoped FOV.
 8. Brawl: health bars drop; killed bots respawn.
+
+## Fun pack: modes, recoil, skins (Dec 11, cloud, branch feat/fun-pack)
+- Modes (aim_core scenario.rs): Skyglider (Glider motion: cruise, gravity toward hover height, random upward bursts, box bounds), Chaos Track (Chaos motion: random direction flips + dashes, snap rate), Pinpoint Chain (SpawnerKind::Chain: next target a short random step from the last one, r 0.085), Close Orbit (Whirl motion: radius 3.2-5 m around the player, front arc, flips, vertical bob). ALL is now 38; new `ScenarioKind::FUN_PACK`. 5 new tests.
+- Recoil (aim_core weapon.rs): WeaponKind + WeaponProfile + RecoilState (fire-rate cap with carry, spray climb with cap, side drift/jitter, delayed recovery toward the spray start, player input against the kick cancels it). App: click shots gated by fire rate, full-auto while held (max 4 rounds per frame), kick after the shot ray, scenarios with their own auto-fire use `fire_unlimited` for the kick only, tracking scenarios get kick but no shots. `--weapon`/`--recoil`, `weapon` in user prefs and file config, Settings picker (UiState.weapon). Drills untouched.
+- Skins (aim_render): WeaponSkin in ArenaTargetCosmetics (`weapon_skin`, serde default Stock), 4 extra vec4s in WeaponUniforms, weapon.wgsl `apply_skin` (pattern ids 1-6; Stock = id 0 keeps the original path). Glove/cuff moved to part id 4 so skins don't tint the hand; tritium check now `== 3`, metal check `1..=2`. `--weapon-skin`/`--skin`, Settings picker.
+- Checks: all 8 WGSL files validate with naga 30.0.2. Installed Mesa lavapipe (software Vulkan) in the container: GPU tests that don't require DX12/WARP now run here. New `offscreen_every_weapon_skin_renders_and_changes_the_gun` passes; `AIM_SKIN_DUMP_DIR=<dir>` writes a PPM per skin (checked by eye: all 6 skins render as intended). aim_core 128 pass; aim_app 73 pass + the known Windows-only raw-input test; aim_render: all pass except the 13 DX12/WARP-only tests. Workspace clippy: no new warnings.
+- Not checked: hand play on Windows; how the recoil numbers feel at real sens (values are first guesses in weapon.rs `profile()`); the same Deagle model is used for every recoil profile.
+

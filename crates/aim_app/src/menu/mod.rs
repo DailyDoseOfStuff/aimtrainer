@@ -224,6 +224,8 @@ pub struct UiState {
     pub paste_code_buf: String,
     pub drill: drills::DrillUi,
     pub settings_section: settings::SettingsSection,
+    /// Recoil profile picked in Settings; the app applies it after the UI pass.
+    pub weapon: aim_core::weapon::WeaponKind,
 }
 
 impl UiState {
@@ -258,6 +260,7 @@ impl UiState {
             paste_code_buf: String::new(),
             drill: drills::DrillUi::load(None),
             settings_section: settings::SettingsSection::default(),
+            weapon: aim_core::weapon::WeaponKind::Classic,
         }
     }
 
