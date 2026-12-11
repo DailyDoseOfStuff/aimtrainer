@@ -27,7 +27,7 @@ use aim_core::scenario::{
 use aim_core::sens_finder::{FINDER_MODE_CYCLE, SensFinderSession};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
-use aim_core::weapon::{Kick, RecoilState, apply_view_kick};
+use aim_core::weapon::{Kick, RecoilState, WeaponKind, apply_view_kick};
 use aim_render::arena::MAX_TARGET_INSTANCES;
 use aim_render::{
     ArenaTargetCosmetics, CrosshairBuilderConfig, CrosshairStyle, FrameEffects, HitEffectEvent,
@@ -295,7 +295,10 @@ impl AimApp {
             audio_cfg: cfg.audio,
             ui_scale: cfg.ui_scale,
             hud_mode: cfg.hud_mode,
-            recoil: RecoilState::new(cfg.weapon, 0xA11E),
+            recoil: RecoilState::new(
+                scenario_cfg.kind.forced_weapon().unwrap_or(cfg.weapon),
+                0xA11E,
+            ),
             audio,
             raw_input,
             raw_input_scratch: Vec::with_capacity(256),
@@ -722,6 +725,21 @@ impl AimApp {
         }
     }
 
+    /// The recoil profile in play: the scenario's own (recoil practice) or the player's pick.
+    fn effective_weapon(&self) -> WeaponKind {
+        self.scenario_cfg
+            .kind
+            .forced_weapon()
+            .unwrap_or(self.ui_state.weapon)
+    }
+
+    fn sync_weapon(&mut self) {
+        let want = self.effective_weapon();
+        if self.recoil.kind() != want {
+            self.recoil = RecoilState::new(want, 0xA11E);
+        }
+    }
+
     fn apply_kick(&mut self, kick: Kick) {
         apply_view_kick(&mut self.camera, kick.yaw_deg, kick.pitch_deg);
         self.weapon_recoil = self.weapon_recoil.max(kick.visual);
@@ -766,6 +784,7 @@ impl AimApp {
         self.hitmarker = HitmarkerState::default();
         self.weapon_recoil = 0.0;
         self.recoil.reset();
+        self.sync_weapon();
         self.weapon_sway = [0.0, 0.0];
         self.weapon_ads_blend = if self.ads_active { 1.0 } else { 0.0 };
         self.left_mouse_held = false;
@@ -844,7 +863,7 @@ impl AimApp {
             audio: self.audio_cfg,
             ui_scale: self.ui_scale,
             hud_mode: self.hud_mode,
-            weapon: self.recoil.kind(),
+            weapon: self.ui_state.weapon,
         };
         if save_user_prefs(path, &prefs).is_ok() {
             self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
@@ -1945,9 +1964,7 @@ impl AimApp {
             self.audio
                 .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
         }
-        if self.ui_state.weapon != self.recoil.kind() {
-            self.recoil = RecoilState::new(self.ui_state.weapon, 0xA11E);
-        }
+        self.sync_weapon();
         if ui_res.any_pref_changed() {
             self.save_user_prefs_if_configured();
         }
@@ -3161,5 +3178,29 @@ mod tests {
     fn wrap_angle_handles_the_yaw_seam() {
         let d = wrap_angle_rad(0.01 - (std::f64::consts::TAU - 0.01));
         assert!((d - 0.02).abs() < 1e-12);
+    }
+
+    #[test]
+    fn recoil_practice_scenarios_force_their_weapon_but_keep_the_saved_pick() {
+        let cfg = AppConfig {
+            weapon: aim_core::weapon::WeaponKind::Classic,
+            scenario: aim_core::scenario::ScenarioConfig {
+                kind: aim_core::scenario::ScenarioKind::HandCannon,
+                ..aim_core::scenario::ScenarioConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let mut app = AimApp::new(cfg);
+        assert_eq!(app.recoil.kind(), aim_core::weapon::WeaponKind::Revolver);
+        assert_eq!(app.ui_state.weapon, aim_core::weapon::WeaponKind::Classic);
+        app.scenario_cfg.kind = aim_core::scenario::ScenarioKind::Gridshot;
+        app.reset_session(None, true);
+        assert_eq!(app.recoil.kind(), aim_core::weapon::WeaponKind::Classic);
+        app.scenario_cfg.kind = aim_core::scenario::ScenarioKind::SprayControl;
+        app.reset_session(None, true);
+        assert_eq!(
+            app.recoil.kind(),
+            aim_core::weapon::WeaponKind::TacticalRifle
+        );
     }
 }
