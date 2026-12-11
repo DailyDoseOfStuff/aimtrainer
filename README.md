@@ -78,6 +78,13 @@ Or launch with custom options (see `aimtrainer --help` for full flags):
 .\target\release\aimtrainer.exe --game aimlab --sens 0.42 --dpi 800 --scenario motionshot --fov 103
 ```
 
+### Valorant / Overwatch Drills
+- **Settings → Game Profiles (Drills):** edit sens, DPI, FOV (Overwatch 80–103, Valorant fixed 103), zoom, and for Overwatch hero class + projectile speed. cm/360 = 360 / (dpi × sens × yaw) × 2.54 is shown for each. **Save profiles** writes them.
+- **Drills tab:** pick the game, then Start one of its 6 drills. Each shows its purpose, level, best and 10-run average. Move with W/A/S/D, jump with Space (physical keys), shoot with left mouse, ESC pauses. After a round: all metrics, best, average, Retry / Back. The level goes up after 3 runs over target.
+- A drill uses that game's profile sensitivity/FOV only while it runs; your normal trainer sensitivity is restored afterwards and is never overwritten by it.
+- **Files** (next to `user_config.json`, i.e. `%APPDATA%\Calibre\` on Windows): `profiles\valorant.json`, `profiles\overwatch.json`, `drill_history_valorant.json`, `drill_history_overwatch.json`. Valorant and Overwatch history are kept apart.
+- **Headless:** `aimtrainer --drill <slug> --scripted-run --duration 3` plays the drill by autopilot with default profiles and prints metrics JSON to stdout; it writes no profiles or history. Slugs: `angle_hold counter_strafe_click micro_flick jiggle_duel pre_aim_walk multi_tap` (Valorant), `strafe_track vertical_track close_erratic flick_track projectile_lead jump_strafe_duel` (Overwatch).
+
 ### Run Tests (Headless / Background-Safe)
 ```powershell
 # Workspace unit tests (aim_core, aim_render, aim_app)
