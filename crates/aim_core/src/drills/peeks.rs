@@ -534,6 +534,24 @@ mod tests {
     }
 
     #[test]
+    fn first_shot_head_counts_real_peeks_only() {
+        // Regression: baits were in the denominator, so perfect play read 30-50%.
+        for k in [DrillKind::DefenderHold, DrillKind::BaitPunish] {
+            let mut d = Drill::new(k, GameProfile::default_for(Game::Valorant), 1, 7, 30.0);
+            while !d.is_finished() {
+                let a = d.autopilot();
+                d.tick(1.0 / 120.0, &a.input);
+                if a.shoot {
+                    d.shoot(a.input.aim);
+                }
+            }
+            assert!(d.stats.baits > 0, "{} saw baits", k.slug());
+            let m = d.metrics();
+            assert_eq!(m.first_shot_head_pct, Some(100.0), "{}: {m:?}", k.slug());
+        }
+    }
+
+    #[test]
     fn crouch_swing_drops_the_head() {
         let mut d = only_style(DrillKind::DefenderHold, "crouch_swing", 1);
         let standing = d.hitbox.head_y;

@@ -690,6 +690,56 @@ mod tests {
     }
 
     #[test]
+    fn old_saved_profiles_without_new_fields_still_load() {
+        // Files saved before tick_hz / peek / ow / weapon existed.
+        let dir = tmp_dir("old");
+        for g in Game::ALL {
+            let mut v: serde_json::Value = serde_json::from_str(g.default_json()).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            for k in ["tick_hz", "peek", "ow", "weapon", "_note"] {
+                obj.remove(k);
+            }
+            let path = GameProfile::path(&dir, g);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, v.to_string()).unwrap();
+            let (p, w) = GameProfile::load_or_default(&dir, g);
+            assert!(w.is_none(), "{w:?}");
+            assert!(p.peek.is_none() && p.ow.is_none() && p.weapon.is_none());
+            // Drill data falls back to the built-in defaults.
+            assert_eq!(p.peek_params().is_some(), g == Game::Valorant);
+            assert_eq!(p.ow_params().is_some(), g == Game::Overwatch);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_rejects_values_that_would_panic_the_drills() {
+        let bad_v: [fn(&mut GameProfile); 4] = [
+            |p| p.peek.as_mut().unwrap().bait_share = 1.5,
+            |p| p.peek.as_mut().unwrap().styles[0].exposure = [0.5, 0.2],
+            |p| p.peek.as_mut().unwrap().styles[0].weight = -1.0,
+            |p| p.peek.as_mut().unwrap().styles.clear(),
+        ];
+        for f in bad_v {
+            let mut p = GameProfile::default_for(Game::Valorant);
+            f(&mut p);
+            assert!(p.validate().is_err(), "{:?}", p.peek);
+        }
+        let bad_o: [fn(&mut GameProfile); 5] = [
+            |p| p.weapon = Some("nope".into()),
+            |p| p.ow.as_mut().unwrap().brawl_bots = [0, 3],
+            |p| p.ow.as_mut().unwrap().bot_hp = [300.0, 200.0],
+            |p| p.ow.as_mut().unwrap().archetypes[0].crouch_share = 2.0,
+            |p| p.ow.as_mut().unwrap().weapons[0].rate = 0.0,
+        ];
+        for f in bad_o {
+            let mut p = GameProfile::default_for(Game::Overwatch);
+            f(&mut p);
+            assert!(p.validate().is_err());
+        }
+    }
+
+    #[test]
     fn sensitivity_mapping() {
         let v = GameProfile::default_for(Game::Valorant).to_sensitivity_config();
         assert_eq!(v.game, GameId::Valorant);

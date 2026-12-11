@@ -744,7 +744,11 @@ impl Drill {
         let tracking = self.kind.style() == Style::Track;
         let peeking = self.kind.is_ow_peek();
         let elapsed = self.elapsed;
+        // With several bots (brawl) only the one under the crosshair is being tracked.
+        let single = self.bots.len() == 1;
+        let mut hid = false;
         for i in 0..self.bots.len() {
+            let tracked = single || on == Some(i);
             let vis = self.visible(&self.bots[i]);
             let center = self.track_point(&self.bots[i]);
             let head = self.head(&self.bots[i]);
@@ -768,6 +772,7 @@ impl Drill {
                 None => o.ang_rate,
             };
             if tracking
+                && tracked
                 && vis
                 && input.fire
                 && elapsed - o.rev_at > REVERSAL_SETTLE
@@ -778,7 +783,7 @@ impl Drill {
                 self.stats.smooth_t += dt;
             }
             if let Some(t0) = o.rev {
-                if elapsed - t0 > REVERSAL_WINDOW || !vis {
+                if elapsed - t0 > REVERSAL_WINDOW || !vis || !tracked {
                     o.rev = None;
                 } else if let Some(ar) = aim_rate {
                     // Yaw direction the target moves in after the reversal.
@@ -813,6 +818,7 @@ impl Drill {
                 o.exp_t = None;
                 self.stats.exposures_hit += u32::from(o.exp_hit);
                 o.exp_hit = false;
+                hid = true;
             }
             if vis
                 && on == Some(i)
@@ -825,6 +831,16 @@ impl Drill {
                 self.stats.vert_err += (hp - ap).abs().to_degrees() * dt;
                 self.stats.vis_time += dt;
             }
+        }
+        // The bot lives on behind cover: an exposure nobody shot at must not start the
+        // next reaction time.
+        if hid
+            && !self
+                .bots
+                .iter()
+                .any(|b| b.ow.as_ref().is_some_and(|o| o.exposed))
+        {
+            self.react_from = None;
         }
         if let Some(st) = &mut self.ow {
             st.prev_aim = Some(aim);
@@ -1268,6 +1284,59 @@ mod tests {
             m.shots
         );
         assert_eq!(m.weapon.as_deref(), Some("Auto rifle"));
+    }
+
+    #[test]
+    fn brawl_tracking_metrics_follow_only_the_tracked_bot() {
+        // Regression: with 3-4 bots, every visible bot added tracking time and smoothness,
+        // so perfect play read ~30-40% time on target and ~30 deg/s smoothness.
+        for lvl in [1, MAX_LEVEL] {
+            let m = run(DrillKind::TargetSwitch, lvl, 7);
+            assert!(m.time_on_target_pct.unwrap() > 90.0, "{m:?}");
+            assert!(m.smoothness_deg_s.unwrap() < 15.0, "{m:?}");
+            assert!(m.reversal_ms.unwrap() < 40.0, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn ow_peek_drills_report_no_overshoot() {
+        // Regression: a bot crouching or moving past a held crosshair read as overshoot
+        // (23-44% for perfect play).
+        for k in [
+            DrillKind::CoverDance,
+            DrillKind::HighGround,
+            DrillKind::ScopedDuel,
+        ] {
+            let m = run(k, 1, 7);
+            assert_eq!(m.overshoot_pct, None, "{}", k.slug());
+            assert!(m.exposure_hit_pct.is_some(), "{}", k.slug());
+        }
+    }
+
+    #[test]
+    fn unshot_exposure_does_not_start_the_next_reaction() {
+        // Regression: the bot hides and comes back, so a reaction clock left running from
+        // an exposure nobody shot at read as ~2 s (mean 428 ms for the autopilot).
+        let mut d = drill(DrillKind::ScopedDuel, MAX_LEVEL, 7);
+        while !d.is_finished() {
+            let a = d.autopilot();
+            d.tick(1.0 / 120.0, &a.input);
+            if a.shoot {
+                d.shoot(a.input.aim);
+            }
+        }
+        let worst = d.stats.reaction.iter().copied().fold(0.0, f64::max);
+        assert!(!d.stats.reaction.is_empty() && worst < 0.5, "{worst}");
+    }
+
+    #[test]
+    fn unknown_weapon_in_an_old_profile_falls_back_to_the_drill_default() {
+        // Saved before `ow` existed: no ow block, a weapon name it can't resolve.
+        let mut p = GameProfile::default_for(Game::Overwatch);
+        p.ow = None;
+        p.weapon = Some("gone".into());
+        let d = Drill::new(DrillKind::ScopedDuel, p, 1, 1, 10.0);
+        assert!(d.scope_fov().is_some(), "scoped duel default weapon");
     }
 
     #[test]

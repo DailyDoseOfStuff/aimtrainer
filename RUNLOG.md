@@ -113,3 +113,28 @@ Windows play test:
 - Checks: all 8 WGSL files validate with naga 30.0.2. Installed Mesa lavapipe (software Vulkan) in the container: GPU tests that don't require DX12/WARP now run here. New `offscreen_every_weapon_skin_renders_and_changes_the_gun` passes; `AIM_SKIN_DUMP_DIR=<dir>` writes a PPM per skin (checked by eye: all 6 skins render as intended). aim_core 128 pass; aim_app 73 pass + the known Windows-only raw-input test; aim_render: all pass except the 13 DX12/WARP-only tests. Workspace clippy: no new warnings.
 - Not checked: hand play on Windows; how the recoil numbers feel at real sens (values are first guesses in weapon.rs `profile()`); the same Deagle model is used for every recoil profile.
 
+
+## Round 3d: independent verification (Dec 11, cloud)
+
+Reviewer who did not write the code. Checked every drill in `drills/` (mod.rs, peeks.rs, overwatch.rs) against both plans, profile.rs + profiles/*.json (validation, serde defaults, weapon choice), the drill wiring in app.rs (start/end drill, shoot, HUD, results, ADS scope FOV) and menu/drills.rs, and read the fun-pack files without editing them. Ran every drill with the autopilot at L1 and L10 and read all result rows for numbers perfect play can't reach.
+
+Bugs fixed (each with a regression test that fails on the old code):
+1. `drills/mod.rs:1510` + `overwatch.rs:748-786`, brawl (target_switch): every visible bot added tracking time, smoothness and reversal samples, so perfect play read 29-40% time on target, ~30 deg/s smoothness, 35-57 ms reversal. Fix: tracking time counts once per tick; smoothness/reversal only for the bot under the crosshair when more than one is alive. Now 99.4%, ~5-7 deg/s, ~16 ms. Test `brawl_tracking_metrics_follow_only_the_tracked_bot`.
+2. `drills/mod.rs:1116,1711`, defender_hold / bait_punish: first-shot head % counted baits in the denominator (and bait kills in the numerator), so perfect play read 30% / 50%. Fix: per real peek only. Test `first_shot_head_counts_real_peeks_only`.
+3. `drills/mod.rs:1825`, cover_dance / high_ground / scoped_duel: overshoot % read 23-44% for perfect play because a bot crouching or strafing past a held crosshair counted as the player's overshoot (not a plan metric for these modes). Fix: not reported for Overwatch peek drills. Test `ow_peek_drills_report_no_overshoot`.
+4. `overwatch.rs:821` (+ end of `observe_ow`), OW peek drills: bots live on behind cover, so an exposure nobody shot at left the reaction clock running into the next one (single reactions up to ~2 s, scoped_duel L10 mean 428 ms for the autopilot). Fix: clear the pending reaction when the last exposed bot hides. Test `unshot_exposure_does_not_start_the_next_reaction`.
+5. `drills/mod.rs:1321`, jiggle_duel: same stale clock (the jiggle bot never despawns); a peek left alone made the next reaction read 3.2 s. Fix: a jiggle back behind cover ends the engagement (reaction + overshoot restart). Test `jiggle_reaction_restarts_each_peek`.
+6. `menu/drills.rs:493`, drill HUD said "Space jump" in Valorant drills, where jump does nothing. Fix: per-game key line. Test `hud_key_hint_offers_jump_only_where_it_works`.
+
+Tests added where coverage was thin: old saved profiles without tick_hz/peek/ow/weapon load with no warning and fall back to built-in drill data (`old_saved_profiles_without_new_fields_still_load`); validation rejects values that would panic the drills (bait_share > 1, reversed ranges, negative weights, empty styles, unknown weapon, brawl_bots 0, bad bot_hp, crouch_share > 1, zero fire rate); unknown weapon in an old profile falls back to the drill default; every drill fresh and unplayed reports finite metrics. 11 new tests in total.
+
+Results: `cargo test -p aim_core` 150 pass (was 141). `cargo test -p aim_app -- --skip raw_input_manager_disabled` 76 pass (was 75). `cargo test -p aim_render` 12 pass, 18 fail, all AdapterNotFound (no GPU or lavapipe in this container; nothing installed). `cargo clippy -p aim_core --all-targets -- -D warnings` clean. Workspace clippy: the same 15 pre-existing Windows-only errors (app.rs:2082, monitor.rs x12, raw_input.rs 124/133, aim_render memory.rs:64), none new. cargo fmt clean.
+
+Open findings, not fixed:
+- Design gap: saving a profile writes the full `peek` / `ow` blocks, so later changes to the built-in placeholder data never reach a user who has saved once. Needs a decision on layering user edits over defaults.
+- `GameProfile::validate` checks `weapon` only against `self.ow`; an old file without `ow` accepts any name. Harmless (drill default is used and the picker shows "Drill default").
+- `set_weapon` saves both profiles, so unsaved edits in Settings > Game profiles get saved too when the weapon is picked.
+- Brawl yaw spread assumes at most 4 bots; `brawl_bots` above 4 in the data is not rejected.
+- OW peek bots keep `visible_since` across exposures, so the autopilot (scripted runs only) skips its 0.2 s reaction on later exposures.
+- Fun pack (not edited, another session owns it): `weapon.rs` keeps adding outstanding pitch when `apply_view_kick` clamps at the pitch limit, so recovery can pull the view below the spray start near straight up (edge case, not seen in play). `scenario.rs:4757` re-rolls the Glider cruise speed every tick rather than per leg (speed noise; may be intended). An unknown `weapon` value in user prefs fails the whole prefs parse (serde enum), resetting all prefs to defaults; the same holds for the other enum fields. No crash or panic found in the new scenarios, recoil or skin code.
+- Not checked: hand play on Windows; GPU tests.

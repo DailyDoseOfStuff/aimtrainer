@@ -489,6 +489,14 @@ fn weapon_hud(h: &DrillHud) -> String {
     }
 }
 
+/// HUD key line; jump only exists in Overwatch drills.
+fn hud_key_hint(game: Game) -> &'static str {
+    match game {
+        Game::Overwatch => "W/A/S/D move · Space jump · ESC pause",
+        Game::Valorant => "W/A/S/D move · ESC pause",
+    }
+}
+
 pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>, minimal: bool) {
     egui::Area::new(egui::Id::unique("drill_hud"))
         .interactable(false)
@@ -527,7 +535,7 @@ pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>,
                         return; // HUD mode Minimal: one line, no key hints
                     }
                     ui.label(
-                        egui::RichText::new("W/A/S/D move · Space jump · ESC pause")
+                        egui::RichText::new(hud_key_hint(h.kind.game()))
                             .size(12.0)
                             .color(theme::ON_SURFACE_VARIANT),
                     );
@@ -627,6 +635,12 @@ mod tests {
             charge: Some(0.5),
         };
         assert!(weapon_hud(&h).contains("Charge rail 50%"));
+    }
+
+    #[test]
+    fn hud_key_hint_offers_jump_only_where_it_works() {
+        assert!(hud_key_hint(Game::Overwatch).contains("Space jump"));
+        assert!(!hud_key_hint(Game::Valorant).contains("jump"));
     }
 
     #[test]

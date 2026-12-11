@@ -1112,7 +1112,9 @@ impl Drill {
             self.stats.overshoot_engagements += 1;
             self.stats.overshoots += u32::from(b.overshot);
         }
-        if b.visible_since.is_some() && self.kind.is_peek() {
+        // First-shot head % is per real peek: a bait should not be shot at all.
+        let bait = b.peek.as_ref().is_some_and(|r| r.bait);
+        if b.visible_since.is_some() && self.kind.is_peek() && !bait {
             self.stats.peeks += 1;
         }
         if let Some(run) = &mut b.peek {
@@ -1274,6 +1276,7 @@ impl Drill {
         let m = self.profile.movement;
         let knob = self.kind.knob_value(self.level);
         let mut gone = Vec::new();
+        let mut hid = Vec::new();
         for i in 0..self.bots.len() {
             let rng = &mut self.rng;
             let b = &mut self.bots[i];
@@ -1315,6 +1318,7 @@ impl Drill {
                             if x >= JIGGLE_HIDE_X {
                                 b.phase = 0;
                                 b.timer = rng.random_range(0.15..0.6);
+                                hid.push(i);
                                 DVec2::ZERO
                             } else {
                                 DVec2::X
@@ -1362,6 +1366,12 @@ impl Drill {
                 _ => (DVec2::ZERO, false),
             };
             b.mover.step(dt, wish, jump, &params);
+        }
+        // A jiggle back behind cover ends that engagement: the next peek starts a fresh
+        // reaction and overshoot, not one left running while it hid.
+        for i in hid {
+            self.end_engagement(i);
+            self.react_from = None;
         }
         for i in gone.into_iter().rev() {
             let gap = self.rng.random_range(0.4..1.2);
@@ -1496,6 +1506,8 @@ impl Drill {
         if self.kind.is_placement() {
             self.grade_placement(dt, input);
         }
+        // Tracking time counts once per tick, however many bots are in view (brawl).
+        let mut tracked = false;
         for i in 0..self.bots.len() {
             let vis = self.visible(&self.bots[i]);
             let head = self.head(&self.bots[i]);
@@ -1531,7 +1543,9 @@ impl Drill {
             }
             let tracking = style == Style::Track || (style == Style::FlickTrack && b.phase == 1);
             if tracking {
-                self.stats.track_time += dt;
+                if !std::mem::replace(&mut tracked, true) {
+                    self.stats.track_time += dt;
+                }
                 if self.kind == DrillKind::AerialTrack {
                     let pitch = |y: f64| look_angles(b.shown + DVec3::Y * y - eye).1;
                     let (lo, hi) = (pitch(0.0), pitch(head_y + head_r));
@@ -1693,10 +1707,8 @@ impl Drill {
                 if bait && k == DrillKind::BaitPunish {
                     return Some(zone); // a hit bait is a false positive, not a kill
                 }
-                if first && head {
-                    self.stats.first_heads += 1;
-                }
                 if !bait {
+                    self.stats.first_heads += u32::from(first && head);
                     self.stats.real_kills += 1;
                 }
                 self.stats.points += pts;
@@ -1806,8 +1818,11 @@ impl Drill {
                 None
             },
             time_on_target_pct: if tracks { tot } else { None },
+            // Not for Overwatch peeks: a bot crouching or strafing past a held crosshair
+            // would read as the player's overshoot.
             overshoot_pct: if matches!(style, Style::Click | Style::FlickTrack)
                 && self.kind != DrillKind::MultiTap
+                && !ow_peek
             {
                 pct(f64::from(s.overshoots), f64::from(s.overshoot_engagements))
             } else {
@@ -2060,6 +2075,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fresh_and_unplayed_drills_report_finite_metrics() {
+        // No time, shots or tracking yet: every metric is None/0, never NaN or inf.
+        for kind in DrillKind::ALL {
+            let mut d = Drill::new(kind, profile(kind), 1, 1, 5.0);
+            for m in [d.metrics(), {
+                let idle = input(Ray::new(d.eye(), DVec3::Y), false);
+                while !d.is_finished() {
+                    d.tick(1.0 / 60.0, &idle);
+                }
+                d.metrics()
+            }] {
+                assert!(m.score.is_finite(), "{}: {m:?}", kind.slug());
+                for (_, v) in m.rows() {
+                    assert!(!v.contains("NaN") && !v.contains("inf"), "{}", kind.slug());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jiggle_reaction_restarts_each_peek() {
+        // Regression: the jiggle bot never despawns, so a peek nobody shot at left the
+        // reaction clock running through the hide and into the next peek.
+        let k = DrillKind::JiggleDuel;
+        let mut d = Drill::new(k, profile(k), 1, 3, 60.0);
+        let mut peeks = 0;
+        let mut was_vis = false;
+        while !d.is_finished() && d.stats.shots == 0 {
+            let a = d.autopilot();
+            d.tick(1.0 / 120.0, &input(a.input.aim, false));
+            let vis = d.bots.first().is_some_and(|b| d.visible(b));
+            peeks += usize::from(vis && !was_vis);
+            was_vis = vis;
+            // Let two peeks go by, then shoot on the third.
+            if peeks >= 3 && a.shoot {
+                d.shoot(a.input.aim);
+            }
+        }
+        let r = d.stats.reaction.first().copied().expect("shot fired");
+        assert!(r < 0.5, "reaction {r}");
     }
 
     #[test]
