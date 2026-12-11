@@ -135,6 +135,8 @@ pub enum ScenarioKind {
     ChaosTrack,
     PinpointChain,
     CloseOrbit,
+    SprayControl,
+    HandCannon,
 }
 
 impl ScenarioKind {
@@ -162,7 +164,7 @@ impl ScenarioKind {
         Self::Blinkshot,
     ];
 
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -201,7 +203,12 @@ impl ScenarioKind {
         Self::ChaosTrack,
         Self::PinpointChain,
         Self::CloseOrbit,
+        Self::SprayControl,
+        Self::HandCannon,
     ];
+
+    /// Recoil practice: each one plays with a fixed recoil profile.
+    pub const RECOIL_PACK: [Self; 2] = [Self::SprayControl, Self::HandCannon];
 
     /// Fun pack scenarios added Dec 2026 (our own designs, generic names).
     pub const FUN_PACK: [Self; 4] = [
@@ -251,6 +258,8 @@ impl ScenarioKind {
             Self::ChaosTrack => "chaos_track",
             Self::PinpointChain => "pinpoint_chain",
             Self::CloseOrbit => "close_orbit",
+            Self::SprayControl => "spray_control",
+            Self::HandCannon => "hand_cannon",
         }
     }
 
@@ -274,7 +283,9 @@ impl ScenarioKind {
             | Self::ReflexFlick
             | Self::Decisionshot
             | Self::Audiospatial
-            | Self::PinpointChain => ScenarioCategory::Flick,
+            | Self::PinpointChain
+            | Self::SprayControl
+            | Self::HandCannon => ScenarioCategory::Flick,
             Self::Tracking
             | Self::Controlstrafes
             | Self::SmoothPill
@@ -337,6 +348,8 @@ impl ScenarioKind {
             Self::ChaosTrack => "Chaos Track",
             Self::PinpointChain => "Pinpoint Chain",
             Self::CloseOrbit => "Close Orbit",
+            Self::SprayControl => "Spray Control",
+            Self::HandCannon => "Hand Cannon",
         }
     }
 
@@ -382,6 +395,10 @@ impl ScenarioKind {
             Self::ChaosTrack => "Erratic tracking: snap direction changes and surprise dashes",
             Self::PinpointChain => "Tiny targets that each spawn a hair away from the last",
             Self::CloseOrbit => "Close-range orbiter that speeds up, reverses and bobs",
+            Self::SprayControl => {
+                "Hold fire on a drifting target with the tactical rifle and pull down"
+            }
+            Self::HandCannon => "Heavy revolver: one big kick per shot, re-center and fire",
         }
     }
 
@@ -540,6 +557,14 @@ impl ScenarioKind {
                 "High angular-speed close-range tracking with reversals and height changes",
                 "Match its turn speed",
             ),
+            Self::SprayControl => (
+                "Recoil control: steady downward pull against a full-auto climb",
+                "Keep the whole spray on the target",
+            ),
+            Self::HandCannon => (
+                "Recovering the crosshair after a heavy kick before the next shot",
+                "Reset, then fire",
+            ),
         }
     }
 
@@ -568,6 +593,18 @@ impl ScenarioKind {
                 arena_bounds_max: [10.0, 7.0, 6.0],
                 nominal_distance_m: 4.0,
                 depth_range_m: [-6.0, -2.0],
+            },
+            Self::SprayControl => ArenaDepthConfig {
+                arena_bounds_min: [-9.0, 0.0, -15.0],
+                arena_bounds_max: [9.0, 8.0, 6.0],
+                nominal_distance_m: 12.0,
+                depth_range_m: [-12.0, -12.0],
+            },
+            Self::HandCannon => ArenaDepthConfig {
+                arena_bounds_min: [-9.0, 0.0, -15.0],
+                arena_bounds_max: [9.0, 8.0, 6.0],
+                nominal_distance_m: 12.0,
+                depth_range_m: [-12.0, -12.0],
             },
             Self::Gridshot | Self::Flick | Self::Decisionshot => ArenaDepthConfig {
                 arena_bounds_min: [-8.0, 0.0, -13.0],
@@ -694,6 +731,15 @@ impl ScenarioKind {
         }
     }
 
+    /// Recoil profile this scenario always plays with, whatever the player picked.
+    pub fn forced_weapon(self) -> Option<crate::weapon::WeaponKind> {
+        match self {
+            Self::SprayControl => Some(crate::weapon::WeaponKind::TacticalRifle),
+            Self::HandCannon => Some(crate::weapon::WeaponKind::Revolver),
+            _ => None,
+        }
+    }
+
     pub fn is_tracking(self) -> bool {
         matches!(
             self,
@@ -773,6 +819,59 @@ impl ScenarioKind {
                 score_hit: 1000,
                 score_kill: 0,
                 score_miss: 200,
+                headshot_multiplier: 1.0,
+            },
+            Self::SprayControl => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-3.0, 1.2, -12.0),
+                    max: DVec3::new(3.0, 2.4, -12.0),
+                    min_separation: 0.0,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [0.3, 0.9],
+                    interval_range: [0.8, 1.8],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-3.5, 1.2, -12.0),
+                    bounds_max: DVec3::new(3.5, 2.4, -12.0),
+                },
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.40,
+                max_hp: 14,
+                score_hit: 10,
+                score_kill: 150,
+                score_miss: 15,
+                headshot_multiplier: 1.0,
+            },
+            Self::HandCannon => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-4.0, 0.8, -12.0),
+                    max: DVec3::new(4.0, 3.2, -12.0),
+                    min_separation: 1.4,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 3,
+                target_radius: 0.24,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 30,
                 headshot_multiplier: 1.0,
             },
             Self::PinpointChain => ScenarioRules {
@@ -1863,6 +1962,8 @@ impl FromStr for ScenarioKind {
                 Ok(Self::PinpointChain)
             }
             "close_orbit" | "close-orbit" | "closeorbit" | "orbit" => Ok(Self::CloseOrbit),
+            "spray_control" | "spray-control" | "spraycontrol" | "spray" => Ok(Self::SprayControl),
+            "hand_cannon" | "hand-cannon" | "handcannon" | "cannon" => Ok(Self::HandCannon),
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -5587,6 +5688,48 @@ mod tests {
     }
 
     #[test]
+    fn recoil_pack_forces_its_weapon_and_spray_target_soaks_a_burst() {
+        use crate::weapon::WeaponKind;
+        for kind in ScenarioKind::RECOIL_PACK {
+            assert!(ScenarioKind::ALL.contains(&kind));
+            assert_eq!(kind.as_str().parse::<ScenarioKind>().unwrap(), kind);
+            assert!(!kind.is_tracking());
+            assert!(kind.forced_weapon().is_some());
+        }
+        assert_eq!(
+            ScenarioKind::SprayControl.forced_weapon(),
+            Some(WeaponKind::TacticalRifle)
+        );
+        assert_eq!(
+            ScenarioKind::HandCannon.forced_weapon(),
+            Some(WeaponKind::Revolver)
+        );
+        assert_eq!(ScenarioKind::Gridshot.forced_weapon(), None);
+
+        // Spray Control's target takes a whole burst (max_hp hits) to go down.
+        let hp = ScenarioKind::SprayControl.rules().max_hp as u64;
+        let origin = DVec3::new(0.0, 1.6, 0.0);
+        let mut eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::SprayControl,
+            duration_secs: 60.0,
+            seed: 5,
+        });
+        eng.tick(1.0 / 240.0);
+        let mut now = 1_000_000;
+        for i in 0..hp {
+            let ray = ray_at_target(origin, &eng.targets()[0]);
+            now += 100_000_000;
+            assert!(matches!(
+                eng.handle_shot(&ray, now),
+                ShotOutcome::Hit { .. }
+            ));
+            let expect = if i + 1 < hp { 0 } else { 1 };
+            assert_eq!(eng.stats().kill_total, expect, "after {} hits", i + 1);
+            eng.tick(1.0 / 240.0);
+        }
+    }
+
+    #[test]
     fn skyglider_stays_in_box_floats_and_bursts_upward() {
         let MotionProfile::Glider {
             bounds_min,
@@ -6329,7 +6472,7 @@ mod tests {
     #[test]
     fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
         assert_eq!(ScenarioKind::PARITY_18.len(), 18);
-        assert_eq!(ScenarioKind::ALL.len(), 38);
+        assert_eq!(ScenarioKind::ALL.len(), 40);
 
         struct ParityRow {
             kind: ScenarioKind,
@@ -7299,8 +7442,8 @@ mod tests {
     }
 
     #[test]
-    fn arena_depth_bounds_valid_for_all_38_scenarios() {
-        assert_eq!(ScenarioKind::ALL.len(), 38);
+    fn arena_depth_bounds_valid_for_all_40_scenarios() {
+        assert_eq!(ScenarioKind::ALL.len(), 40);
         for kind in ScenarioKind::ALL {
             let depth = kind.arena_depth();
             for axis in 0..3 {
