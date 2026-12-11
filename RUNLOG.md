@@ -22,3 +22,10 @@
 - Built (missing from plan): vertical error deg (Vertical tracking), lead error deg (Projectile lead), moving accuracy % (Jump-strafe duel, shots at > 1 m/s or airborne). New optional fields on DrillMetrics with serde defaults, so old history files still load; results panel shows them via `rows()`. Test `plan_metrics_for_vertical_lead_and_moving_duel`.
 - Not done: "hover arcs" in Vertical tracking (only gravity jumps); visual/hand play on Windows.
 - Noted, not changed: editing sens in Settings while a drill is paused edits the drill's temp sens and is discarded when the drill ends; level-up counts 3 runs over target cumulatively (a miss doesn't reset it); CloseErratic dash speed 14 m/s and 0.18 s are scenario constants, not profile values.
+
+## Round 2: user's sens defaults + menu review (Dec 11)
+- Profile defaults set to the user's real settings: Valorant 800 DPI / 0.289 (56.50 cm/360), Overwatch 1000 DPI / 4.1 (33.79 cm/360). FOV defaults unchanged. `cm_per_360_values` test updated to check both. Note: a profile already saved in %APPDATA% overrides these defaults.
+- Menu/select review (code only, no screen here): nav tabs, Drills page, game selector, profile cards in Settings, drill HUD, results modal. Patterns match the rest of the UI (same pill buttons, `selectable_value`, right-aligned card headers as hub.rs). Ids are static `Id::unique` hashes, not per-frame. Results Back/Retry and pause paths end or restart the drill correctly.
+- Fix: drill HUD ignored HUD mode; Minimal now drops the key-hint line.
+- Can't judge without seeing it: spacing, clipping or wrapping on his screen sizes; which menus/selects he finds broken. Needs his specifics or screenshots.
+- Checks: aim_core tests pass; aim_app 62 pass (raw-input test skipped, Windows-only); workspace clippy same 15 pre-existing Windows-only errors.

@@ -1,7 +1,7 @@
 {
   "game": "valorant",
   "_note": "Our own placeholder numbers (no game data). Movement, hitbox, moving_penalty and recoil values are PLACEHOLDERS: replace with your own measurements.",
-  "sens": 0.35,
+  "sens": 0.289,
   "dpi": 800.0,
   "fov_h": 103.0,
   "zoom": 1.0,

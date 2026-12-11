@@ -273,7 +273,7 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
     });
 }
 
-pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>) {
+pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>, minimal: bool) {
     egui::Area::new(egui::Id::unique("drill_hud"))
         .interactable(false)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, theme::SP_M))
@@ -307,6 +307,9 @@ pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>)
                             .color(theme::ON_SURFACE)
                             .strong(),
                     );
+                    if minimal {
+                        return; // HUD mode Minimal: one line, no key hints
+                    }
                     ui.label(
                         egui::RichText::new("W/A/S/D move · Space jump · ESC pause")
                             .size(12.0)

@@ -1,8 +1,8 @@
 {
   "game": "overwatch",
   "_note": "Our own placeholder numbers (no game data). Base speed 5.5 m/s from spec; jump, air control, hitboxes and projectile speed are PLACEHOLDERS: replace with your own measurements.",
-  "sens": 5.0,
-  "dpi": 800.0,
+  "sens": 4.1,
+  "dpi": 1000.0,
   "fov_h": 103.0,
   "zoom": 30.0,
   "zoom_fov_deg": 51.0,

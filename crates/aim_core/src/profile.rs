@@ -323,14 +323,18 @@ mod tests {
 
     #[test]
     fn cm_per_360_values() {
-        let v = GameProfile::default_for(Game::Valorant); // 800 dpi, 0.35
-        let expect = 360.0 / (800.0 * 0.35 * 0.07) * 2.54;
+        // Defaults are the user's real settings: VAL 800 dpi 0.289, OW 1000 dpi 4.1.
+        let v = GameProfile::default_for(Game::Valorant);
+        assert_eq!((v.dpi, v.sens), (800.0, 0.289));
+        let expect = 360.0 / (800.0 * 0.289 * 0.07) * 2.54;
         assert!((v.cm_per_360() - expect).abs() < 1e-9);
-        assert!((v.cm_per_360() - 46.653).abs() < 0.01);
+        assert!((v.cm_per_360() - 56.50).abs() < 0.01);
         assert!((v.cm_per_360() - v.to_sensitivity_config().cm_per_360()).abs() < 1e-6);
-        let o = GameProfile::default_for(Game::Overwatch); // 800 dpi, 5.0
-        assert!((o.cm_per_360() - 360.0 / (800.0 * 5.0 * 0.0066) * 2.54).abs() < 1e-9);
-        assert!((o.cm_per_360() - 34.636).abs() < 0.01);
+        let o = GameProfile::default_for(Game::Overwatch);
+        assert_eq!((o.dpi, o.sens), (1000.0, 4.1));
+        assert!((o.cm_per_360() - 360.0 / (1000.0 * 4.1 * 0.0066) * 2.54).abs() < 1e-9);
+        assert!((o.cm_per_360() - 33.79).abs() < 0.01);
+        assert!((o.cm_per_360() - o.to_sensitivity_config().cm_per_360()).abs() < 1e-6);
     }
 
     #[test]

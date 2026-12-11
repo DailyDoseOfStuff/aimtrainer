@@ -9,7 +9,7 @@ pub fn draw_active_hud(
     bp: Breakpoint,
 ) {
     if let Some(h) = &d.ui_state.drill.hud {
-        super::drills::draw_drill_hud(ctx, h, countdown);
+        super::drills::draw_drill_hud(ctx, h, countdown, *d.hud_mode == HudMode::Minimal);
         return;
     }
     let stats = d.stats;
