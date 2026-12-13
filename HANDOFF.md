@@ -29,6 +29,7 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 | Task | Status | Notes / Choices |
 |---|---|---|
 | T1 | done | Custom `Deserialize` for `UserPrefs` via `RawUserPrefs` (`Option<serde_json::Value>` per field) falling back per-field to `UserPrefs::default()` instead of `T::default()` so scalar defaults (`dpi`, `fov_deg`, `duration_secs`, `game`, etc.) stay valid. |
+| T2 | done | Exposed `pub fn write_atomic` in `aim_core::profile` (guarding empty parent path), reused it in `save_user_prefs`, backed up corrupt `user_config.json` to `.bak` while setting `prefs_load_warning` / `prefs_save_blocked` so autosave never wipes a corrupt file, and debounced prefs writes in `AimApp::process_pref_save` until drag release (`!ctx.dragged_id().is_some() && !any_down()`). |
 
 ---
 

@@ -223,6 +223,8 @@ struct AimApp {
     /// User state saved when a drill starts, restored when it ends.
     drill_saved: Option<DrillSaved>,
     drill_keys: DrillKeys,
+    prefs_save_blocked: bool,
+    pending_prefs_save: bool,
 }
 
 /// User sensitivity/camera/ADS/world saved while a drill (with its own profile) runs.
@@ -277,6 +279,11 @@ impl AimApp {
                 .map(Path::to_path_buf),
         );
         ui_state.countdown_secs = cfg.countdown_secs;
+        let prefs_save_blocked = cfg.prefs_load_warning.is_some();
+        if let Some(warn) = &cfg.prefs_load_warning {
+            log::warn!("{warn}");
+            ui_state.export_status = Some(warn.clone());
+        }
         let last_ui_interactive = ui_state.is_ui_interactive(is_scripted);
 
         let mut app = Self {
@@ -305,6 +312,8 @@ impl AimApp {
             frame_pacer,
             ui_state,
             last_ui_interactive,
+            prefs_save_blocked,
+            pending_prefs_save: false,
             cfg,
             window: None,
             renderer: None,
@@ -835,7 +844,7 @@ impl AimApp {
     }
 
     fn save_user_prefs_if_configured(&mut self) {
-        if self.is_scripted {
+        if self.is_scripted || self.prefs_save_blocked {
             return;
         }
         let Some(path) = self.cfg.user_prefs_path.as_deref() else {
@@ -867,6 +876,16 @@ impl AimApp {
         };
         if save_user_prefs(path, &prefs).is_ok() {
             self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    fn process_pref_save(&mut self, pref_changed: bool, dragging: bool) {
+        if pref_changed {
+            self.pending_prefs_save = true;
+        }
+        if self.pending_prefs_save && !dragging {
+            self.pending_prefs_save = false;
+            self.save_user_prefs_if_configured();
         }
     }
 
@@ -1918,6 +1937,7 @@ impl AimApp {
             .unwrap_or("immediate");
 
         let mut ui_res = crate::menu::UiFrameResult::default();
+        let mut ui_dragging = false;
         let ui_state = &mut self.ui_state;
         let sens_cfg = &mut self.sens_cfg;
         let r6_mult = &mut self.r6_multiplier;
@@ -1957,6 +1977,7 @@ impl AimApp {
                     left_mouse_held,
                 };
                 ui_res = draw_ui(ctx, &mut draw_ctx);
+                ui_dragging = ctx.dragged_id().is_some() || ctx.input(|i| i.pointer.any_down());
             })
         };
 
@@ -1981,9 +2002,7 @@ impl AimApp {
                 .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
         }
         self.sync_weapon();
-        if ui_res.any_pref_changed() {
-            self.save_user_prefs_if_configured();
-        }
+        self.process_pref_save(ui_res.any_pref_changed(), ui_dragging);
         if let Some(action) = ui_res.action {
             self.handle_ui_action(action, event_loop);
             if self.exited {
@@ -3276,5 +3295,74 @@ mod tests {
             app.recoil.kind(),
             aim_core::weapon::WeaponKind::TacticalRifle
         );
+    }
+
+    #[test]
+    fn corrupt_prefs_load_blocks_autosave_from_wiping_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let corrupt = "{corrupt json without closing brace";
+        fs::write(&path, corrupt).unwrap();
+
+        let mut cfg = crate::config::parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            |_| unreachable!(),
+            Some(path.clone()),
+        )
+        .unwrap();
+        cfg.background_test = true;
+        let mut app = AimApp::new(cfg);
+        app.save_user_prefs_if_configured();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "autosave after parse error must not wipe user_config.json"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_save_debounces_until_drag_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t2_debounce_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let cfg = AppConfig {
+            user_prefs_path: Some(path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+
+        // Active drag defers disk write.
+        app.sens_cfg.in_game_sens = 0.55;
+        app.process_pref_save(true, true);
+        assert!(!path.exists(), "must not write while slider drag is active");
+        assert!(app.pending_prefs_save);
+
+        // Release on a subsequent frame with no new value change flushes once.
+        app.process_pref_save(false, false);
+        assert!(path.exists(), "must flush on drag release");
+        assert!(!app.pending_prefs_save);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["in_game_sens"].as_f64(), Some(0.55));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

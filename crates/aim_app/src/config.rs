@@ -308,26 +308,46 @@ pub fn default_user_prefs_path() -> PathBuf {
 }
 
 pub fn save_user_prefs(path: &Path, prefs: &UserPrefs) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create prefs directory '{}': {e}",
-                parent.display()
-            )
-        })?;
-    }
     let json = serde_json::to_string_pretty(prefs)
         .map_err(|e| format!("failed to serialize user prefs: {e}"))?;
-    fs::write(path, json)
+    aim_core::profile::write_atomic(path, json.as_bytes())
         .map_err(|e| format!("failed to write user prefs '{}': {e}", path.display()))
 }
 
-fn load_user_prefs(path: &Path) -> Option<UserPrefs> {
-    let raw = fs::read_to_string(path).ok()?;
+fn load_user_prefs_with_warning(path: &Path) -> (Option<UserPrefs>, Option<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(e) => {
+            let msg = format!("failed to read user prefs '{}': {e}", path.display());
+            eprintln!("aimtrainer: {msg}");
+            return (None, Some(msg));
+        }
+    };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    serde_json::from_str::<UserPrefs>(raw).ok()
+    match serde_json::from_str::<UserPrefs>(raw) {
+        Ok(prefs) => (Some(prefs), None),
+        Err(e) => {
+            let bak = path.with_extension("json.bak");
+            let saved = fs::copy(path, &bak).is_ok();
+            let msg = format!(
+                "corrupt user prefs '{}': {e}; {}",
+                path.display(),
+                if saved {
+                    format!("backed up to {}; using defaults", bak.display())
+                } else {
+                    "backup failed; using defaults".to_string()
+                }
+            );
+            eprintln!("aimtrainer: {msg}");
+            (None, Some(msg))
+        }
+    }
+}
+
+#[cfg(test)]
+fn load_user_prefs(path: &Path) -> Option<UserPrefs> {
+    load_user_prefs_with_warning(path).0
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -503,6 +523,7 @@ pub struct AppConfig {
     pub weapon: WeaponKind,
     pub countdown_secs: f64,
     pub user_prefs_path: Option<PathBuf>,
+    pub prefs_load_warning: Option<String>,
     pub world_brushes: Vec<BrushMesh>,
     pub export_replay_path: Option<PathBuf>,
     pub export_perf_path: Option<PathBuf>,
@@ -551,6 +572,7 @@ impl Default for AppConfig {
             weapon: WeaponKind::Classic,
             countdown_secs: 3.0,
             user_prefs_path: None,
+            prefs_load_warning: None,
             world_brushes: Vec::new(),
             export_replay_path: None,
             export_perf_path: None,
@@ -1453,7 +1475,7 @@ fn parse_and_load_with_env(
     )
 }
 
-fn parse_and_load_with_env_and_loader(
+pub(crate) fn parse_and_load_with_env_and_loader(
     args: &[String],
     get_env: impl Fn(&str) -> Option<String>,
     load_cfg: impl FnOnce(&Path) -> Result<FileConfig, ConfigError>,
@@ -1476,7 +1498,10 @@ fn parse_and_load_with_env_and_loader(
         } else {
             None
         };
-    let loaded_prefs = user_prefs_path.as_deref().and_then(load_user_prefs);
+    let (loaded_prefs, prefs_load_warning) = match user_prefs_path.as_deref() {
+        Some(path) => load_user_prefs_with_warning(path),
+        None => (None, None),
+    };
 
     let file = match cli.config_path.as_deref() {
         Some(path) => load_cfg(path)?,
@@ -1991,6 +2016,7 @@ fn parse_and_load_with_env_and_loader(
         weapon,
         countdown_secs,
         user_prefs_path,
+        prefs_load_warning,
         world_brushes,
         export_replay_path: cli.export_replay_path,
         export_perf_path: cli.export_perf_path,
@@ -2471,6 +2497,41 @@ entity
         assert_eq!(loaded.hud_mode, HudMode::Standard);
         assert_eq!(loaded.ui_scale, UiScaleSetting::Auto);
         assert!(!loaded.invert_y);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_user_prefs_creates_bak_and_does_not_get_overwritten_and_save_is_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let corrupt = "{corrupt json without closing brace";
+        fs::write(&path, corrupt).unwrap();
+
+        let _cfg = parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            |_| unreachable!(),
+            Some(path.clone()),
+        )
+        .unwrap();
+        let bak = path.with_extension("json.bak");
+        assert!(bak.exists(), "corrupt prefs must be backed up to .bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), corrupt);
+
+        // Attempting to save prefs after a load parse error must not wipe the file.
+        let atomic_path = dir.join("atomic_prefs.json");
+        save_user_prefs(&atomic_path, &UserPrefs::default()).unwrap();
+        assert!(atomic_path.exists());
+        assert!(!atomic_path.with_extension("json.tmp").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
