@@ -1,4 +1,25 @@
-# Handoff — aimtrainer build & parity pass
+# Handoff — aimtrainer
+
+## Session 2026-12-13: integration, audit, plan, Antigravity build
+
+Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md).
+
+### Action log
+| # | Action | Result |
+|---|---|---|
+| 1 | `git fetch --all --prune` | New remote branches: `feat/fun-pack`, `feat/spray-control`; `main` and `feat/val-ow-trainer` moved to 621b5b7. |
+| 2 | Checked what is unmerged: `git cherry origin/main <branch>` | Every fun-pack commit (6) and the spray-control commit show `-`: patch-equivalent commits are already in `origin/main`. `feat/val-ow-trainer` == `origin/main`. Nothing left to merge; `origin/main` is the latest work. |
+| 3 | Local `feat/val-ow-trainer` had one uncommitted edit (`menu/mod.rs`: `nav_tab: NavTab::Settings`) | Stashed, not dropped: `git stash list` → "local nav_tab=Settings tweak (pre-integration)". Re-apply with `git stash pop` if wanted. |
+| 4 | `git switch -c work/integration origin/main` | Working branch for testing. |
+| 5 | Baseline `cargo test --workspace --exclude aimtrainer_e2e --no-fail-fast` (Windows, GPU) | aim_core 153/153. aim_app 81/82: `raw_input_manager_disabled_spawns_nothing_and_enabled_drops_cleanly` fails (raw_input.rs:719); cloud runs always skipped it. aim_render 30/31 in the parallel workspace run (`scene_core_zero_cpu_mesh_mirrors_and_zero_readback_buffers`), 31/31 when run alone: flaky under GPU contention. |
+| 6 | Renamed `handoff.md` → `HANDOFF.md` (same file on NTFS) | Old Dec 8 handoff kept below. |
+
+### Errors and fixes
+(filled in as work proceeds)
+
+---
+
+## Previous handoff: build & parity pass
 
 Date: 2026-12-08
 Repository: `C:\Users\allen\123Code\aimtrainer`
