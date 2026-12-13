@@ -14,8 +14,16 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 | 5 | Baseline `cargo test --workspace --exclude aimtrainer_e2e --no-fail-fast` (Windows, GPU) | aim_core 153/153. aim_app 81/82: `raw_input_manager_disabled_spawns_nothing_and_enabled_drops_cleanly` fails (raw_input.rs:719); cloud runs always skipped it. aim_render 30/31 in the parallel workspace run (`scene_core_zero_cpu_mesh_mirrors_and_zero_readback_buffers`), 31/31 when run alone: flaky under GPU contention. |
 | 6 | Renamed `handoff.md` → `HANDOFF.md` (same file on NTFS) | Old Dec 8 handoff kept below. |
 
+| 7 | Audit with subagents (delegate skill) | Reports in `docs/audit/2026-12-13/`. A1 wrote no report file; written from its raw logs. A3 is static reading only, so plan.md requires a failing test before each fix. |
+| 8 | Merged competitor research from `origin/claude/project-thread-1j30n2` (branch name differs from the one first requested) | `docs/research/competitive-aim-trainers.md`. |
+| 9 | Wrote `plan.md` | 23 tasks in 6 phases. |
+
 ### Errors and fixes
-(filled in as work proceeds)
+| Error | Fix / status |
+|---|---|
+| Clippy `chunks_exact_to_as_chunks` at `renderer.rs:4481` | plan T5 |
+| `raw_input_manager_disabled...` test fails on this PC | Known; skipped in the check command. |
+| aim_render test failed once in parallel run | Passes alone; GPU contention, no change. |
 
 ---
 
