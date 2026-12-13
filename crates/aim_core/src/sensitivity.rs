@@ -652,13 +652,7 @@ impl SensitivityConfig {
     }
 
     pub fn cm_per_360(&self) -> f64 {
-        let dpc = self.deg_per_count();
-        if dpc > 0.0 && self.dpi.is_finite() && self.dpi > 0.0 {
-            let result = (360.0 / (self.dpi * dpc)) * CM_PER_INCH;
-            if result.is_finite() { result } else { 0.0 }
-        } else {
-            0.0
-        }
+        self.cm_per_360_x()
     }
 
     pub fn cm_per_360_x(&self) -> f64 {
@@ -1659,5 +1653,26 @@ mod tests {
             eval_sens_formula(&deep, 2.0, 90.0),
             Err(SensitivityError::InvalidFormula(_))
         ));
+    }
+
+    #[test]
+    fn cm_per_360_respects_sens_x_when_set() {
+        let mut cfg =
+            SensitivityConfig::try_new(GameId::Valorant, 0.35, 800.0, 103.0, false).unwrap();
+        let base_cm = cfg.cm_per_360();
+        cfg.sens_x = Some(0.70);
+        cfg.sens_y = Some(0.35);
+        assert_close(
+            cfg.cm_per_360(),
+            cfg.cm_per_360_x(),
+            1e-9,
+            "cm_per_360 uses sens_x",
+        );
+        assert_close(
+            cfg.cm_per_360(),
+            base_cm * 0.5,
+            1e-9,
+            "half cm at 2x sens_x",
+        );
     }
 }

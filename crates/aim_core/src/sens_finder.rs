@@ -14,6 +14,7 @@ const GRID_N: usize = 81;
 const MAX_N: usize = 24;
 const SIGMA_0_SQ: f64 = 0.08 * 0.08;
 const ALPHA_JUMP: f64 = 0.35;
+const MAX_LOG_STEP: f64 = 0.30;
 
 pub const FINDER_MODE_CYCLE: [ScenarioKind; 4] = [
     ScenarioKind::OneWallOneTarget,
@@ -106,6 +107,7 @@ struct PosteriorSummary {
     sigma_post: f64,
     confidence_pct: f64,
     distinct_modes: usize,
+    consistent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -278,7 +280,8 @@ impl SensFinderSession {
             SensFinderPhase::Phase1Discovery => {
                 if self.trials.len() >= PHASE1_MIN_ROUNDS
                     && posterior.distinct_modes >= FINDER_MODE_CYCLE.len()
-                    && (posterior.confidence_pct >= PHASE1_CONFIDENCE_THRESHOLD
+                    && ((posterior.consistent
+                        && posterior.confidence_pct >= PHASE1_CONFIDENCE_THRESHOLD)
                         || self.trials.len() >= PHASE1_SAFETY_MAX_ROUNDS)
                 {
                     self.phase = SensFinderPhase::Phase1Prompt;
@@ -320,6 +323,7 @@ impl SensFinderSession {
                 sigma_post: 0.36,
                 confidence_pct: 0.0,
                 distinct_modes: 0,
+                consistent: false,
             };
         }
 
@@ -334,6 +338,7 @@ impl SensFinderSession {
                 sigma_post: 0.0,
                 confidence_pct,
                 distinct_modes,
+                consistent: true,
             };
         }
 
@@ -341,7 +346,8 @@ impl SensFinderSession {
         let diversity = (distinct_modes as f64 / FINDER_MODE_CYCLE.len() as f64).clamp(0.25, 1.0);
         let concentration = (1.0 - (eval.sigma_post / 0.36).powi(2)).clamp(0.0, 1.0);
         let sample_evidence = 1.0 - (-0.48 * self.trials.len() as f64).exp();
-        let confidence_pct = (100.0 * diversity * (0.68 * concentration + 0.32 * sample_evidence))
+        let raw_conf = 0.68 * concentration + 0.32 * sample_evidence;
+        let confidence_pct = (100.0 * diversity * raw_conf * eval.consistency)
             .clamp(15.0, PHASE2_CONFIDENCE_TARGET_MAX);
 
         PosteriorSummary {
@@ -349,6 +355,7 @@ impl SensFinderSession {
             sigma_post: eval.sigma_post,
             confidence_pct,
             distinct_modes,
+            consistent: eval.consistency >= 0.85,
         }
     }
 
@@ -461,10 +468,35 @@ impl SensFinderSession {
         let sigma_post = var_post.max(0.0).sqrt();
         let rec_mult = clamp_multiplier(&self.base_sens_cfg, mult_from_u(mu_post_u));
 
+        // Consistency check: GP bias residual RMS + directional contradiction against posterior optimum.
+        let consistency = if n >= 2 {
+            let mut w_sum = 0.0_f64;
+            let mut sq_err_sum = 0.0_f64;
+            let mut contra_weight = 0.0_f64;
+            for (i, t) in slice.iter().enumerate() {
+                let w = t.weight.max(0.05);
+                let (pred_g, _) = gp_g.predict(u_obs[i]);
+                let err = y_g[i] - pred_g;
+                sq_err_sum += w * err * err;
+                let du = mu_post_u - u_obs[i];
+                if du.abs() > 0.06 && y_g[i].abs() > 0.12 && (du * y_g[i]) < 0.0 {
+                    contra_weight += w;
+                }
+                w_sum += w;
+            }
+            let rms_g = (sq_err_sum / w_sum.max(1e-6)).sqrt();
+            let contra_frac = contra_weight / w_sum.max(1e-6);
+            let excess_rms = (rms_g - 0.14).max(0.0);
+            let excess_contra = (contra_frac - 0.35).max(0.0);
+            (1.0 - (excess_rms / 0.25).powi(2) * 0.55 - excess_contra * 0.65).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+
         H4ModelEval {
             rec_mult,
             sigma_post,
-            mu_post_u,
+            consistency,
             u_grid,
             mu_u_grid,
             sigma_u_grid,
@@ -488,13 +520,14 @@ impl SensFinderSession {
             lo
         } else if self.phase == SensFinderPhase::Phase1Discovery && self.trials.len() == 1 {
             let sigma = posterior.sigma_post.max(0.05);
-            let slower = rec_mult * (-0.85 * sigma).exp();
-            let faster = rec_mult * (0.85 * sigma).exp();
-            let tight_slower = rec_mult * (-0.45 * sigma).exp();
-            let tight_faster = rec_mult * (0.45 * sigma).exp();
-            let candidates = if prev.bias > 0.12 {
+            let step_cap = MAX_LOG_STEP;
+            let slower = rec_mult * (-0.85 * sigma).max(-step_cap).exp();
+            let faster = rec_mult * (0.85 * sigma).min(step_cap).exp();
+            let tight_slower = rec_mult * (-0.45 * sigma).max(-step_cap).exp();
+            let tight_faster = rec_mult * (0.45 * sigma).min(step_cap).exp();
+            let mut candidates = if prev.bias > 0.12 {
                 [
-                    prev.multiplier * 0.72,
+                    prev.multiplier * 0.76,
                     slower,
                     tight_slower,
                     faster,
@@ -502,7 +535,7 @@ impl SensFinderSession {
                 ]
             } else if prev.bias < -0.12 {
                 [
-                    prev.multiplier * 1.35,
+                    prev.multiplier * 1.30,
                     faster,
                     tight_faster,
                     slower,
@@ -517,12 +550,16 @@ impl SensFinderSession {
                     tight_faster,
                 ]
             };
+            for c in &mut candidates {
+                *c = clamp_step_around(&self.base_sens_cfg, *c, rec_mult, step_cap);
+            }
             self.pick_distinct_candidate(&candidates, rec_mult, min_rel_sep)
         } else {
-            // Trust-Region UCB acquisition:
+            // Trust-Region UCB acquisition with fixed step cap in all phases:
             // argmax [0.75 * mu_u - 1.85 * mu_g^2 + beta_t * (0.5 * sigma_u + 0.5 * sigma_g)]
             let eval = self.eval_h4_model(lo, hi);
             let base_cm = safe_base_cm(&self.base_sens_cfg);
+            let u_est = (base_cm / rec_mult.max(1e-6)).ln();
             let remaining = TOTAL_SAFETY_MAX_ROUNDS.saturating_sub(self.trials.len());
             let beta_base = 1.4 / (1.0 + 0.12 * self.trials.len() as f64);
             let damping = if remaining <= 7 {
@@ -531,12 +568,15 @@ impl SensFinderSession {
                 1.0
             };
             let beta_t = beta_base * damping;
-            let tr_radius = 0.42 * damping.max(0.25);
+            let tr_radius = (MAX_LOG_STEP * damping.max(0.35)).min(MAX_LOG_STEP);
 
             let mut best_mult: Option<f64> = None;
             let mut best_acq = f64::NEG_INFINITY;
             for k in 0..GRID_N {
                 let u = eval.u_grid[k];
+                if (u - u_est).abs() > MAX_LOG_STEP {
+                    continue;
+                }
                 let mult = clamp_multiplier(&self.base_sens_cfg, base_cm / u.exp());
                 if self.is_too_close(mult, min_rel_sep) {
                     continue;
@@ -545,13 +585,9 @@ impl SensFinderSession {
                 let mu_g = eval.mu_g_grid[k];
                 let sig_u = eval.sigma_u_grid[k];
                 let sig_g = eval.sigma_g_grid[k];
-                let tr_penalty = if remaining <= 7 {
-                    let dist = (u - eval.mu_post_u).abs();
-                    if dist > tr_radius {
-                        2.0 * (dist - tr_radius)
-                    } else {
-                        0.0
-                    }
+                let dist = (u - u_est).abs();
+                let tr_penalty = if dist > tr_radius {
+                    2.0 * (dist - tr_radius)
                 } else {
                     0.0
                 };
@@ -650,9 +686,10 @@ impl SensFinderSession {
             return m;
         }
 
-        let offsets = [0.94, 1.06, 0.90, 1.11, 0.82, 1.22, 0.72, 1.38];
+        let offsets = [0.94, 1.06, 0.90, 1.11, 0.85, 1.18, 0.78, 1.28];
         for factor in offsets {
-            let probe = clamp_multiplier(&self.base_sens_cfg, anchor * factor);
+            let probe =
+                clamp_step_around(&self.base_sens_cfg, anchor * factor, anchor, MAX_LOG_STEP);
             if min_rel_dist(probe) >= min_rel_sep {
                 return probe;
             }
@@ -732,7 +769,8 @@ impl SensFinderSession {
         }
         .to_string();
 
-        let delta_pct = (rec_mult - 1.0) * 100.0;
+        let base_mult = baseline.multiplier.max(1e-6);
+        let delta_pct = ((rec_mult / base_mult) - 1.0) * 100.0;
         let change_desc = if delta_pct.abs() < 3.0 {
             format!("matches your baseline closely ({:+.1}%)", delta_pct)
         } else if delta_pct < 0.0 {
@@ -776,7 +814,7 @@ impl SensFinderSession {
 struct H4ModelEval {
     rec_mult: f64,
     sigma_post: f64,
-    mu_post_u: f64,
+    consistency: f64,
     u_grid: [f64; GRID_N],
     mu_u_grid: [f64; GRID_N],
     sigma_u_grid: [f64; GRID_N],
@@ -993,8 +1031,10 @@ fn evaluate_trial(
             ((0.58 - smooth) * 1.4).clamp(0.0, 0.85)
         } else if smooth > 0.72 && otr < 0.50 {
             -((0.55 - otr) * 1.2).clamp(0.0, 0.85)
+        } else if otr >= 0.82 && smooth >= 0.82 {
+            0.0
         } else {
-            (0.62 - smooth) * 0.35
+            ((0.72 - smooth) * 0.25 * (1.0 - otr).clamp(0.0, 1.0)).clamp(-0.10, 0.10)
         };
         let weight = 0.4 + 0.6 * fitness / 100.0;
         return (fitness, bias, 0.0, 0.0, weight);
@@ -1069,6 +1109,13 @@ fn clamp_multiplier(base: &SensitivityConfig, mult: f64) -> f64 {
     };
     let (lo, hi) = multiplier_bounds(base);
     safe_m.clamp(lo, hi)
+}
+
+fn clamp_step_around(base: &SensitivityConfig, mult: f64, anchor: f64, max_log_step: f64) -> f64 {
+    let safe_anchor = clamp_multiplier(base, anchor);
+    let step_lo = safe_anchor * (-max_log_step).exp();
+    let step_hi = safe_anchor * max_log_step.exp();
+    clamp_multiplier(base, mult.clamp(step_lo, step_hi))
 }
 
 fn sanitize(v: f64) -> f64 {
@@ -1675,5 +1722,122 @@ mod tests {
                 rec.recommended_cm_per_360
             );
         }
+    }
+
+    #[test]
+    fn random_sign_player_stays_below_phase1_threshold() {
+        let base = SensitivityConfig::try_new(GameId::Valorant, 0.40, 800.0, 103.0, false).unwrap();
+        let mut finder = SensFinderSession::new(SensFinderConfig::default(), base);
+
+        for round in 0..PHASE1_SAFETY_MAX_ROUNDS {
+            let sign = if round % 2 == 0 { 1.0 } else { -1.0 };
+            let (s, sc) = if finder.current_scenario_kind().is_tracking() {
+                let smooth = if sign > 0.0 { 0.38 } else { 0.85 };
+                let otr = if sign > 0.0 { 0.55 } else { 0.35 };
+                make_track_result(otr, smooth)
+            } else {
+                let overshoots = if sign > 0.0 { 28 } else { 4 };
+                let undershoots = if sign < 0.0 { 28 } else { 4 };
+                make_click_result(68.0, 1.4, overshoots, undershoots, sign * 1.4, 1.8)
+            };
+            finder.record_trial(&s, &sc);
+            assert!(
+                finder.confidence_pct() < PHASE1_CONFIDENCE_THRESHOLD,
+                "random-sign player reached {:.1}% >= {}% at round {}",
+                finder.confidence_pct(),
+                PHASE1_CONFIDENCE_THRESHOLD,
+                round + 1
+            );
+            if round + 1 < PHASE1_SAFETY_MAX_ROUNDS {
+                assert_eq!(
+                    finder.phase(),
+                    SensFinderPhase::Phase1Discovery,
+                    "Phase 1 stopped early on inconsistent data at round {}",
+                    round + 1
+                );
+            }
+        }
+        // Phase 1 only hits Prompt via safety cap, still with low confidence.
+        assert_eq!(finder.phase(), SensFinderPhase::Phase1Prompt);
+        assert!(finder.confidence_pct() < PHASE1_CONFIDENCE_THRESHOLD);
+    }
+
+    #[test]
+    fn probes_never_jump_to_grid_edges_or_exceed_fixed_step() {
+        let base = SensitivityConfig::try_new(GameId::Valorant, 0.40, 800.0, 103.0, false).unwrap();
+        let max_step = 0.35_f64;
+
+        for ideal_mult in [0.65_f64, 1.0, 1.45] {
+            let mut finder = SensFinderSession::new(SensFinderConfig::default(), base);
+            for round in 0..TOTAL_SAFETY_MAX_ROUNDS {
+                if finder.phase() == SensFinderPhase::Phase1Prompt {
+                    finder.continue_phase2();
+                }
+                if finder.is_complete() {
+                    break;
+                }
+                let est_before = finder.recommend().recommended_multiplier;
+                let probe = finder.current_multiplier;
+                if round >= 1 {
+                    let log_step = (probe / est_before).ln().abs();
+                    assert!(
+                        log_step <= max_step + 1e-6,
+                        "ideal={ideal_mult} round {}: probe {probe:.3}x moved log_step={log_step:.3} > {max_step} from est={est_before:.3}x",
+                        round + 1
+                    );
+                }
+                if (1..=3).contains(&round) {
+                    assert!(
+                        probe > MIN_MULT + 0.05 && probe < MAX_MULT - 0.5,
+                        "ideal={ideal_mult} round {}: probe {probe:.3}x jumped near grid edge [{MIN_MULT}, {MAX_MULT}]",
+                        round + 1
+                    );
+                }
+                let (s, sc) =
+                    simulate_trial_for_ideal(finder.current_scenario_kind(), probe, ideal_mult);
+                finder.record_trial(&s, &sc);
+            }
+        }
+    }
+
+    #[test]
+    fn perfect_tracking_produces_zero_bias() {
+        let (s, sc) = make_track_result(0.95, 1.0);
+        let (fitness, bias, _, _, _) = evaluate_trial(&s, &sc, true);
+        assert!(fitness > 90.0);
+        assert!(
+            bias.abs() < 0.02,
+            "perfect tracking bias should be ~0, got {bias:.4}"
+        );
+    }
+
+    #[test]
+    fn recommend_delta_text_compares_against_baseline_trial_multiplier() {
+        // Ultra-fast base clamps trial[0].multiplier to MIN_MULT (0.25), not 1.0.
+        let ultra_fast =
+            SensitivityConfig::try_new(GameId::Valorant, 10.0, 1600.0, 103.0, false).unwrap();
+        let mut finder = SensFinderSession::new(SensFinderConfig::default(), ultra_fast);
+        let (s, sc) = make_click_result(85.0, 2.0, 5, 5, 0.0, 0.5);
+        finder.record_trial(&s, &sc);
+        let rec = finder.recommend();
+        assert!(
+            rec.diagnosis.contains("matches your baseline closely"),
+            "expected baseline match when rec_mult == trials[0].multiplier ({:.3}), got: {}",
+            finder.trials[0].multiplier,
+            rec.diagnosis
+        );
+    }
+
+    #[test]
+    fn finder_bounds_respect_sens_x() {
+        let mut cfg =
+            SensitivityConfig::try_new(GameId::Valorant, 0.35, 800.0, 103.0, false).unwrap();
+        cfg.sens_x = Some(0.70);
+        cfg.sens_y = Some(0.35);
+        let expected_cm = cfg.cm_per_360_x();
+        assert!((safe_base_cm(&cfg) - expected_cm).abs() < 1e-9);
+        let (lo, _) = multiplier_bounds(&cfg);
+        let expected_lo = (expected_cm / MAX_CM_PER_360).max(MIN_MULT);
+        assert!((lo - expected_lo).abs() < 1e-9);
     }
 }
