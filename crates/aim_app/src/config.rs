@@ -314,6 +314,107 @@ pub fn save_user_prefs(path: &Path, prefs: &UserPrefs) -> Result<(), String> {
         .map_err(|e| format!("failed to write user prefs '{}': {e}", path.display()))
 }
 
+fn sanitize_rgba(color: &mut [f32; 4], fallback: [f32; 4], max_channel: f32) {
+    for (i, ch) in color.iter_mut().enumerate() {
+        *ch = if ch.is_finite() {
+            ch.clamp(0.0, max_channel)
+        } else {
+            fallback[i]
+        };
+    }
+}
+
+fn sanitize_user_prefs(mut prefs: UserPrefs) -> UserPrefs {
+    let def = UserPrefs::default();
+    if !prefs.r6_multiplier.is_finite() || prefs.r6_multiplier <= 0.0 {
+        prefs.r6_multiplier = def.r6_multiplier;
+    }
+    if GameId::parse_cli(&prefs.game, Some(prefs.r6_multiplier)).is_err() {
+        prefs.game = def.game.clone();
+    }
+    if !prefs.in_game_sens.is_finite() || prefs.in_game_sens <= 0.0 {
+        prefs.in_game_sens = def.in_game_sens;
+    }
+    if !prefs.dpi.is_finite() || prefs.dpi <= 0.0 {
+        prefs.dpi = def.dpi;
+    }
+    if !prefs.fov_deg.is_finite() || prefs.fov_deg <= 0.0 || prefs.fov_deg >= 180.0 {
+        prefs.fov_deg = def.fov_deg;
+    }
+    if (SensitivityConfig {
+        ads: prefs.ads,
+        ..SensitivityConfig::default()
+    })
+    .validate()
+    .is_err()
+    {
+        prefs.ads = def.ads;
+    }
+    if (SensitivityConfig {
+        randomizer: prefs.randomizer,
+        ..SensitivityConfig::default()
+    })
+    .validate()
+    .is_err()
+    {
+        prefs.randomizer = def.randomizer;
+    }
+    if !prefs.duration_secs.is_finite() || prefs.duration_secs <= 0.0 {
+        prefs.duration_secs = def.duration_secs;
+    }
+    prefs.countdown_secs = if prefs.countdown_secs.is_finite() {
+        prefs.countdown_secs.clamp(0.0, 10.0)
+    } else {
+        def.countdown_secs
+    };
+    sanitize_rgba(
+        &mut prefs.cosmetics.target_color,
+        def.cosmetics.target_color,
+        1.0,
+    );
+    sanitize_rgba(
+        &mut prefs.cosmetics.hit_target_color,
+        def.cosmetics.hit_target_color,
+        1.0,
+    );
+    sanitize_rgba(
+        &mut prefs.cosmetics.miss_target_color,
+        def.cosmetics.miss_target_color,
+        1.0,
+    );
+    sanitize_rgba(
+        &mut prefs.cosmetics.floor_tint,
+        def.cosmetics.floor_tint,
+        2.0,
+    );
+    sanitize_rgba(&mut prefs.cosmetics.wall_tint, def.cosmetics.wall_tint, 2.0);
+    sanitize_rgba(&mut prefs.cosmetics.sky_tint, def.cosmetics.sky_tint, 2.0);
+    prefs.cosmetics.target_metallic = if prefs.cosmetics.target_metallic.is_finite() {
+        prefs.cosmetics.target_metallic.clamp(0.0, 1.0)
+    } else {
+        def.cosmetics.target_metallic
+    };
+    prefs.cosmetics.target_smoothness = if prefs.cosmetics.target_smoothness.is_finite() {
+        prefs.cosmetics.target_smoothness.clamp(0.0, 1.0)
+    } else {
+        def.cosmetics.target_smoothness
+    };
+    if !prefs.cosmetics.healthbar_scale.is_finite() || prefs.cosmetics.healthbar_scale < 0.0 {
+        prefs.cosmetics.healthbar_scale = def.cosmetics.healthbar_scale;
+    }
+    prefs.cosmetics.healthbar_opacity = if prefs.cosmetics.healthbar_opacity.is_finite() {
+        prefs.cosmetics.healthbar_opacity.clamp(0.0, 1.0)
+    } else {
+        def.cosmetics.healthbar_opacity
+    };
+    prefs.render_options.max_queued_frames = prefs.render_options.max_queued_frames.clamp(1, 3);
+    if !prefs.audio.hit_sound_cooldown_secs.is_finite() || prefs.audio.hit_sound_cooldown_secs < 0.0
+    {
+        prefs.audio.hit_sound_cooldown_secs = def.audio.hit_sound_cooldown_secs;
+    }
+    prefs
+}
+
 fn load_user_prefs_with_warning(path: &Path) -> (Option<UserPrefs>, Option<String>) {
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -326,7 +427,7 @@ fn load_user_prefs_with_warning(path: &Path) -> (Option<UserPrefs>, Option<Strin
     };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     match serde_json::from_str::<UserPrefs>(raw) {
-        Ok(prefs) => (Some(prefs), None),
+        Ok(prefs) => (Some(sanitize_user_prefs(prefs)), None),
         Err(e) => {
             let bak = path.with_extension("json.bak");
             let saved = fs::copy(path, &bak).is_ok();
@@ -2532,6 +2633,61 @@ entity
         save_user_prefs(&atomic_path, &UserPrefs::default()).unwrap();
         assert!(atomic_path.exists());
         assert!(!atomic_path.with_extension("json.tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_range_persisted_user_prefs_are_non_fatal_at_launch() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let bad_prefs = r#"{
+            "game": "not_a_real_game",
+            "in_game_sens": -2.0,
+            "dpi": 0.0,
+            "r6_multiplier": 0.0,
+            "fov_deg": 250.0,
+            "duration_secs": -5.0,
+            "crosshair": { "color": [1.5, -0.2, 0.5, 2.0] },
+            "cosmetics": { "target_color": [2.0, -1.0, 0.5, 1.0], "target_metallic": 5.0 },
+            "render_options": { "max_queued_frames": 9 },
+            "audio": { "hit_sound_cooldown_secs": -0.5 }
+        }"#;
+        fs::write(&path, bad_prefs).unwrap();
+
+        let cfg = parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            |_| unreachable!(),
+            Some(path.clone()),
+        )
+        .expect("out-of-range persisted prefs must not fail launch");
+        let def = UserPrefs::default();
+        assert_eq!(cfg.sensitivity.game.cli_name(), def.game);
+        assert_eq!(cfg.sensitivity.in_game_sens, def.in_game_sens);
+        assert_eq!(cfg.sensitivity.dpi, def.dpi);
+        assert_eq!(cfg.sensitivity.fov_deg, def.fov_deg);
+        assert_eq!(cfg.r6_multiplier, def.r6_multiplier);
+        assert_eq!(cfg.scenario.duration_secs, def.duration_secs);
+        assert_eq!(cfg.crosshair.color, [1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(cfg.cosmetics.target_color, [1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(cfg.cosmetics.target_metallic, 1.0);
+        assert_eq!(cfg.render_options.max_queued_frames, 3);
+        assert_eq!(
+            cfg.audio.hit_sound_cooldown_secs,
+            def.audio.hit_sound_cooldown_secs
+        );
+
+        // Explicit invalid CLI flags must still error as required by e2e boundary tests.
+        assert!(parse_and_load(&args(&["--dpi", "0"])).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

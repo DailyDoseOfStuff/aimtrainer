@@ -132,7 +132,7 @@ struct RawCrosshairBuilderConfig {
     circle_enabled: Option<bool>,
     circle_radius_px: Option<f32>,
     circle_thickness_px: Option<f32>,
-    color: Option<[f32; 4]>,
+    color: Option<[Option<f32>; 4]>,
     dynamic_error_gap_px: Option<f32>,
     inner_length_px: Option<f32>,
     inner_thickness_px: Option<f32>,
@@ -220,7 +220,13 @@ impl<'de> Deserialize<'de> for CrosshairBuilderConfig {
             circle_enabled: raw.circle_enabled.unwrap_or(circle_radius_px > 0.5),
             circle_radius_px,
             circle_thickness_px,
-            color: raw.color.unwrap_or(def.color),
+            color: match raw.color {
+                Some(arr) => std::array::from_fn(|i| match arr[i] {
+                    Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+                    _ => def.color[i],
+                }),
+                None => def.color,
+            },
             dynamic_error_gap_px: sanitize(raw.dynamic_error_gap_px, def.dynamic_error_gap_px)
                 .max(0.0)
                 .round(),
@@ -1148,5 +1154,17 @@ mod tests {
         let back: ArenaTargetCosmetics =
             serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back.weapon_skin, WeaponSkin::Ember);
+    }
+
+    #[test]
+    fn crosshair_builder_clamps_out_of_range_and_non_finite_color_channels() {
+        let parsed: CrosshairBuilderConfig =
+            serde_json::from_str(r#"{"color":[1.5,-0.2,0.5,2.0]}"#).unwrap();
+        assert_eq!(parsed.color, [1.0, 0.0, 0.5, 1.0]);
+
+        let with_null: CrosshairBuilderConfig =
+            serde_json::from_str(r#"{"color":[1.5,null,-0.2,0.8]}"#).unwrap();
+        let def = CrosshairBuilderConfig::default().color;
+        assert_eq!(with_null.color, [1.0, def[1], 0.0, 0.8]);
     }
 }
