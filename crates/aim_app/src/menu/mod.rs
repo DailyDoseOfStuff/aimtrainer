@@ -12,7 +12,7 @@ use crate::config::{AppConfig, HudMode, UiScaleSetting};
 use crate::theme;
 use aim_core::benchmarks::{AIMLABS_S2_TASKS, VoltaicDifficulty, voltaic_s5_scenarios};
 use aim_core::scenario::{
-    ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics, SessionStats,
+    ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics, SessionStats, TargetSizeTier,
 };
 use aim_core::sens_finder::{SensFinderConfig, SensFinderSession};
 use aim_core::sensitivity::{GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig};
@@ -212,6 +212,7 @@ pub struct UiState {
     pub program_sort: ProgramSort,
     pub program_search: String,
     pub inspected_scenario: ScenarioKind,
+    pub scenario_size_tiers: std::collections::HashMap<ScenarioKind, TargetSizeTier>,
     pub countdown_secs: f64,
     pub selected_modes: Vec<ScenarioKind>,
     pub playlist_index: usize,
@@ -248,6 +249,7 @@ impl UiState {
             program_sort: ProgramSort::Default,
             program_search: String::new(),
             inspected_scenario: default_kind,
+            scenario_size_tiers: std::collections::HashMap::new(),
             countdown_secs: if is_scripted { 0.0 } else { 3.0 },
             selected_modes: vec![default_kind],
             playlist_index: 0,
@@ -311,6 +313,24 @@ impl UiState {
 
     pub fn current_playlist_mode(&self) -> Option<ScenarioKind> {
         self.selected_modes.get(self.playlist_index).copied()
+    }
+
+    pub fn size_tier_for(&self, kind: ScenarioKind) -> TargetSizeTier {
+        if !kind.supports_size_tier() {
+            return TargetSizeTier::Default;
+        }
+        self.scenario_size_tiers
+            .get(&kind)
+            .copied()
+            .unwrap_or(TargetSizeTier::Default)
+    }
+
+    pub fn set_size_tier_for(&mut self, kind: ScenarioKind, tier: TargetSizeTier) {
+        if !kind.supports_size_tier() || tier == TargetSizeTier::Default {
+            self.scenario_size_tiers.remove(&kind);
+        } else {
+            self.scenario_size_tiers.insert(kind, tier);
+        }
     }
 
     pub fn push_recent_session(&mut self, entry: RecentSessionEntry) {
@@ -792,12 +812,14 @@ pub fn reset_customizations_to_default(
         .position(|g| g.cli_name() == sens_cfg.game.cli_name())
         .unwrap_or(0);
     scenario_cfg.duration_secs = ScenarioConfig::default().duration_secs;
+    scenario_cfg.size_tier = TargetSizeTier::Default;
     *crosshair_builder = def_app.crosshair;
     *cosmetics = def_app.cosmetics;
     *render_options = def_app.render_options;
     *audio_cfg = def_app.audio;
     ui_state.countdown_secs = 3.0;
     ui_state.weapon = aim_core::weapon::WeaponKind::Classic;
+    ui_state.scenario_size_tiers.clear();
 }
 
 #[cfg(test)]
@@ -979,6 +1001,7 @@ mod tests {
             kind: ScenarioKind::SmoothPill,
             duration_secs: 75.0,
             seed: 99,
+            ..ScenarioConfig::default()
         };
         let mut crosshair_builder = CrosshairBuilderConfig {
             length_px: 22.0,
@@ -1732,5 +1755,41 @@ mod tests {
             &mut ui_state,
         );
         assert_eq!(ui_state.weapon, aim_core::weapon::WeaponKind::Classic);
+    }
+
+    #[test]
+    fn t13_microshot_tier_selector_updates_scenario_size_tier() {
+        let mut ui_state = UiState::new(ScenarioKind::Microshot, false);
+        assert_eq!(
+            ui_state.size_tier_for(ScenarioKind::Microshot),
+            TargetSizeTier::Default
+        );
+        assert!(
+            (ScenarioKind::Microshot.effective_angular_diameter_deg(TargetSizeTier::Default)
+                - 0.64)
+                .abs()
+                < 1e-6
+        );
+        ui_state.set_size_tier_for(ScenarioKind::Microshot, TargetSizeTier::FarMicro);
+        assert_eq!(
+            ui_state.size_tier_for(ScenarioKind::Microshot),
+            TargetSizeTier::FarMicro
+        );
+        assert_eq!(
+            ui_state.size_tier_for(ScenarioKind::Gridshot),
+            TargetSizeTier::Default
+        );
+        assert!(
+            (ScenarioKind::Microshot.effective_angular_diameter_deg(TargetSizeTier::FarMicro)
+                - 0.45)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (ScenarioKind::Microshot.effective_angular_diameter_deg(TargetSizeTier::Standard)
+                - 1.0)
+                .abs()
+                < 1e-6
+        );
     }
 }

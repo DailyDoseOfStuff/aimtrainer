@@ -2096,6 +2096,7 @@ pub(crate) fn parse_and_load_with_env_and_loader(
             kind: scenario_kind,
             duration_secs,
             seed,
+            ..default_scenario
         },
         renderer,
         crosshair,

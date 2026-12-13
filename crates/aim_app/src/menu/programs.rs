@@ -4,7 +4,7 @@ use super::{
 use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
-use aim_core::scenario::{MotionProfile, ScenarioKind};
+use aim_core::scenario::{MotionProfile, ScenarioKind, TargetSizeTier};
 
 pub fn draw_programs_page(
     ui: &mut egui::Ui,
@@ -175,9 +175,11 @@ pub fn draw_programs_page(
                             });
                             ui.add_space(theme::SP_XS);
                             ui.label(theme::headline_sm(kind.display_name()));
+                            let tier = d.ui_state.size_tier_for(kind);
+                            let deg = kind.effective_angular_diameter_deg(tier);
                             ui.label(theme::label_sm(format!(
-                                "{:.1}m dist · r={:.2}m · {}x",
-                                depth.nominal_distance_m, rules.target_radius, rules.target_count
+                                "{:.1}m dist · {:.2}° · {}x",
+                                depth.nominal_distance_m, deg, rules.target_count
                             )));
                         })
                         .response
@@ -200,6 +202,9 @@ pub fn draw_programs_page(
         let kind = d.ui_state.inspected_scenario;
         let depth = kind.arena_depth();
         let rules = kind.rules();
+        let active_tier = d.ui_state.size_tier_for(kind);
+        let effective_deg = kind.effective_angular_diameter_deg(active_tier);
+        let effective_radius = kind.effective_radius(active_tier);
         let motion_label = match rules.motion {
             MotionProfile::Static => "Static",
             MotionProfile::Strafer { .. } => "Strafer",
@@ -219,7 +224,8 @@ pub fn draw_programs_page(
             ui.horizontal_wrapped(|ui| {
                 category_badge(ui, kind.category());
                 info_pill(ui, &format!("Dist {:.1}m", depth.nominal_distance_m));
-                info_pill(ui, &format!("Radius {:.2}m", rules.target_radius));
+                info_pill(ui, &format!("Size {effective_deg:.2}°"));
+                info_pill(ui, &format!("Radius {effective_radius:.3}m"));
                 info_pill(
                     ui,
                     &format!(
@@ -243,11 +249,89 @@ pub fn draw_programs_page(
                 info_pill(ui, &format!("Goal: {goal}"));
             });
             ui.add_space(theme::SP_M);
-            draw_depth_schematic(ui, kind, (panel_h * 0.24).clamp(145.0, 240.0));
+            draw_depth_schematic(
+                ui,
+                kind,
+                effective_radius,
+                (panel_h * 0.24).clamp(145.0, 240.0),
+            );
+            if kind.supports_size_tier() {
+                ui.add_space(theme::SP_S);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::label_md("Target Size:"));
+                    if kind == ScenarioKind::Microshot {
+                        let tiers = [
+                            (TargetSizeTier::Standard, "1.0°"),
+                            (TargetSizeTier::Small, "0.64° (Default)"),
+                            (TargetSizeTier::FarMicro, "0.45°"),
+                        ];
+                        for (tier, label) in tiers {
+                            let selected = match active_tier {
+                                TargetSizeTier::Default => tier == TargetSizeTier::Small,
+                                other => other == tier,
+                            };
+                            let btn =
+                                egui::Button::new(theme::label_sm(label).color(if selected {
+                                    theme::ON_PRIMARY
+                                } else {
+                                    theme::ON_SURFACE_VARIANT
+                                }))
+                                .fill(if selected {
+                                    theme::PRIMARY
+                                } else {
+                                    theme::SURFACE_CONTAINER_LOW
+                                })
+                                .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                                .corner_radius(16.0);
+                            if ui.add(btn).clicked() {
+                                let stored = if tier == TargetSizeTier::Small {
+                                    TargetSizeTier::Default
+                                } else {
+                                    tier
+                                };
+                                d.ui_state.set_size_tier_for(kind, stored);
+                                d.scenario_cfg.size_tier = stored;
+                            }
+                        }
+                    } else {
+                        let native_deg =
+                            kind.effective_angular_diameter_deg(TargetSizeTier::Default);
+                        for (tier, label) in [
+                            (
+                                TargetSizeTier::Default,
+                                format!("Default ({native_deg:.2}°)"),
+                            ),
+                            (TargetSizeTier::Standard, "1.0°".to_string()),
+                            (TargetSizeTier::Small, "0.64°".to_string()),
+                            (TargetSizeTier::FarMicro, "0.45°".to_string()),
+                        ] {
+                            let selected = active_tier == tier;
+                            let btn =
+                                egui::Button::new(theme::label_sm(label).color(if selected {
+                                    theme::ON_PRIMARY
+                                } else {
+                                    theme::ON_SURFACE_VARIANT
+                                }))
+                                .fill(if selected {
+                                    theme::PRIMARY
+                                } else {
+                                    theme::SURFACE_CONTAINER_LOW
+                                })
+                                .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                                .corner_radius(16.0);
+                            if ui.add(btn).clicked() {
+                                d.ui_state.set_size_tier_for(kind, tier);
+                                d.scenario_cfg.size_tier = tier;
+                            }
+                        }
+                    }
+                });
+            }
             ui.add_space(theme::SP_M);
             ui.horizontal_wrapped(|ui| {
                 if primary_pill_button(ui, "Play Now").clicked() {
                     d.ui_state.selected_modes = vec![kind];
+                    d.scenario_cfg.size_tier = d.ui_state.size_tier_for(kind);
                     res.action = Some(UiAction::StartPlaylist);
                 }
                 let in_queue = d.ui_state.selected_modes.contains(&kind);
@@ -426,9 +510,8 @@ pub fn draw_programs_page(
     }
 }
 
-fn draw_depth_schematic(ui: &mut egui::Ui, kind: ScenarioKind, height: f32) {
+fn draw_depth_schematic(ui: &mut egui::Ui, kind: ScenarioKind, effective_radius: f64, height: f32) {
     let depth = kind.arena_depth();
-    let rules = kind.rules();
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
@@ -484,7 +567,7 @@ fn draw_depth_schematic(ui: &mut egui::Ui, kind: ScenarioKind, height: f32) {
     p.circle_filled(eye, 5.0, theme::SECONDARY);
     p.circle_filled(
         nom,
-        (rules.target_radius as f32 * 16.0).clamp(4.0, 12.0),
+        (effective_radius as f32 * 16.0).clamp(3.0, 12.0),
         theme::category_color(kind.category()),
     );
 

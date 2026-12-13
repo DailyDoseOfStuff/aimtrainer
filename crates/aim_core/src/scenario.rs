@@ -28,6 +28,42 @@ use crate::telemetry::{KINEMATIC_SAMPLE_CAPACITY, KinematicInsights};
 pub const HIT_FLASH_DURATION_SECS: f32 = 0.12;
 pub const MAX_SCENARIO_TARGETS: usize = 16;
 pub const FLICK_RING_CAP: usize = 256;
+pub const MIN_ANGULAR_DIAMETER_DEG: f64 = 0.3;
+
+/// Computes angular diameter in degrees (`2 * atan(r / d)`) for a sphere of radius `radius_m`
+/// at distance `distance_m` from the eye.
+pub fn angular_diameter_deg(radius_m: f64, distance_m: f64) -> f64 {
+    if !radius_m.is_finite() || radius_m <= 0.0 || !distance_m.is_finite() || distance_m <= 1e-6 {
+        return 0.0;
+    }
+    2.0 * (radius_m / distance_m).atan().to_degrees()
+}
+
+/// Derives world target radius in meters from `distance_m` and `angular_deg` (`r = d * tan(theta / 2)`),
+/// clamping `angular_deg` to at least `MIN_ANGULAR_DIAMETER_DEG` (`0.3°`).
+pub fn radius_for_angular_diameter(distance_m: f64, angular_deg: f64) -> f64 {
+    let theta = if angular_deg.is_finite() {
+        angular_deg.max(MIN_ANGULAR_DIAMETER_DEG)
+    } else {
+        MIN_ANGULAR_DIAMETER_DEG
+    };
+    let d = if distance_m.is_finite() && distance_m > 1e-3 {
+        distance_m
+    } else {
+        1.0
+    };
+    d * (theta.to_radians() * 0.5).tan()
+}
+
+/// Clamps a world radius at spawn `distance_m` so its angular diameter is never `< 0.3°`.
+pub fn clamp_radius_min_angular(base_radius_m: f64, distance_m: f64) -> f64 {
+    let min_r = radius_for_angular_diameter(distance_m, MIN_ANGULAR_DIAMETER_DEG);
+    if base_radius_m.is_finite() && base_radius_m > 0.0 {
+        base_radius_m.max(min_r)
+    } else {
+        min_r
+    }
+}
 
 /// Humanoid geometry proportions matching `aim_render::arena::build_humanoid_mesh_with_parts` 1:1.
 pub const HUMANOID_TORSO_RADIUS_RATIO: f64 = 0.34;
@@ -39,13 +75,15 @@ pub const HUMANOID_HEAD_Y_CENTER_RATIO: f64 = 0.76;
 const GRID_XS: [f64; 3] = [-1.1, 0.0, 1.1];
 const GRID_YS: [f64; 3] = [0.65, 1.6, 2.55];
 const GRIDSHOT_Z: f64 = -10.0;
-const GRIDSHOT_RADIUS: f64 = 0.38;
+const GRIDSHOT_ANGULAR_DEG: f64 = 1.5;
+const GRIDSHOT_RADIUS: f64 = 0.130_907_38; // 10.0 * tan(1.5 deg / 2)
 
 const FLICK_ANCHOR: DVec3 = DVec3::new(0.0, 1.6, -10.0);
 const FLICK_RADIUS: f64 = 0.35;
 
 const MICROSHOT_CENTER: DVec3 = DVec3::new(0.0, 1.6, -11.0);
-const MICROSHOT_RADIUS: f64 = 0.16;
+const MICROSHOT_ANGULAR_DEG: f64 = 0.64;
+const MICROSHOT_RADIUS: f64 = 0.061_436_12; // 11.0 * tan(0.64 deg / 2)
 
 const TRACKING_START: DVec3 = DVec3::new(0.0, 1.6, -10.5);
 const TRACKING_RADIUS: f64 = 0.40;
@@ -54,10 +92,20 @@ const TRACKING_MAX_X: f64 = 3.2;
 const TRACKING_MIN_Y: f64 = 0.85;
 const TRACKING_MAX_Y: f64 = 2.55;
 
-const SIXSHOT_RADIUS: f64 = 0.12;
+const SIXSHOT_ANGULAR_DEG: f64 = 0.45;
+const SIXSHOT_RADIUS: f64 = 0.080_503_85; // 20.5 * tan(0.45 deg / 2)
+const PINPOINT_CHAIN_ANGULAR_DEG: f64 = 0.45;
+const PINPOINT_CHAIN_RADIUS: f64 = 0.054_978_24; // 14.0 * tan(0.45 deg / 2)
 const SPIDERSHOT_RADIUS: f64 = 0.28;
 const ONE_WALL_ONE_TARGET_RADIUS: f64 = 0.24;
-const CONTROLSTRAFES_RADIUS: f64 = 0.65;
+const CONTROLSTRAFES_ANGULAR_DEG: f64 = 3.5;
+const CONTROLSTRAFES_RADIUS: f64 = 0.320_792_41; // 10.5 * tan(3.5 deg / 2)
+const CLOSE_ORBIT_ANGULAR_DEG: f64 = 3.5;
+const CLOSE_ORBIT_RADIUS: f64 = 0.122_206_63; // 4.0 * tan(3.5 deg / 2)
+const CLOSE_SPIN_ANGULAR_DEG: f64 = 3.5;
+const CLOSE_SPIN_RADIUS: f64 = 0.122_206_63; // 4.0 * tan(3.5 deg / 2)
+const FAR_MICRO_WALL_ANGULAR_DEG: f64 = 0.44;
+const FAR_MICRO_WALL_RADIUS: f64 = 0.115_192_30; // 30.0 * tan(0.44 deg / 2)
 const SMOOTH_PILL_RADIUS: f64 = 0.52;
 const MULTICLICK_RADIUS: f64 = 0.62;
 const TARGET_SWITCH_RADIUS: f64 = 0.28;
@@ -838,7 +886,7 @@ impl ScenarioKind {
                 arena_bounds_min: [-8.0, 0.0, -17.0],
                 arena_bounds_max: [8.0, 7.0, 6.0],
                 nominal_distance_m: 14.0,
-                depth_range_m: [-14.0, -14.0],
+                depth_range_m: [-15.0, -13.0],
             },
             Self::CloseOrbit => ArenaDepthConfig {
                 arena_bounds_min: [-10.0, 0.0, -10.0],
@@ -856,7 +904,7 @@ impl ScenarioKind {
                 arena_bounds_min: [-9.0, 0.0, -15.0],
                 arena_bounds_max: [9.0, 8.0, 6.0],
                 nominal_distance_m: 12.0,
-                depth_range_m: [-12.0, -12.0],
+                depth_range_m: [-13.5, -10.5],
             },
             Self::Gridshot | Self::Flick | Self::Decisionshot => ArenaDepthConfig {
                 arena_bounds_min: [-8.0, 0.0, -13.0],
@@ -868,7 +916,7 @@ impl ScenarioKind {
                 arena_bounds_min: [-8.0, 0.0, -14.0],
                 arena_bounds_max: [8.0, 7.0, 6.0],
                 nominal_distance_m: 11.0,
-                depth_range_m: [-11.0, -11.0],
+                depth_range_m: [-12.0, -10.0],
             },
             Self::Tracking | Self::Controlstrafes => ArenaDepthConfig {
                 arena_bounds_min: [-8.0, 0.0, -14.0],
@@ -880,21 +928,25 @@ impl ScenarioKind {
                 arena_bounds_min: [-10.0, 0.0, -24.0],
                 arena_bounds_max: [10.0, 8.0, 6.0],
                 nominal_distance_m: 20.5,
-                depth_range_m: [-20.5, -20.5],
+                depth_range_m: [-22.0, -19.0],
             },
-            Self::Spidershot | Self::Multiclick | Self::Bounce180 | Self::ReflexFlick => {
-                ArenaDepthConfig {
-                    arena_bounds_min: [-9.0, 0.0, -16.0],
-                    arena_bounds_max: [9.0, 7.0, 6.0],
-                    nominal_distance_m: 12.0,
-                    depth_range_m: [-12.0, -12.0],
-                }
-            }
+            Self::Spidershot | Self::Multiclick | Self::Bounce180 => ArenaDepthConfig {
+                arena_bounds_min: [-9.0, 0.0, -16.0],
+                arena_bounds_max: [9.0, 7.0, 6.0],
+                nominal_distance_m: 12.0,
+                depth_range_m: [-12.0, -12.0],
+            },
+            Self::ReflexFlick => ArenaDepthConfig {
+                arena_bounds_min: [-9.0, 0.0, -16.0],
+                arena_bounds_max: [9.0, 7.0, 6.0],
+                nominal_distance_m: 12.0,
+                depth_range_m: [-13.5, -10.5],
+            },
             Self::OneWallOneTarget => ArenaDepthConfig {
                 arena_bounds_min: [-9.0, 0.0, -16.0],
                 arena_bounds_max: [9.0, 7.0, 6.0],
                 nominal_distance_m: 12.5,
-                depth_range_m: [-12.5, -12.5],
+                depth_range_m: [-14.0, -11.0],
             },
             Self::SmoothPill => ArenaDepthConfig {
                 arena_bounds_min: [-14.0, 0.0, -36.0],
@@ -1035,6 +1087,35 @@ impl ScenarioKind {
         }
     }
 
+    pub fn supports_size_tier(self) -> bool {
+        !self.is_tracking() && matches!(self.rules().archetype, BotArchetype::Sphere)
+    }
+
+    pub fn effective_angular_diameter_deg(self, tier: TargetSizeTier) -> f64 {
+        let rules = self.rules();
+        if self.supports_size_tier()
+            && let Some(deg) = tier.angular_diameter_deg()
+        {
+            return deg.max(MIN_ANGULAR_DIAMETER_DEG);
+        }
+        if let Some(deg) = rules.angular_diameter_deg {
+            return deg.max(MIN_ANGULAR_DIAMETER_DEG);
+        }
+        let d = self.arena_depth().nominal_distance_m;
+        angular_diameter_deg(rules.target_radius, d).max(MIN_ANGULAR_DIAMETER_DEG)
+    }
+
+    pub fn effective_radius(self, tier: TargetSizeTier) -> f64 {
+        let rules = self.rules();
+        let d = self.arena_depth().nominal_distance_m;
+        if self.supports_size_tier()
+            && let Some(deg) = tier.angular_diameter_deg()
+        {
+            return radius_for_angular_diameter(d, deg);
+        }
+        clamp_radius_min_angular(rules.target_radius, d)
+    }
+
     pub fn is_tracking(self) -> bool {
         matches!(
             self,
@@ -1093,6 +1174,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::ChaosTrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1126,6 +1208,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::SprayControl => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1159,12 +1242,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::HandCannon => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-4.0, 0.8, -12.0),
-                    max: DVec3::new(4.0, 3.2, -12.0),
+                    min: DVec3::new(-4.0, 0.8, -13.5),
+                    max: DVec3::new(4.0, 3.2, -10.5),
                     min_separation: 1.4,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -1185,12 +1269,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::PinpointChain => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Chain {
-                    min: DVec3::new(-2.4, 0.9, -14.0),
-                    max: DVec3::new(2.4, 2.9, -14.0),
+                    min: DVec3::new(-2.4, 0.9, -15.0),
+                    max: DVec3::new(2.4, 2.9, -13.0),
                     step_range: [0.18, 0.75],
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -1202,7 +1287,7 @@ impl ScenarioKind {
                 health_rule: HealthRule::StaticClicking,
                 auto_fire: false,
                 target_count: 1,
-                target_radius: 0.085,
+                target_radius: PINPOINT_CHAIN_RADIUS,
                 max_hp: 1,
                 score_hit: 0,
                 score_kill: 100,
@@ -1211,12 +1296,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(PINPOINT_CHAIN_ANGULAR_DEG),
             },
             Self::CloseOrbit => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::FixedPoint {
                     pos: DVec3::new(0.0, 1.7, -4.0),
-                    radius: 0.30,
+                    radius: CLOSE_ORBIT_RADIUS,
                 },
                 respawn: RespawnPolicy::Persistent,
                 lifetime: LifetimePolicy {
@@ -1235,7 +1321,7 @@ impl ScenarioKind {
                 health_rule: HealthRule::PureTracking,
                 auto_fire: false,
                 target_count: 1,
-                target_radius: 0.30,
+                target_radius: CLOSE_ORBIT_RADIUS,
                 max_hp: 3500,
                 score_hit: 1000,
                 score_kill: 0,
@@ -1244,6 +1330,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(CLOSE_ORBIT_ANGULAR_DEG),
             },
             Self::Gridshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1272,6 +1359,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(GRIDSHOT_ANGULAR_DEG),
             },
             Self::Flick => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1300,12 +1388,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Microshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-1.05, 0.55, MICROSHOT_CENTER.z),
-                    max: DVec3::new(1.05, 2.65, MICROSHOT_CENTER.z),
+                    min: DVec3::new(-1.05, 0.55, -12.0),
+                    max: DVec3::new(1.05, 2.65, -10.0),
                     min_separation: 0.40,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -1326,6 +1415,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(MICROSHOT_ANGULAR_DEG),
             },
             Self::Tracking => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1358,12 +1448,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Sixshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-6.5, 0.9, -20.5),
-                    max: DVec3::new(6.5, 5.2, -20.5),
+                    min: DVec3::new(-6.5, 0.9, -22.0),
+                    max: DVec3::new(6.5, 5.2, -19.0),
                     min_separation: 0.70,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -1384,6 +1475,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(SIXSHOT_ANGULAR_DEG),
             },
             Self::Spidershot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1412,12 +1504,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::OneWallOneTarget => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-2.8, 0.9, -12.5),
-                    max: DVec3::new(2.8, 2.5, -12.5),
+                    min: DVec3::new(-2.8, 0.9, -14.0),
+                    max: DVec3::new(2.8, 2.5, -11.0),
                     min_separation: 0.60,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -1430,8 +1523,8 @@ impl ScenarioKind {
                     interval_range: [0.45, 1.1],
                     dampener: 0.85,
                     reverse_on_hit: false,
-                    bounds_min: DVec3::new(-3.2, 0.8, -12.5),
-                    bounds_max: DVec3::new(3.2, 2.6, -12.5),
+                    bounds_min: DVec3::new(-3.2, 0.8, -14.0),
+                    bounds_max: DVec3::new(3.2, 2.6, -11.0),
                 },
                 health_rule: HealthRule::StaticClicking,
                 auto_fire: false,
@@ -1445,6 +1538,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Controlstrafes => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 1.0 },
@@ -1477,6 +1571,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(CONTROLSTRAFES_ANGULAR_DEG),
             },
             Self::SmoothPill => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1510,6 +1605,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Multiclick => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 1.0 },
@@ -1543,6 +1639,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::TargetSwitch => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1569,6 +1666,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Motionshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1601,6 +1699,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Strafetrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1632,6 +1731,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Spheretrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1663,6 +1763,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Speedtrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1694,6 +1795,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Switchtrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1726,6 +1828,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Headshot => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 0.85 },
@@ -1759,6 +1862,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Blinkshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1791,12 +1895,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::WideWall => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-8.0, 0.9, -18.0),
-                    max: DVec3::new(8.0, 4.0, -18.0),
+                    min: DVec3::new(-8.0, 0.9, -20.0),
+                    max: DVec3::new(8.0, 4.0, -16.0),
                     min_separation: 0.85,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -1817,6 +1922,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Pasu => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1849,6 +1955,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Popcorn => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1881,6 +1988,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Bounce180 => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1913,6 +2021,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Centering => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1948,6 +2057,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::CloseFastStrafes => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1985,6 +2095,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::AirAether => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2019,6 +2130,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::GroundPlaza => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -2056,6 +2168,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Pokeball => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2085,6 +2198,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::VoxTargetSwitch => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -2121,6 +2235,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::KinTS => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2156,6 +2271,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::ValorantHeadPeek => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2193,6 +2309,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Cs2AngleHold => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2230,12 +2347,13 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::ReflexFlick => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Area {
-                    min: DVec3::new(-3.8, 0.85, -12.0),
-                    max: DVec3::new(3.8, 3.0, -12.0),
+                    min: DVec3::new(-3.8, 0.85, -13.5),
+                    max: DVec3::new(3.8, 3.0, -10.5),
                     min_separation: 0.90,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
@@ -2256,6 +2374,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Decisionshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2282,6 +2401,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Audiospatial => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2308,6 +2428,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::AnglePeek => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2343,6 +2464,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &ANGLE_PEEK_COVER,
+                angular_diameter_deg: None,
             },
             Self::JigglePeek => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2371,6 +2493,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &JIGGLE_PEEK_COVER,
+                angular_diameter_deg: None,
             },
             Self::CrouchPeek => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2406,6 +2529,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &CROUCH_PEEK_COVER,
+                angular_diameter_deg: None,
             },
             Self::CounterStrafeTap => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2441,6 +2565,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 4.5,
                 cover_boxes: &COUNTER_STRAFE_COVER,
+                angular_diameter_deg: None,
             },
             Self::HeadLevelAngleHold => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -2476,6 +2601,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &HEAD_HOLD_COVER,
+                angular_diameter_deg: None,
             },
             Self::FarMicroWall => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2493,7 +2619,7 @@ impl ScenarioKind {
                 health_rule: HealthRule::StaticClicking,
                 auto_fire: false,
                 target_count: 4,
-                target_radius: 0.115,
+                target_radius: FAR_MICRO_WALL_RADIUS,
                 max_hp: 1,
                 score_hit: 0,
                 score_kill: 150,
@@ -2502,6 +2628,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &FAR_MICRO_WALL_COVER,
+                angular_diameter_deg: Some(FAR_MICRO_WALL_ANGULAR_DEG),
             },
             Self::VerticalArcFlyer => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -2538,6 +2665,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Orbit360Tracking => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -2574,6 +2702,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::DashBlinkTarget => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -2610,6 +2739,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::Turn180Flick => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -2636,6 +2766,7 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::WallRiderArcs => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -2672,15 +2803,16 @@ impl ScenarioKind {
                 player_movement: true,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             Self::CloseSpinTracking => ScenarioRules {
                 archetype: BotArchetype::Pill {
-                    radius: 0.28,
+                    radius: CLOSE_SPIN_RADIUS,
                     height: 1.60,
                 },
                 spawner: SpawnerKind::FixedPoint {
                     pos: DVec3::new(0.0, 1.75, -4.0),
-                    radius: 0.28,
+                    radius: CLOSE_SPIN_RADIUS,
                 },
                 respawn: RespawnPolicy::Persistent,
                 lifetime: LifetimePolicy {
@@ -2699,7 +2831,7 @@ impl ScenarioKind {
                 health_rule: HealthRule::PureTracking,
                 auto_fire: false,
                 target_count: 1,
-                target_radius: 0.28,
+                target_radius: CLOSE_SPIN_RADIUS,
                 max_hp: 3500,
                 score_hit: 1000,
                 score_kill: 0,
@@ -2708,6 +2840,7 @@ impl ScenarioKind {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: Some(CLOSE_SPIN_ANGULAR_DEG),
             },
         }
     }
@@ -2813,11 +2946,55 @@ impl FromStr for ScenarioKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetSizeTier {
+    #[default]
+    Default,
+    Standard,
+    Small,
+    FarMicro,
+}
+
+impl TargetSizeTier {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Standard, Self::Small, Self::FarMicro];
+    pub const CLICK_TIERS: [Self; 3] = [Self::Standard, Self::Small, Self::FarMicro];
+
+    pub fn angular_diameter_deg(self) -> Option<f64> {
+        match self {
+            Self::Default => None,
+            Self::Standard => Some(1.0),
+            Self::Small => Some(0.64),
+            Self::FarMicro => Some(0.45),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Standard => "Standard (1.0°)",
+            Self::Small => "Small (0.64°)",
+            Self::FarMicro => "Far Micro (0.45°)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Standard => "1.0°",
+            Self::Small => "0.64°",
+            Self::FarMicro => "0.45°",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioConfig {
     pub kind: ScenarioKind,
     pub duration_secs: f64,
     pub seed: u64,
+    #[serde(default)]
+    pub size_tier: TargetSizeTier,
 }
 
 impl Default for ScenarioConfig {
@@ -2826,6 +3003,7 @@ impl Default for ScenarioConfig {
             kind: ScenarioKind::Gridshot,
             duration_secs: 30.0,
             seed: 42,
+            size_tier: TargetSizeTier::Default,
         }
     }
 }
@@ -3020,6 +3198,7 @@ pub struct ScenarioRules {
     pub player_movement: bool,
     pub moving_inaccuracy_deg: f64,
     pub cover_boxes: &'static [([f64; 3], [f64; 3])],
+    pub angular_diameter_deg: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -4438,9 +4617,9 @@ impl ScenarioEngine {
                 .push((yaw_deg - prev_yaw).hypot(pitch_deg - prev_pitch) * 10.0);
         }
         let dist = (target_center - origin).length().max(0.5);
-        let r_deg = (self.active_rules().target_radius / dist)
-            .atan()
-            .to_degrees();
+        let rules = self.active_rules();
+        let eff_r = self.spawn_radius_for(target_center, &rules);
+        let r_deg = (eff_r / dist).atan().to_degrees();
         self.kinematic_insights.evaluate_flick_trajectory(
             &self.flick_path_deg,
             &self.flick_speed_deg_s,
@@ -4452,6 +4631,35 @@ impl ScenarioEngine {
         self.flick_speed_deg_s.clear();
         self.flick_path_deg.push([yaw_deg, pitch_deg]);
         self.flick_speed_deg_s.push(0.0);
+    }
+
+    fn spawn_radius_for(&self, spawn_pos: DVec3, rules: &ScenarioRules) -> f64 {
+        let d = (spawn_pos - self.eye()).length();
+        if self.custom_rules.is_none()
+            && self.config.kind.supports_size_tier()
+            && let Some(tier_deg) = self.config.size_tier.angular_diameter_deg()
+        {
+            return radius_for_angular_diameter(d, tier_deg);
+        }
+        clamp_radius_min_angular(rules.target_radius, d)
+    }
+
+    fn apply_spawn_radius(&self, target: &mut TargetState, rules: &ScenarioRules) {
+        let center = target.center();
+        let radius = self.spawn_radius_for(center, rules);
+        if let Collider::Sphere { .. } = target.collider {
+            target.collider = Collider::Sphere { center, radius };
+        }
+        if let BotArchetype::Pill {
+            radius: pill_r,
+            height,
+        } = target.archetype
+        {
+            target.archetype = BotArchetype::Pill {
+                radius: pill_r.max(radius),
+                height,
+            };
+        }
     }
 
     fn alloc_target_id(&mut self) -> u64 {
@@ -4472,6 +4680,7 @@ impl ScenarioEngine {
         self.pending_respawns = [PendingRespawn::default(); MAX_SCENARIO_TARGETS];
 
         if self.custom_rules.is_none() {
+            let rules = self.active_rules();
             match self.config.kind {
                 ScenarioKind::Gridshot => {
                     let mut pool = [0_usize, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -4481,11 +4690,13 @@ impl ScenarioEngine {
                         let slot = pool[i];
                         self.occupied_slots[i] = slot;
                         let id = self.alloc_target_id();
+                        let pos = Self::grid_slot_pos(slot);
+                        let radius = self.spawn_radius_for(pos, &rules);
                         self.targets.push(TargetState {
                             id,
                             collider: Collider::Sphere {
-                                center: Self::grid_slot_pos(slot),
-                                radius: GRIDSHOT_RADIUS,
+                                center: pos,
+                                radius,
                             },
                             is_anchor: false,
                             hit_flash_secs: 0.0,
@@ -4496,11 +4707,12 @@ impl ScenarioEngine {
                 }
                 ScenarioKind::Flick => {
                     let id = self.alloc_target_id();
+                    let radius = self.spawn_radius_for(FLICK_ANCHOR, &rules);
                     self.targets.push(TargetState {
                         id,
                         collider: Collider::Sphere {
                             center: FLICK_ANCHOR,
-                            radius: FLICK_RADIUS,
+                            radius,
                         },
                         is_anchor: true,
                         hit_flash_secs: 0.0,
@@ -4510,11 +4722,19 @@ impl ScenarioEngine {
                 }
                 ScenarioKind::Microshot => {
                     let id = self.alloc_target_id();
+                    let depth_range = ScenarioKind::Microshot.arena_depth().depth_range_m;
+                    let z = if (depth_range[1] - depth_range[0]).abs() > 1e-6 {
+                        self.rng.random_range(depth_range[0]..=depth_range[1])
+                    } else {
+                        MICROSHOT_CENTER.z
+                    };
+                    let pos = DVec3::new(MICROSHOT_CENTER.x, MICROSHOT_CENTER.y, z);
+                    let radius = self.spawn_radius_for(pos, &rules);
                     self.targets.push(TargetState {
                         id,
                         collider: Collider::Sphere {
-                            center: MICROSHOT_CENTER,
-                            radius: MICROSHOT_RADIUS,
+                            center: pos,
+                            radius,
                         },
                         is_anchor: false,
                         hit_flash_secs: 0.0,
@@ -4528,11 +4748,12 @@ impl ScenarioEngine {
                     self.tracking_vel = DVec3::new(dir_sign * 2.4, vy, 0.0);
                     self.tracking_reversal_timer = self.rng.random_range(0.6..1.5);
                     let id = self.alloc_target_id();
+                    let radius = self.spawn_radius_for(TRACKING_START, &rules);
                     self.targets.push(TargetState {
                         id,
                         collider: Collider::Sphere {
                             center: TRACKING_START,
-                            radius: TRACKING_RADIUS,
+                            radius,
                         },
                         is_anchor: false,
                         hit_flash_secs: 0.0,
@@ -4541,7 +4762,6 @@ impl ScenarioEngine {
                     return;
                 }
                 ScenarioKind::Decisionshot => {
-                    let rules = self.config.kind.rules();
                     self.spawn_decisionshot_cue(rules);
                     return;
                 }
@@ -4574,7 +4794,7 @@ impl ScenarioEngine {
                 id,
                 collider: Collider::Sphere {
                     center: pos,
-                    radius: rules.target_radius,
+                    radius: self.spawn_radius_for(pos, &rules),
                 },
                 is_anchor,
                 hit_flash_secs: 0.0,
@@ -4588,6 +4808,7 @@ impl ScenarioEngine {
                 color_role: None,
             };
             self.init_motion_slot(slot_idx, rules.motion, &mut target);
+            self.apply_spawn_radius(&mut target, &rules);
             self.maybe_emit_audio_cue(&target);
             self.targets.push(target);
         }
@@ -4608,7 +4829,7 @@ impl ScenarioEngine {
             id,
             collider: Collider::Sphere {
                 center: pos,
-                radius: rules.target_radius,
+                radius: self.spawn_radius_for(pos, &rules),
             },
             is_anchor: true,
             hit_flash_secs: 0.0,
@@ -4642,7 +4863,7 @@ impl ScenarioEngine {
                 id,
                 collider: Collider::Sphere {
                     center: pos,
-                    radius: rules.target_radius,
+                    radius: self.spawn_radius_for(pos, &rules),
                 },
                 is_anchor: false,
                 hit_flash_secs: 0.0,
@@ -5085,7 +5306,7 @@ impl ScenarioEngine {
                     id: new_id,
                     collider: Collider::Sphere {
                         center: new_pos,
-                        radius: rules.target_radius,
+                        radius: self.spawn_radius_for(new_pos, &rules),
                     },
                     is_anchor: new_anchor,
                     hit_flash_secs: 0.0,
@@ -5100,6 +5321,7 @@ impl ScenarioEngine {
                 };
                 let idx = self.targets.len();
                 self.init_motion_slot(idx, rules.motion, &mut new_target);
+                self.apply_spawn_radius(&mut new_target, &rules);
                 self.maybe_emit_audio_cue(&new_target);
                 self.targets.push(new_target);
             }
@@ -5235,6 +5457,7 @@ impl ScenarioEngine {
     }
 
     fn respawn_after_hit(&mut self, hit_target_id: u64, now_ns: u64) {
+        let rules = self.active_rules();
         match self.config.kind {
             ScenarioKind::Gridshot => {
                 let Some(idx) = self.targets.iter().position(|t| t.id == hit_target_id) else {
@@ -5254,11 +5477,13 @@ impl ScenarioEngine {
                 let chosen = free_slots[self.rng.random_range(0..free_count)];
                 self.occupied_slots[idx] = chosen;
                 let new_id = self.alloc_target_id();
+                let pos = Self::grid_slot_pos(chosen);
+                let radius = self.spawn_radius_for(pos, &rules);
                 self.targets[idx] = TargetState {
                     id: new_id,
                     collider: Collider::Sphere {
-                        center: Self::grid_slot_pos(chosen),
-                        radius: GRIDSHOT_RADIUS,
+                        center: pos,
+                        radius,
                     },
                     is_anchor: false,
                     hit_flash_secs: HIT_FLASH_DURATION_SECS,
@@ -5272,22 +5497,24 @@ impl ScenarioEngine {
                 let new_id = self.alloc_target_id();
                 if was_anchor {
                     let pos = self.sample_flick_peripheral();
+                    let radius = self.spawn_radius_for(pos, &rules);
                     self.targets[0] = TargetState {
                         id: new_id,
                         collider: Collider::Sphere {
                             center: pos,
-                            radius: FLICK_RADIUS,
+                            radius,
                         },
                         is_anchor: false,
                         hit_flash_secs: HIT_FLASH_DURATION_SECS,
                         ..TargetState::default()
                     };
                 } else {
+                    let radius = self.spawn_radius_for(FLICK_ANCHOR, &rules);
                     self.targets[0] = TargetState {
                         id: new_id,
                         collider: Collider::Sphere {
                             center: FLICK_ANCHOR,
-                            radius: FLICK_RADIUS,
+                            radius,
                         },
                         is_anchor: true,
                         hit_flash_secs: HIT_FLASH_DURATION_SECS,
@@ -5304,11 +5531,12 @@ impl ScenarioEngine {
                 };
                 let new_pos = self.sample_microshot_pos(prev_pos);
                 let new_id = self.alloc_target_id();
+                let radius = self.spawn_radius_for(new_pos, &rules);
                 self.targets[0] = TargetState {
                     id: new_id,
                     collider: Collider::Sphere {
                         center: new_pos,
-                        radius: MICROSHOT_RADIUS,
+                        radius,
                     },
                     is_anchor: false,
                     hit_flash_secs: HIT_FLASH_DURATION_SECS,
@@ -5374,7 +5602,7 @@ impl ScenarioEngine {
             id: new_id,
             collider: Collider::Sphere {
                 center: new_pos,
-                radius: rules.target_radius,
+                radius: self.spawn_radius_for(new_pos, &rules),
             },
             is_anchor: new_anchor,
             hit_flash_secs: if flash_zone == Some(HitZone::Body) {
@@ -5396,6 +5624,7 @@ impl ScenarioEngine {
             color_role: None,
         };
         self.init_motion_slot(idx, rules.motion, &mut new_target);
+        self.apply_spawn_radius(&mut new_target, &rules);
         self.motion_states[idx].spawn_ns = spawn_ns;
         self.maybe_emit_audio_cue(&new_target);
         self.targets[idx] = new_target;
@@ -5508,15 +5737,27 @@ impl ScenarioEngine {
             } => {
                 let clamp_box = |p: DVec3| p.clamp(min, max);
                 let Some(prev) = prev_pos else {
-                    return clamp_box((min + max) * 0.5);
+                    let z = if (max.z - min.z).abs() > 1e-6 {
+                        self.rng.random_range(min.z..=max.z)
+                    } else {
+                        (min.z + max.z) * 0.5
+                    };
+                    return clamp_box(DVec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, z));
                 };
                 for _ in 0..24 {
                     let ang = self.rng.random_range(0.0..TAU);
                     let dist = self.rng.random_range(step_range[0]..=step_range[1]);
+                    let dz = if (max.z - min.z).abs() > 1e-6 {
+                        let max_dz = (dist * 0.45).min((max.z - min.z) * 0.5);
+                        self.rng.random_range(-max_dz..=max_dz)
+                    } else {
+                        0.0
+                    };
+                    let xy_dist = (dist * dist - dz * dz).max(0.0).sqrt();
                     let cand = DVec3::new(
-                        prev.x + dist * ang.cos(),
-                        prev.y + dist * ang.sin(),
-                        (min.z + max.z) * 0.5,
+                        prev.x + xy_dist * ang.cos(),
+                        prev.y + xy_dist * ang.sin(),
+                        prev.z + dz,
                     );
                     if cand.cmpge(min).all() && cand.cmple(max).all() {
                         return cand;
@@ -5603,25 +5844,43 @@ impl ScenarioEngine {
     }
 
     fn sample_microshot_pos(&mut self, prev_pos: DVec3) -> DVec3 {
+        let depth_range = ScenarioKind::Microshot.arena_depth().depth_range_m;
+        let has_depth_band = (depth_range[1] - depth_range[0]).abs() > 1e-6;
         for _ in 0..32 {
             let angle = self.rng.random_range(0.0..TAU);
             let r = self.rng.random_range(0.35..1.05);
+            let z = if has_depth_band {
+                self.rng.random_range(depth_range[0]..=depth_range[1])
+            } else {
+                MICROSHOT_CENTER.z
+            };
             let candidate = DVec3::new(
                 MICROSHOT_CENTER.x + r * angle.cos(),
                 MICROSHOT_CENTER.y + r * angle.sin(),
-                MICROSHOT_CENTER.z,
+                z,
             );
-            if (candidate - prev_pos).length() >= 0.40 {
+            if (candidate.x - prev_pos.x).hypot(candidate.y - prev_pos.y) >= 0.40 {
                 return candidate;
             }
         }
-        let offset = prev_pos - MICROSHOT_CENTER;
-        let dir = if offset.length() > 1e-6 {
-            -offset.normalize()
+        let offset_x = prev_pos.x - MICROSHOT_CENTER.x;
+        let offset_y = prev_pos.y - MICROSHOT_CENTER.y;
+        let len_xy = offset_x.hypot(offset_y);
+        let (dx, dy) = if len_xy > 1e-6 {
+            (-offset_x / len_xy, -offset_y / len_xy)
         } else {
-            DVec3::X
+            (1.0, 0.0)
         };
-        MICROSHOT_CENTER + dir * 0.75
+        let z = if has_depth_band {
+            self.rng.random_range(depth_range[0]..=depth_range[1])
+        } else {
+            MICROSHOT_CENTER.z
+        };
+        DVec3::new(
+            MICROSHOT_CENTER.x + dx * 0.75,
+            MICROSHOT_CENTER.y + dy * 0.75,
+            z,
+        )
     }
 
     fn advance_tracking(&mut self, effective_dt: f64) {
@@ -6329,6 +6588,7 @@ impl CalibrationBattery {
                 kind: ScenarioKind::Microshot,
                 duration_secs: 6.0,
                 seed,
+                ..ScenarioConfig::default()
             }),
             complete: false,
         };
@@ -6398,6 +6658,7 @@ impl CalibrationBattery {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
             BatteryPhase::PhaseAMicroClick => {
                 let d = 15.0_f64;
@@ -6430,6 +6691,7 @@ impl CalibrationBattery {
                     player_movement: false,
                     moving_inaccuracy_deg: 0.0,
                     cover_boxes: &[],
+                    angular_diameter_deg: None,
                 }
             }
             BatteryPhase::PhaseBWideSwitch => {
@@ -6460,6 +6722,7 @@ impl CalibrationBattery {
                     player_movement: false,
                     moving_inaccuracy_deg: 0.0,
                     cover_boxes: &[],
+                    angular_diameter_deg: None,
                 }
             }
             BatteryPhase::PhaseCReactiveStrafe => ScenarioRules {
@@ -6498,6 +6761,7 @@ impl CalibrationBattery {
                 player_movement: false,
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
+                angular_diameter_deg: None,
             },
         }
     }
@@ -6513,6 +6777,7 @@ impl CalibrationBattery {
             kind,
             duration_secs: phase.duration_secs().max(6.0),
             seed: self.seed.wrapping_add(phase as u64 + 1),
+            ..ScenarioConfig::default()
         });
         let rules = Self::rules_for_phase(phase);
         eng.custom_rules = Some(rules);
@@ -6728,6 +6993,7 @@ mod tests {
             kind,
             duration_secs: secs + 5.0,
             seed,
+            ..ScenarioConfig::default()
         });
         let dt = 1.0 / 240.0;
         let mut out = Vec::new();
@@ -6785,6 +7051,7 @@ mod tests {
             kind: ScenarioKind::SprayControl,
             duration_secs: 60.0,
             seed: 5,
+            ..ScenarioConfig::default()
         });
         eng.tick(1.0 / 240.0);
         let mut now = 1_000_000;
@@ -6885,6 +7152,7 @@ mod tests {
             kind: ScenarioKind::PinpointChain,
             duration_secs: 60.0,
             seed: 11,
+            ..ScenarioConfig::default()
         });
         eng.tick(1.0 / 240.0);
         let mut prev = eng.targets()[0].center();
@@ -6947,16 +7215,19 @@ mod tests {
                 kind,
                 duration_secs: 30.0,
                 seed: 777,
+                ..ScenarioConfig::default()
             };
             let cfg_b = ScenarioConfig {
                 kind,
                 duration_secs: 30.0,
                 seed: 777,
+                ..ScenarioConfig::default()
             };
             let cfg_other = ScenarioConfig {
                 kind,
                 duration_secs: 30.0,
                 seed: 778,
+                ..ScenarioConfig::default()
             };
 
             let mut eng_a = ScenarioEngine::new(cfg_a);
@@ -6999,6 +7270,7 @@ mod tests {
                     kind,
                     duration_secs: 30.0,
                     seed: 99999,
+                    ..ScenarioConfig::default()
                 });
                 let mut diverged = false;
                 for _ in 0..20 {
@@ -7036,6 +7308,7 @@ mod tests {
             kind: ScenarioKind::Gridshot,
             duration_secs: 30.0,
             seed: 42,
+            ..ScenarioConfig::default()
         });
         assert_eq!(eng.targets().len(), 3);
 
@@ -7082,6 +7355,7 @@ mod tests {
             kind: ScenarioKind::Flick,
             duration_secs: 30.0,
             seed: 123,
+            ..ScenarioConfig::default()
         });
         assert_eq!(eng.targets().len(), 1);
         assert!(eng.targets()[0].is_anchor);
@@ -7111,6 +7385,7 @@ mod tests {
             kind: ScenarioKind::Microshot,
             duration_secs: 30.0,
             seed: 99,
+            ..ScenarioConfig::default()
         });
         assert_eq!(eng.targets().len(), 1);
 
@@ -7122,9 +7397,12 @@ mod tests {
                 ShotOutcome::Hit { .. }
             ));
             let (center, radius) = sphere_center_and_radius(eng.targets()[0].collider);
-            assert_eq!(radius, MICROSHOT_RADIUS);
-            assert!((center - MICROSHOT_CENTER).length() <= 1.05 + 1e-9);
-            assert!((center - prev).length() >= 0.40 - 1e-9);
+            assert!((radius - MICROSHOT_RADIUS).abs() < 1e-9);
+            assert!((-12.0..=-10.0).contains(&center.z));
+            assert!(
+                (center.x - MICROSHOT_CENTER.x).hypot(center.y - MICROSHOT_CENTER.y) <= 1.05 + 1e-9
+            );
+            assert!((center.x - prev.x).hypot(center.y - prev.y) >= 0.40 - 1e-9);
             prev = center;
         }
     }
@@ -7136,6 +7414,7 @@ mod tests {
             kind: ScenarioKind::Tracking,
             duration_secs: 20.0,
             seed: 7,
+            ..ScenarioConfig::default()
         });
         for _ in 0..500 {
             eng.tick(0.016);
@@ -7170,6 +7449,7 @@ mod tests {
             kind: ScenarioKind::Flick,
             duration_secs: 2.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
 
         let r1 = ray_at_target(origin, &eng.targets()[0]);
@@ -7233,6 +7513,7 @@ mod tests {
             kind: ScenarioKind::Sixshot,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         assert_eq!(six.targets().len(), 6);
         for i in 0..6 {
@@ -7248,6 +7529,7 @@ mod tests {
             kind: ScenarioKind::OneWallOneTarget,
             duration_secs: 10.0,
             seed: 2,
+            ..ScenarioConfig::default()
         });
         one.tick(2.3);
         assert_eq!(one.stats().despawns, 1);
@@ -7258,6 +7540,7 @@ mod tests {
             kind: ScenarioKind::Multiclick,
             duration_secs: 10.0,
             seed: 3,
+            ..ScenarioConfig::default()
         });
         assert_eq!(multi.targets()[0].hp, 4);
         assert!(matches!(
@@ -7289,6 +7572,7 @@ mod tests {
             kind: ScenarioKind::Controlstrafes,
             duration_secs: 10.0,
             seed: 4,
+            ..ScenarioConfig::default()
         });
         assert!(ctrl.config().kind.is_tracking());
         let c_head = Ray::new(origin, ctrl.targets()[0].aim_point() - origin);
@@ -7307,6 +7591,7 @@ mod tests {
             kind: ScenarioKind::TargetSwitch,
             duration_secs: 10.0,
             seed: 5,
+            ..ScenarioConfig::default()
         });
         assert_eq!(ts.targets().len(), 4);
         let first_id = ts.targets()[0].id;
@@ -7326,6 +7611,7 @@ mod tests {
             kind: ScenarioKind::Flick,
             duration_secs: 30.0,
             seed: 7,
+            ..ScenarioConfig::default()
         });
         // Anchor is straight ahead at (0, 1.6, -10). Start aiming slightly right (+X).
         // Undershoot: stop early to the right of target (x = +1.0)
@@ -7367,6 +7653,7 @@ mod tests {
             kind: ScenarioKind::OneWallOneTarget,
             duration_secs: 15.0,
             seed: 42,
+            ..ScenarioConfig::default()
         });
 
         // Tick 45 * 0.05 = 2.25s to trigger 1w1t LifeTimeDespawn (lifetime = 2.2s)
@@ -7461,6 +7748,7 @@ mod tests {
                 kind: ScenarioKind::OneWallOneTarget,
                 duration_secs: 20.0,
                 seed: 101,
+                ..ScenarioConfig::default()
             });
             let mut rules = base_rules;
             rules.motion = motion;
@@ -7580,7 +7868,7 @@ mod tests {
                 "gridshot",
                 ScenarioCategory::Flick,
                 3,
-                0.38,
+                GRIDSHOT_RADIUS,
                 10.0,
                 [-10.0, -10.0],
                 [-8.0, 0.0, -13.0],
@@ -7606,9 +7894,9 @@ mod tests {
                 "microshot",
                 ScenarioCategory::Flick,
                 1,
-                0.16,
+                MICROSHOT_RADIUS,
                 11.0,
-                [-11.0, -11.0],
+                [-12.0, -10.0],
                 [-8.0, 0.0, -14.0],
                 [8.0, 7.0, 6.0],
                 1,
@@ -7632,9 +7920,9 @@ mod tests {
                 "sixshot",
                 ScenarioCategory::Flick,
                 6,
-                0.12,
+                SIXSHOT_RADIUS,
                 20.5,
-                [-20.5, -20.5],
+                [-22.0, -19.0],
                 [-10.0, 0.0, -24.0],
                 [10.0, 8.0, 6.0],
                 1,
@@ -7660,7 +7948,7 @@ mod tests {
                 1,
                 0.24,
                 12.5,
-                [-12.5, -12.5],
+                [-14.0, -11.0],
                 [-9.0, 0.0, -16.0],
                 [9.0, 7.0, 6.0],
                 1,
@@ -7671,7 +7959,7 @@ mod tests {
                 "controlstrafes",
                 ScenarioCategory::Track,
                 1,
-                0.65,
+                CONTROLSTRAFES_RADIUS,
                 10.5,
                 [-10.5, -10.5],
                 [-8.0, 0.0, -14.0],
@@ -7859,6 +8147,7 @@ mod tests {
                 kind,
                 duration_secs: 30.0,
                 seed: 42,
+                ..ScenarioConfig::default()
             });
             assert_eq!(eng.targets().len(), count);
             for t in eng.targets() {
@@ -7935,6 +8224,7 @@ mod tests {
                     kind,
                     duration_secs: 60.0,
                     seed,
+                    ..ScenarioConfig::default()
                 });
                 let initial: Vec<DVec3> = eng.targets().iter().map(|t| t.center()).collect();
                 let mut max_disp = vec![0.0_f64; initial.len()];
@@ -7989,6 +8279,7 @@ mod tests {
             kind: ScenarioKind::Flick,
             duration_secs: 20.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         assert_eq!(flick.targets()[0].center(), DVec3::new(0.0, 1.6, -10.0));
 
@@ -7996,6 +8287,7 @@ mod tests {
             kind: ScenarioKind::Spidershot,
             duration_secs: 20.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         assert!(spider.targets()[0].is_anchor);
         assert_eq!(spider.targets()[0].center(), DVec3::new(0.0, 1.6, -12.0));
@@ -8012,6 +8304,7 @@ mod tests {
             kind: ScenarioKind::Headshot,
             duration_secs: 20.0,
             seed: 5,
+            ..ScenarioConfig::default()
         });
         assert_eq!(hs.targets().len(), 2);
         assert!(matches!(
@@ -8031,6 +8324,7 @@ mod tests {
             kind: ScenarioKind::Blinkshot,
             duration_secs: 20.0,
             seed: 9,
+            ..ScenarioConfig::default()
         });
         blink.tick(2.65);
         assert_eq!(blink.stats().despawns, 1);
@@ -8041,6 +8335,7 @@ mod tests {
             kind: ScenarioKind::Switchtrack,
             duration_secs: 20.0,
             seed: 11,
+            ..ScenarioConfig::default()
         });
         assert_eq!(sw.targets().len(), 3);
         let first_id = sw.targets()[0].id;
@@ -8060,6 +8355,7 @@ mod tests {
             kind: ScenarioKind::Microshot,
             duration_secs: 10.0,
             seed: 42,
+            ..ScenarioConfig::default()
         });
         let mut rules = ScenarioKind::Microshot.rules();
         rules.respawn = RespawnPolicy::OnDeath { delay_secs: 0.30 };
@@ -8107,6 +8403,7 @@ mod tests {
             kind: ScenarioKind::Pokeball,
             duration_secs: 10.0,
             seed: 7,
+            ..ScenarioConfig::default()
         });
         assert!(pb.active_rules().auto_fire);
         let r = ray_at_target(origin, &pb.targets()[0]);
@@ -8129,6 +8426,7 @@ mod tests {
             kind: ScenarioKind::ReflexFlick,
             duration_secs: 10.0,
             seed: 12,
+            ..ScenarioConfig::default()
         });
         let ttl = rf.targets()[0].remaining_lifetime_secs.unwrap();
         assert!((0.35..=0.60).contains(&ttl));
@@ -8168,6 +8466,7 @@ mod tests {
             kind: ScenarioKind::ValorantHeadPeek,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         if let Some(Collider::Sphere { radius, .. }) = val.targets()[0].head_collider() {
             assert!((radius - 0.11).abs() < 1e-9);
@@ -8180,6 +8479,7 @@ mod tests {
             kind: ScenarioKind::Cs2AngleHold,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         if let Some(Collider::Sphere { radius, .. }) = cs2.targets()[0].head_collider() {
             assert!((radius - 0.105).abs() < 1e-9);
@@ -8199,6 +8499,7 @@ mod tests {
             kind: ScenarioKind::Decisionshot,
             duration_secs: 15.0,
             seed: 5,
+            ..ScenarioConfig::default()
         });
         assert_eq!(ds.targets().len(), 1);
         assert_eq!(ds.targets()[0].color_role, Some(0));
@@ -8236,6 +8537,7 @@ mod tests {
             kind: ScenarioKind::Audiospatial,
             duration_secs: 10.0,
             seed: 9,
+            ..ScenarioConfig::default()
         });
         assert_eq!(audio_eng.pending_audio_cues().len(), 1);
         let r_a = ray_at_target(origin, &audio_eng.targets()[0]);
@@ -8251,6 +8553,7 @@ mod tests {
             kind: ScenarioKind::TargetSwitch,
             duration_secs: 10.0,
             seed: 3,
+            ..ScenarioConfig::default()
         });
         eng.set_override_rules(vec![CreatorOverrideRule {
             trigger: Trigger::OnTargetDamaged,
@@ -8334,6 +8637,7 @@ mod tests {
             kind: ScenarioKind::Centering,
             duration_secs: 10.0,
             seed: 42,
+            ..ScenarioConfig::default()
         });
         let base_timer = strafe_eng.motion_states[0].reversal_timer;
         strafe_eng.set_override_rules(vec![CreatorOverrideRule {
@@ -8373,6 +8677,7 @@ mod tests {
             kind: ScenarioKind::Pokeball,
             duration_secs: 10.0,
             seed: 7,
+            ..ScenarioConfig::default()
         });
         let r = ray_at_target(origin, &pb.targets()[0]);
         assert!(matches!(
@@ -8387,6 +8692,7 @@ mod tests {
             kind: ScenarioKind::ReflexFlick,
             duration_secs: 10.0,
             seed: 12,
+            ..ScenarioConfig::default()
         });
         let ttl = rf.targets()[0].remaining_lifetime_secs.unwrap();
         rf.tick(ttl * 0.5);
@@ -8401,6 +8707,7 @@ mod tests {
             kind: ScenarioKind::Decisionshot,
             duration_secs: 15.0,
             seed: 5,
+            ..ScenarioConfig::default()
         });
         let cue_ray = ray_at_target(origin, &ds.targets()[0]);
         assert_eq!(ds.handle_shot(&cue_ray, 100_000_000), ShotOutcome::Ignored);
@@ -8445,6 +8752,7 @@ mod tests {
             kind: ScenarioKind::Controlstrafes,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         let mut rules = eng.active_rules();
         rules.archetype = BotArchetype::Headshot { head_scale: 1.0 };
@@ -8485,6 +8793,7 @@ mod tests {
             kind: ScenarioKind::Tracking,
             duration_secs: 10.0,
             seed: 2,
+            ..ScenarioConfig::default()
         });
         let mut s_rules = sphere_eng.active_rules();
         s_rules.archetype = BotArchetype::Sphere;
@@ -8553,6 +8862,7 @@ mod tests {
             kind: ScenarioKind::Skyglider,
             duration_secs: 10.0,
             seed: 42,
+            ..ScenarioConfig::default()
         });
         // Ensure target starts far from waypoint and not about to burst.
         engine.motion_states[0].reversal_timer = 5.0;
@@ -8624,6 +8934,7 @@ mod tests {
             kind: ScenarioKind::Gridshot,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         for _ in 0..30 {
             static_eng.step_with_input(1.0 / 60.0, &move_input);
@@ -8635,6 +8946,7 @@ mod tests {
             kind: ScenarioKind::Gridshot,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         let mut custom = mv_eng.active_rules();
         custom.player_movement = true;
@@ -8683,6 +8995,7 @@ mod tests {
                 kind,
                 duration_secs: 15.0,
                 seed: 7,
+                ..ScenarioConfig::default()
             });
             assert_eq!(eng.cover_meshes().len(), rules.cover_boxes.len());
             assert!(!eng.targets().is_empty(), "{kind} must spawn targets");
@@ -8694,6 +9007,7 @@ mod tests {
             kind: ScenarioKind::AnglePeek,
             duration_secs: 10.0,
             seed: 1,
+            ..ScenarioConfig::default()
         });
         angle_eng.targets[0].collider = Collider::Sphere {
             center: DVec3::new(-1.8, 1.2, -15.0),
@@ -8732,6 +9046,7 @@ mod tests {
             kind: ScenarioKind::CrouchPeek,
             duration_secs: 10.0,
             seed: 2,
+            ..ScenarioConfig::default()
         });
         assert!(
             !crouch_eng.is_target_visible(0),
@@ -8764,6 +9079,7 @@ mod tests {
             kind: ScenarioKind::CounterStrafeTap,
             duration_secs: 10.0,
             seed: 3,
+            ..ScenarioConfig::default()
         });
         let run_input = ScenarioPlayerInput {
             right: true,
@@ -8799,6 +9115,7 @@ mod tests {
             kind: ScenarioKind::FarMicroWall,
             duration_secs: 10.0,
             seed: 4,
+            ..ScenarioConfig::default()
         });
         for t in far_eng.targets() {
             let Collider::Sphere { center, radius } = t.collider else {
@@ -8835,6 +9152,7 @@ mod tests {
                 kind,
                 duration_secs: 15.0,
                 seed: 11,
+                ..ScenarioConfig::default()
             });
             assert!(!eng.targets().is_empty(), "{kind} must spawn target");
             let mut max_speed = 0.0_f64;
@@ -8875,6 +9193,7 @@ mod tests {
             kind: ScenarioKind::Turn180Flick,
             duration_secs: 20.0,
             seed: 5,
+            ..ScenarioConfig::default()
         });
         for i in 0..6_u64 {
             let eye = turn_eng.eye();
@@ -8903,6 +9222,7 @@ mod tests {
                 kind,
                 duration_secs: 20.0,
                 seed: 9,
+                ..ScenarioConfig::default()
             });
             let mut saw_front = false;
             let mut saw_back = false;
@@ -8921,6 +9241,174 @@ mod tests {
             assert!(
                 saw_front && saw_back,
                 "{kind} should orbit full 360 (front={saw_front}, back={saw_back})"
+            );
+        }
+    }
+
+    #[test]
+    fn t13_angular_diameter_bounds_tiers_depth_variation_and_tracking_caps() {
+        // 1. Every scenario in ScenarioKind::ALL spawns targets with angular diameter >= 0.3 deg.
+        for kind in ScenarioKind::ALL {
+            for seed in [1_u64, 7, 42] {
+                let eng = ScenarioEngine::new(ScenarioConfig {
+                    kind,
+                    duration_secs: 20.0,
+                    seed,
+                    ..ScenarioConfig::default()
+                });
+                assert!(!eng.targets().is_empty(), "{kind} must spawn targets");
+                for t in eng.targets() {
+                    let (center, radius) = sphere_center_and_radius(t.collider);
+                    let dist = (center - eng.eye()).length();
+                    let deg = angular_diameter_deg(radius, dist);
+                    assert!(
+                        deg >= MIN_ANGULAR_DIAMETER_DEG - 1e-6,
+                        "{kind} seed {seed} spawned below floor: {deg:.4} deg < {MIN_ANGULAR_DIAMETER_DEG}"
+                    );
+                    if kind.is_tracking() {
+                        assert!(
+                            deg <= 5.0 + 1e-6,
+                            "tracking map {kind} exceeded 5.0 deg: {deg:.4} deg"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. FarMicroWall reaches <= 0.5 deg (and >= 0.3 deg).
+        let far_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::FarMicroWall,
+            duration_secs: 20.0,
+            seed: 5,
+            ..ScenarioConfig::default()
+        });
+        for t in far_eng.targets() {
+            let (center, radius) = sphere_center_and_radius(t.collider);
+            let deg = angular_diameter_deg(radius, (center - far_eng.eye()).length());
+            assert!(
+                (MIN_ANGULAR_DIAMETER_DEG..=0.5).contains(&deg),
+                "FarMicroWall angular diameter {deg:.4} deg out of [0.3, 0.5]"
+            );
+        }
+
+        // 3. Microshot default ~0.64 deg (0.55..=0.72), varies depth across runs, and supports tiers.
+        let mut micro_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Microshot,
+            duration_secs: 30.0,
+            seed: 12,
+            ..ScenarioConfig::default()
+        });
+        let mut seen_z = Vec::new();
+        for step in 0..16_u64 {
+            let (c, r) = sphere_center_and_radius(micro_eng.targets()[0].collider);
+            let deg = angular_diameter_deg(r, (c - micro_eng.eye()).length());
+            assert!(
+                (0.55..=0.72).contains(&deg),
+                "Microshot default angular diameter {deg:.4} deg out of [0.55, 0.72]"
+            );
+            seen_z.push(c.z);
+            let ray = ray_at_target(micro_eng.eye(), &micro_eng.targets()[0]);
+            assert!(matches!(
+                micro_eng.handle_shot(&ray, (step + 1) * 50_000_000),
+                ShotOutcome::Hit { .. }
+            ));
+        }
+        let z_min = seen_z.iter().copied().fold(f64::INFINITY, f64::min);
+        let z_max = seen_z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            z_max - z_min > 0.3,
+            "Microshot should randomize spawn depth over band, got {z_min}..{z_max}"
+        );
+
+        for (tier, expected_deg) in [
+            (TargetSizeTier::Standard, 1.0),
+            (TargetSizeTier::Small, 0.64),
+            (TargetSizeTier::FarMicro, 0.45),
+        ] {
+            let eng = ScenarioEngine::new(ScenarioConfig {
+                kind: ScenarioKind::Microshot,
+                duration_secs: 20.0,
+                seed: 3,
+                size_tier: tier,
+            });
+            let (c, r) = sphere_center_and_radius(eng.targets()[0].collider);
+            let deg = angular_diameter_deg(r, (c - eng.eye()).length());
+            assert!(
+                (deg - expected_deg).abs() < 0.02,
+                "Microshot tier {tier:?} expected ~{expected_deg} deg, got {deg:.4}"
+            );
+        }
+
+        // 4. Gridshot in 1.3..=1.7 deg with 3x3 grid intact.
+        let grid_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            duration_secs: 20.0,
+            seed: 42,
+            ..ScenarioConfig::default()
+        });
+        for t in grid_eng.targets() {
+            let (c, r) = sphere_center_and_radius(t.collider);
+            assert!((c.z - GRIDSHOT_Z).abs() < 1e-9);
+            let deg = angular_diameter_deg(r, (c - grid_eng.eye()).length());
+            assert!(
+                (1.3..=1.7).contains(&deg),
+                "Gridshot angular diameter {deg:.4} deg out of [1.3, 1.7]"
+            );
+        }
+
+        // 5. Sixshot and PinpointChain in 0.4..=0.5 deg.
+        for kind in [ScenarioKind::Sixshot, ScenarioKind::PinpointChain] {
+            let mut eng = ScenarioEngine::new(ScenarioConfig {
+                kind,
+                duration_secs: 20.0,
+                seed: 8,
+                ..ScenarioConfig::default()
+            });
+            for step in 0..8_u64 {
+                for t in eng.targets() {
+                    let (c, r) = sphere_center_and_radius(t.collider);
+                    let deg = angular_diameter_deg(r, (c - eng.eye()).length());
+                    assert!(
+                        (0.4..=0.5).contains(&deg),
+                        "{kind} angular diameter {deg:.4} deg out of [0.4, 0.5]"
+                    );
+                }
+                let ray = ray_at_target(eng.eye(), &eng.targets()[0]);
+                let _ = eng.handle_shot(&ray, (step + 1) * 50_000_000);
+            }
+        }
+
+        // 6. Previously > 5.0 deg tracking maps are reduced into 3.0..=4.0 deg.
+        for kind in [
+            ScenarioKind::CloseOrbit,
+            ScenarioKind::Controlstrafes,
+            ScenarioKind::CloseSpinTracking,
+        ] {
+            let nom_d = kind.arena_depth().nominal_distance_m;
+            let nom_deg = angular_diameter_deg(kind.rules().target_radius, nom_d);
+            assert!(
+                (3.0..=4.0).contains(&nom_deg),
+                "{kind} nominal angular diameter {nom_deg:.4} deg out of [3.0, 4.0]"
+            );
+        }
+
+        // 7. Hard 0.3 deg floor clamps sub-floor custom rules at spawn.
+        let mut tiny_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::WideWall,
+            duration_secs: 10.0,
+            seed: 1,
+            ..ScenarioConfig::default()
+        });
+        let mut tiny_rules = ScenarioKind::WideWall.rules();
+        tiny_rules.target_radius = 0.001;
+        tiny_eng.custom_rules = Some(tiny_rules);
+        tiny_eng.reset();
+        for t in tiny_eng.targets() {
+            let (c, r) = sphere_center_and_radius(t.collider);
+            let deg = angular_diameter_deg(r, (c - tiny_eng.eye()).length());
+            assert!(
+                deg >= MIN_ANGULAR_DIAMETER_DEG - 1e-6,
+                "clamped target angular diameter {deg:.4} deg < 0.3"
             );
         }
     }

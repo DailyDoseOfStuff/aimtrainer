@@ -27,6 +27,8 @@ pub struct ScriptedDriver {
     shot_count: u64,
     tracking_timer_secs: f64,
     tracking_holding: bool,
+    prev_target_aim: Option<DVec3>,
+    prev_dt_secs: f64,
 }
 
 impl ScriptedDriver {
@@ -38,6 +40,8 @@ impl ScriptedDriver {
             shot_count: 0,
             tracking_timer_secs: 0.0,
             tracking_holding: false,
+            prev_target_aim: None,
+            prev_dt_secs: 0.0,
         }
     }
 
@@ -113,7 +117,20 @@ impl ScriptedDriver {
             self.tracking_timer_secs += dt;
             let (dx, dy) = match self.profile {
                 ScriptedProfile::AimHits => match first_target_aim {
-                    Some(c) => aim_deltas_to_point_xy(camera, c, rad_x, rad_y),
+                    Some(c) => {
+                        let lead = if let Some(prev) = self.prev_target_aim
+                            && self.prev_dt_secs > 1e-6
+                            && dt > 0.0
+                            && (c - prev).length() < 2.0
+                        {
+                            c + ((c - prev) / self.prev_dt_secs) * dt
+                        } else {
+                            c
+                        };
+                        self.prev_target_aim = Some(c);
+                        self.prev_dt_secs = dt;
+                        aim_deltas_to_point_xy(camera, lead, rad_x, rad_y)
+                    }
                     None => (0.0, 0.0),
                 },
                 ScriptedProfile::Mixed => {
@@ -323,6 +340,7 @@ mod tests {
             kind,
             duration_secs,
             seed: 42,
+            ..ScenarioConfig::default()
         });
         let mut driver = ScriptedDriver::new(profile);
 
@@ -485,6 +503,7 @@ mod tests {
                 kind: ScenarioKind::Gridshot,
                 duration_secs: 1.5,
                 seed: 42,
+                ..ScenarioConfig::default()
             });
             let mut driver = ScriptedDriver::new(ScriptedProfile::AimHits);
             let mut elapsed_ns = 0_u64;

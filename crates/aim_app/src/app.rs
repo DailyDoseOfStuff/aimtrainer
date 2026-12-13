@@ -869,6 +869,7 @@ impl AimApp {
         }
         if let Some(kind) = self.ui_state.current_playlist_mode() {
             self.scenario_cfg.kind = kind;
+            self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
         }
         self.randomizer.set_config(self.sens_cfg.randomizer);
         if !self.sens_cfg.ads.enabled {
@@ -1226,6 +1227,7 @@ impl AimApp {
                 self.ui_state.playlist_results.clear();
                 if let Some(kind) = self.ui_state.current_playlist_mode() {
                     self.scenario_cfg.kind = kind;
+                    self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
                     self.start_round_with_countdown();
                 }
             }
@@ -1323,6 +1325,7 @@ impl AimApp {
                     self.ui_state.playlist_index += 1;
                     if let Some(kind) = self.ui_state.current_playlist_mode() {
                         self.scenario_cfg.kind = kind;
+                        self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
                         self.start_round_with_countdown();
                     }
                 }
@@ -1362,6 +1365,7 @@ impl AimApp {
                 self.sens_cfg = finder.current_sens_config();
                 self.randomizer.set_config(self.sens_cfg.randomizer);
                 self.scenario_cfg.kind = finder.current_scenario_kind();
+                self.scenario_cfg.size_tier = aim_core::scenario::TargetSizeTier::Default;
                 self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
                 self.ui_state.finder_session = Some(finder);
                 self.start_round_with_countdown();
@@ -1371,6 +1375,7 @@ impl AimApp {
                     self.sens_cfg = finder.current_sens_config();
                     self.randomizer.set_config(self.sens_cfg.randomizer);
                     self.scenario_cfg.kind = finder.current_scenario_kind();
+                    self.scenario_cfg.size_tier = aim_core::scenario::TargetSizeTier::Default;
                     self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
                     self.start_round_with_countdown();
                 }
@@ -1381,6 +1386,7 @@ impl AimApp {
                     self.sens_cfg = finder.current_sens_config();
                     self.randomizer.set_config(self.sens_cfg.randomizer);
                     self.scenario_cfg.kind = finder.current_scenario_kind();
+                    self.scenario_cfg.size_tier = aim_core::scenario::TargetSizeTier::Default;
                     self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
                     self.start_round_with_countdown();
                 }
@@ -1413,6 +1419,7 @@ impl AimApp {
                 self.ui_state.playlist_index = 0;
                 self.ui_state.playlist_results.clear();
                 self.scenario_cfg.kind = drill_kind;
+                self.scenario_cfg.size_tier = self.ui_state.size_tier_for(drill_kind);
                 self.start_round_with_countdown();
             }
             UiAction::ExportStatsCsv => {
