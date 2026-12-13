@@ -70,6 +70,22 @@ const DEFAULT_EYE_ORIGIN: DVec3 = DVec3::new(0.0, 1.6, 0.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CategoryGroup {
+    Precision,
+    Movement,
+}
+
+impl CategoryGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Precision => "Precision",
+            Self::Movement => "Movement",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScenarioCategory {
     Flick,
     Track,
@@ -305,6 +321,51 @@ impl ScenarioKind {
             | Self::Pokeball
             | Self::VoxTargetSwitch
             | Self::KinTS => ScenarioCategory::Switch,
+        }
+    }
+
+    pub fn category_group(self) -> CategoryGroup {
+        match self {
+            Self::Speedtrack
+            | Self::CloseFastStrafes
+            | Self::Bounce180
+            | Self::Popcorn
+            | Self::GroundPlaza
+            | Self::AirAether
+            | Self::ChaosTrack
+            | Self::Strafetrack
+            | Self::CloseOrbit
+            | Self::Skyglider => CategoryGroup::Movement,
+            Self::Gridshot
+            | Self::Flick
+            | Self::Microshot
+            | Self::Tracking
+            | Self::Sixshot
+            | Self::Spidershot
+            | Self::OneWallOneTarget
+            | Self::Controlstrafes
+            | Self::SmoothPill
+            | Self::Multiclick
+            | Self::TargetSwitch
+            | Self::Motionshot
+            | Self::Spheretrack
+            | Self::Switchtrack
+            | Self::Headshot
+            | Self::Blinkshot
+            | Self::WideWall
+            | Self::Pasu
+            | Self::Centering
+            | Self::Pokeball
+            | Self::VoxTargetSwitch
+            | Self::KinTS
+            | Self::ValorantHeadPeek
+            | Self::Cs2AngleHold
+            | Self::ReflexFlick
+            | Self::Decisionshot
+            | Self::Audiospatial
+            | Self::PinpointChain
+            | Self::SprayControl
+            | Self::HandCannon => CategoryGroup::Precision,
         }
     }
 
@@ -7504,5 +7565,39 @@ mod tests {
                 "Glider cruise speed must stay constant within segment ({spd0} vs {spd})"
             );
         }
+    }
+
+    #[test]
+    fn t9_every_scenario_has_expected_category_group() {
+        let movement = [
+            ScenarioKind::Speedtrack,
+            ScenarioKind::CloseFastStrafes,
+            ScenarioKind::Bounce180,
+            ScenarioKind::Popcorn,
+            ScenarioKind::GroundPlaza,
+            ScenarioKind::AirAether,
+            ScenarioKind::ChaosTrack,
+            ScenarioKind::Strafetrack,
+            ScenarioKind::CloseOrbit,
+            ScenarioKind::Skyglider,
+        ];
+        for kind in ScenarioKind::ALL {
+            let group = kind.category_group();
+            let expected = if movement.contains(&kind) {
+                CategoryGroup::Movement
+            } else {
+                CategoryGroup::Precision
+            };
+            assert_eq!(group, expected, "unexpected category_group for {kind:?}");
+            assert!(matches!(group.label(), "Precision" | "Movement"));
+        }
+        assert_eq!(
+            ScenarioKind::ValorantHeadPeek.category_group(),
+            CategoryGroup::Precision
+        );
+        assert_eq!(
+            ScenarioKind::Cs2AngleHold.category_group(),
+            CategoryGroup::Precision
+        );
     }
 }

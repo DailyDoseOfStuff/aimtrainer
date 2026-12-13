@@ -27,7 +27,7 @@ use crate::formats::BrushMesh;
 use crate::hit::{Collider, HitZone, Ray, intersect_aabb, intersect_capsule, intersect_sphere};
 use crate::movement::Mover;
 use crate::profile::{Game, GameProfile, Hitbox, PeekParams};
-use crate::scenario::{BotArchetype, TargetState};
+use crate::scenario::{BotArchetype, CategoryGroup, TargetState};
 
 pub const EYE_HEIGHT: f64 = 1.6;
 pub const MAX_LEVEL: u8 = 10;
@@ -506,6 +506,14 @@ impl DrillKind {
             selected
         } else {
             self.game()
+        }
+    }
+
+    /// Two-category group (`Precision` vs `Movement`). General drills follow `selected_game`.
+    pub fn category_group(self, selected_game: Game) -> CategoryGroup {
+        match self.profile_game(selected_game) {
+            Game::Valorant => CategoryGroup::Precision,
+            Game::Overwatch => CategoryGroup::Movement,
         }
     }
 
@@ -2481,5 +2489,27 @@ mod tests {
         }
         assert_eq!(d.shoot(aim), Some(HitZone::Head));
         assert_eq!(d.metrics().overshoot_pct, Some(100.0));
+    }
+
+    #[test]
+    fn t9_every_drill_has_expected_category_group() {
+        for kind in DrillKind::ALL {
+            let val_group = kind.category_group(Game::Valorant);
+            let ow_group = kind.category_group(Game::Overwatch);
+            match kind.tag() {
+                DrillTag::Valorant => {
+                    assert_eq!(val_group, CategoryGroup::Precision, "{kind:?}");
+                    assert_eq!(ow_group, CategoryGroup::Precision, "{kind:?}");
+                }
+                DrillTag::Overwatch => {
+                    assert_eq!(val_group, CategoryGroup::Movement, "{kind:?}");
+                    assert_eq!(ow_group, CategoryGroup::Movement, "{kind:?}");
+                }
+                DrillTag::General => {
+                    assert_eq!(val_group, CategoryGroup::Precision, "{kind:?}");
+                    assert_eq!(ow_group, CategoryGroup::Movement, "{kind:?}");
+                }
+            }
+        }
     }
 }
