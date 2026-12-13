@@ -4478,7 +4478,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             for (skin, frame) in WeaponSkin::ALL.iter().zip(&report.frames) {
                 let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-                for px in frame.chunks_exact(4) {
+                for px in frame.as_chunks::<4>().0 {
                     ppm.extend_from_slice(&px[..3]);
                 }
                 std::fs::write(dir.join(format!("{}.ppm", skin.as_str())), ppm).unwrap();

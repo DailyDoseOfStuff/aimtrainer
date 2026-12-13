@@ -21,7 +21,7 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 ### Errors and fixes
 | Error | Fix / status |
 |---|---|
-| Clippy `chunks_exact_to_as_chunks` at `renderer.rs:4481` | plan T5 |
+| Clippy `chunks_exact_to_as_chunks` at `renderer.rs:4481` | Fixed in T5 (`as_chunks::<4>().0`); workspace clippy clean |
 | `raw_input_manager_disabled...` test fails on this PC | Known; skipped in the check command. |
 | aim_render test failed once in parallel run | Passes alone; GPU contention, no change. |
 
@@ -32,6 +32,7 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 | T2 | done | Exposed `pub fn write_atomic` in `aim_core::profile` (guarding empty parent path), reused it in `save_user_prefs`, backed up corrupt `user_config.json` to `.bak` while setting `prefs_load_warning` / `prefs_save_blocked` so autosave never wipes a corrupt file, and debounced prefs writes in `AimApp::process_pref_save` until drag release (`!ctx.dragged_id().is_some() && !any_down()`). |
 | T3 | done | Clamped/defaulted `CrosshairBuilderConfig.color` channels in `aim_render::config` `Deserialize`, and added `sanitize_user_prefs` in `aim_app::config` for persisted `UserPrefs` so out-of-range saved values default/clamp cleanly at launch while CLI/`--config` validation remains strict. |
 | T4 | done | Cleared `peek`/`ow` to `None` in `GameProfile::save` when equal to `default_for(game)` so built-in updates flow through `peek_params`/`ow_params`, validated `weapon` against `ow_params()` even when `ow` is `None`, rejected `brawl_bots[1] > 4` in `validate_ow`, and added `DrillUi::save_profile(game)` called from `set_weapon`. |
+| T5 | done | Replaced `frame.chunks_exact(4)` with `frame.as_chunks::<4>().0` at `crates/aim_render/src/renderer.rs:4481`; `cargo clippy --workspace --all-targets -- -D warnings` passes with zero hidden warnings. |
 
 ---
 
