@@ -128,7 +128,7 @@ impl DrillUi {
             return;
         }
         p.weapon = weapon;
-        self.save_profiles();
+        self.save_profile(game);
     }
 
     pub fn history(&self, game: Game) -> &DrillHistory {
@@ -155,21 +155,26 @@ impl DrillUi {
         });
     }
 
-    pub fn save_profiles(&mut self) {
+    pub fn save_profile(&mut self, game: Game) {
         let Some(dir) = self.prefs_dir.clone() else {
             return;
         };
-        for p in &mut self.profiles {
-            match p.save(&dir) {
-                Ok(()) => self.status.push(format!(
-                    "{} profile saved to {}",
-                    p.game.name(),
-                    GameProfile::path(&dir, p.game).display()
-                )),
-                Err(e) => self
-                    .status
-                    .push(format!("{} profile not saved: {e}", p.game.name())),
-            }
+        let p = &mut self.profiles[game_idx(game)];
+        match p.save(&dir) {
+            Ok(()) => self.status.push(format!(
+                "{} profile saved to {}",
+                p.game.name(),
+                GameProfile::path(&dir, p.game).display()
+            )),
+            Err(e) => self
+                .status
+                .push(format!("{} profile not saved: {e}", p.game.name())),
+        }
+    }
+
+    pub fn save_profiles(&mut self) {
+        for game in Game::ALL {
+            self.save_profile(game);
         }
     }
 }
@@ -833,5 +838,30 @@ mod tests {
         assert_eq!(s.nav_tab, NavTab::Drills);
         assert_eq!(s.drill.game, Game::Valorant);
         assert_eq!(s.drill.category, None);
+    }
+
+    #[test]
+    fn set_weapon_saves_only_the_target_game_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t4_drills_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dui = DrillUi::load(Some(dir.clone()));
+        dui.set_weapon(Game::Overwatch, Some("revolver".into()));
+
+        assert!(
+            GameProfile::path(&dir, Game::Overwatch).exists(),
+            "overwatch profile should be saved"
+        );
+        assert!(
+            !GameProfile::path(&dir, Game::Valorant).exists(),
+            "set_weapon for Overwatch must not save Valorant profile"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -382,8 +382,8 @@ fn validate_ow(o: &OwParams) -> Result<(), String> {
         }
     }
     range_ok("bot_hp", o.bot_hp)?;
-    if o.brawl_bots[0] == 0 || o.brawl_bots[1] < o.brawl_bots[0] {
-        return Err("brawl_bots needs 1 <= min <= max".into());
+    if o.brawl_bots[0] == 0 || o.brawl_bots[1] < o.brawl_bots[0] || o.brawl_bots[1] > 4 {
+        return Err("brawl_bots needs 1 <= min <= max <= 4".into());
     }
     range_ok("close_range", o.close_range)?;
     range_ok("mid_range", o.mid_range)?;
@@ -494,9 +494,10 @@ impl GameProfile {
         }
         if let Some(o) = &self.ow {
             validate_ow(o)?;
-            if let Some(w) = &self.weapon
-                && o.weapon(w).is_none()
-            {
+        }
+        if let Some(w) = &self.weapon {
+            let valid = self.ow_params().is_some_and(|o| o.weapon(w).is_some());
+            if !valid {
                 return Err(format!("weapon '{w}' is not in ow.weapons"));
             }
         }
@@ -595,9 +596,16 @@ impl GameProfile {
         }
     }
 
-    /// Validates (clamping fov), then writes atomically.
+    /// Validates (clamping fov), omits unmodified built-in blocks, then writes atomically.
     pub fn save(&mut self, prefs_dir: &Path) -> Result<(), String> {
         self.validate()?;
+        let def = Self::default_for(self.game);
+        if self.peek.as_ref() == def.peek.as_ref() {
+            self.peek = None;
+        }
+        if self.ow.as_ref() == def.ow.as_ref() {
+            self.ow = None;
+        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(&Self::path(prefs_dir, self.game), json.as_bytes()).map_err(|e| e.to_string())
     }
@@ -773,6 +781,49 @@ mod tests {
         assert!(w.is_some());
         assert_eq!(p4, GameProfile::default_for(Game::Valorant));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t4_profile_layering_and_validation_regressions() {
+        let dir = tmp_dir("t4_layering");
+
+        // (a) Saving unmodified peek / ow blocks omits them from JSON so built-in updates flow through.
+        let mut val = GameProfile::default_for(Game::Valorant);
+        val.save(&dir).unwrap();
+        let val_json = std::fs::read_to_string(GameProfile::path(&dir, Game::Valorant)).unwrap();
+        let val_val: serde_json::Value = serde_json::from_str(&val_json).unwrap();
+        assert!(
+            val_val.get("peek").is_none(),
+            "unmodified peek block must not be serialized"
+        );
+
+        let mut ow = GameProfile::default_for(Game::Overwatch);
+        ow.save(&dir).unwrap();
+        let ow_json = std::fs::read_to_string(GameProfile::path(&dir, Game::Overwatch)).unwrap();
+        let ow_val: serde_json::Value = serde_json::from_str(&ow_json).unwrap();
+        assert!(
+            ow_val.get("ow").is_none(),
+            "unmodified ow block must not be serialized"
+        );
+
+        // (b) validate() rejects an invalid weapon even when self.ow is None.
+        let mut ow_no_block = GameProfile::default_for(Game::Overwatch);
+        ow_no_block.ow = None;
+        ow_no_block.weapon = Some("not_a_weapon".into());
+        assert!(
+            ow_no_block.validate().is_err(),
+            "invalid weapon must fail even when ow is None"
+        );
+
+        // (d) validate_ow() rejects brawl_bots[1] > 4.
+        let mut ow_bad_bots = GameProfile::default_for(Game::Overwatch);
+        ow_bad_bots.ow.as_mut().unwrap().brawl_bots = [1, 5];
+        assert!(
+            ow_bad_bots.validate().is_err(),
+            "brawl_bots[1] > 4 must be rejected"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
