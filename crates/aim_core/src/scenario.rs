@@ -18,8 +18,11 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use std::fmt;
 use std::str::FromStr;
 
-use crate::hit::{Collider, HitZone, Ray, raycast_target_zones, raycast_targets};
+use crate::formats::BrushMesh;
+use crate::hit::{Collider, HitZone, Ray, intersect_aabb, raycast_target_zones, raycast_targets};
+use crate::movement::Mover;
 use crate::physics::{HAMMER_UNIT_TO_METERS, pm_accelerate, pm_friction};
+use crate::profile::MovementParams;
 use crate::telemetry::{KINEMATIC_SAMPLE_CAPACITY, KinematicInsights};
 
 pub const HIT_FLASH_DURATION_SECS: f32 = 0.12;
@@ -67,6 +70,29 @@ const HEADSHOT_RADIUS: f64 = 0.55;
 const BLINKSHOT_RADIUS: f64 = 0.30;
 
 const DEFAULT_EYE_ORIGIN: DVec3 = DVec3::new(0.0, 1.6, 0.0);
+pub const SCENARIO_EYE_HEIGHT: f64 = 1.6;
+pub const SCENARIO_CROUCH_EYE_HEIGHT: f64 = 1.15;
+const SCENARIO_PLAYER_RADIUS: f64 = 0.35;
+
+const PRECISION_MOVEMENT: MovementParams = MovementParams {
+    run_speed: 5.4,
+    accel: 40.0,
+    stop_time: 0.15,
+    jump_speed: 4.5,
+    gravity: 13.5,
+    air_control: 0.3,
+    decay: Some([3.3, 28.6]),
+};
+
+const MOVEMENT_MOVEMENT: MovementParams = MovementParams {
+    run_speed: 5.5,
+    accel: 500.0,
+    stop_time: 0.03,
+    jump_speed: 5.0,
+    gravity: 17.5,
+    air_control: 0.4,
+    decay: None,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -851,6 +877,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::ChaosTrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -881,6 +910,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::SprayControl => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -911,6 +943,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 15,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::HandCannon => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -934,6 +969,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 30,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::PinpointChain => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -957,6 +995,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::CloseOrbit => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -987,6 +1028,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Gridshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1012,6 +1056,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Flick => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1037,6 +1084,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Microshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1060,6 +1110,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Tracking => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1089,6 +1142,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Sixshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1112,6 +1168,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Spidershot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1137,6 +1196,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::OneWallOneTarget => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1167,6 +1229,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 30,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Controlstrafes => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 1.0 },
@@ -1196,6 +1261,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 2.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::SmoothPill => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1226,6 +1294,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Multiclick => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 1.0 },
@@ -1256,6 +1327,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 25,
                 headshot_multiplier: 2.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::TargetSwitch => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1279,6 +1353,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 20,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Motionshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1308,6 +1385,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Strafetrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1336,6 +1416,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Spheretrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1364,6 +1447,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Speedtrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1392,6 +1478,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Switchtrack => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1421,6 +1510,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 20,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Headshot => ScenarioRules {
                 archetype: BotArchetype::Headshot { head_scale: 0.85 },
@@ -1451,6 +1543,9 @@ impl ScenarioKind {
                 score_kill: 100,
                 score_miss: 25,
                 headshot_multiplier: 2.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Blinkshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1480,6 +1575,9 @@ impl ScenarioKind {
                 score_kill: 160,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::WideWall => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1503,6 +1601,9 @@ impl ScenarioKind {
                 score_kill: 110,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Pasu => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1532,6 +1633,9 @@ impl ScenarioKind {
                 score_kill: 130,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Popcorn => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1561,6 +1665,9 @@ impl ScenarioKind {
                 score_kill: 130,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Bounce180 => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1590,6 +1697,9 @@ impl ScenarioKind {
                 score_kill: 140,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Centering => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1622,6 +1732,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::CloseFastStrafes => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1656,6 +1769,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::AirAether => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1687,6 +1803,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::GroundPlaza => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1721,6 +1840,9 @@ impl ScenarioKind {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Pokeball => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1747,6 +1869,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 15,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::VoxTargetSwitch => ScenarioRules {
                 archetype: BotArchetype::Pill {
@@ -1780,6 +1905,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 20,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::KinTS => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1812,6 +1940,9 @@ impl ScenarioKind {
                 score_kill: 160,
                 score_miss: 20,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::ValorantHeadPeek => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -1846,6 +1977,9 @@ impl ScenarioKind {
                 score_kill: 120,
                 score_miss: 25,
                 headshot_multiplier: 2.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Cs2AngleHold => ScenarioRules {
                 archetype: BotArchetype::Headshot {
@@ -1880,6 +2014,9 @@ impl ScenarioKind {
                 score_kill: 130,
                 score_miss: 25,
                 headshot_multiplier: 2.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::ReflexFlick => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1903,6 +2040,9 @@ impl ScenarioKind {
                 score_kill: 180,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Decisionshot => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1926,6 +2066,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 50,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             Self::Audiospatial => ScenarioRules {
                 archetype: BotArchetype::Sphere,
@@ -1949,6 +2092,9 @@ impl ScenarioKind {
                 score_kill: 150,
                 score_miss: 25,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
         }
     }
@@ -2234,6 +2380,9 @@ pub struct ScenarioRules {
     pub score_kill: i64,
     pub score_miss: i64,
     pub headshot_multiplier: f64,
+    pub player_movement: bool,
+    pub moving_inaccuracy_deg: f64,
+    pub cover_boxes: &'static [([f64; 3], [f64; 3])],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -2632,10 +2781,22 @@ impl FixedFlickRing {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScenarioPlayerInput {
+    pub forward: bool,
+    pub back: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub crouch: bool,
+    pub aim_dir: DVec3,
+}
+
 #[derive(Debug, Clone)]
 pub struct ScenarioEngine {
     config: ScenarioConfig,
     rng: SmallRng,
+    player: Mover,
     targets: Vec<TargetState>,
     occupied_slots: [usize; MAX_SCENARIO_TARGETS],
     motion_states: [TargetMotionState; MAX_SCENARIO_TARGETS],
@@ -2718,6 +2879,7 @@ impl ScenarioEngine {
         let mut engine = Self {
             config,
             rng: SmallRng::seed_from_u64(config.seed),
+            player: Mover::new(DVec3::ZERO),
             targets: Vec::with_capacity(MAX_SCENARIO_TARGETS),
             occupied_slots: [0; MAX_SCENARIO_TARGETS],
             motion_states: [TargetMotionState::default(); MAX_SCENARIO_TARGETS],
@@ -2796,6 +2958,38 @@ impl ScenarioEngine {
 
     pub fn targets(&self) -> &[TargetState] {
         &self.targets
+    }
+
+    pub fn eye(&self) -> DVec3 {
+        if self.active_rules().player_movement {
+            self.player.pos
+                + DVec3::Y
+                    * self
+                        .player
+                        .eye_height(SCENARIO_EYE_HEIGHT, SCENARIO_CROUCH_EYE_HEIGHT)
+        } else {
+            DEFAULT_EYE_ORIGIN
+        }
+    }
+
+    pub fn player_speed(&self) -> f64 {
+        if self.active_rules().player_movement {
+            self.player.horizontal_speed()
+        } else {
+            0.0
+        }
+    }
+
+    pub fn is_crouched(&self) -> bool {
+        self.active_rules().player_movement && self.player.crouched
+    }
+
+    pub fn cover_meshes(&self) -> Vec<BrushMesh> {
+        self.active_rules()
+            .cover_boxes
+            .iter()
+            .map(|&(mn, mx)| crate::drills::box_mesh(DVec3::from_array(mn), DVec3::from_array(mx)))
+            .collect()
     }
 
     pub fn stats(&self) -> &SessionStats {
@@ -3016,6 +3210,7 @@ impl ScenarioEngine {
 
     pub fn reset(&mut self) {
         self.rng = SmallRng::seed_from_u64(self.config.seed);
+        self.player = Mover::new(DVec3::ZERO);
         self.targets.clear();
         self.occupied_slots = [0; MAX_SCENARIO_TARGETS];
         self.motion_states = [TargetMotionState::default(); MAX_SCENARIO_TARGETS];
@@ -3079,6 +3274,10 @@ impl ScenarioEngine {
     }
 
     pub fn tick(&mut self, dt_secs: f64) {
+        self.step_with_input(dt_secs, &ScenarioPlayerInput::default());
+    }
+
+    pub fn step_with_input(&mut self, dt_secs: f64, input: &ScenarioPlayerInput) {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return;
         }
@@ -3109,9 +3308,85 @@ impl ScenarioEngine {
         }
 
         let rules = self.active_rules();
+        if rules.player_movement {
+            let flat_dir = glam::DVec2::new(input.aim_dir.x, input.aim_dir.z);
+            let f = if flat_dir.length_squared() > 1e-12 {
+                flat_dir.normalize()
+            } else {
+                glam::DVec2::new(0.0, -1.0)
+            };
+            let r = glam::DVec2::new(-f.y, f.x);
+            let axis = |p: bool, n: bool| f64::from(u8::from(p)) - f64::from(u8::from(n));
+            let wish = f * axis(input.forward, input.back) + r * axis(input.right, input.left);
+            let mv_params = match self.config.kind.category_group() {
+                CategoryGroup::Precision => PRECISION_MOVEMENT,
+                CategoryGroup::Movement => MOVEMENT_MOVEMENT,
+            };
+            self.player
+                .step_with_crouch(effective_dt, wish, input.jump, input.crouch, &mv_params);
+            self.clamp_player_to_arena_and_cover(&rules);
+        } else {
+            self.player = Mover::new(DVec3::ZERO);
+        }
         self.process_pending_respawns(effective_dt, rules);
         self.evaluate_tick_overrides(effective_dt);
         self.advance_motion_and_lifetimes_with_rules(effective_dt, rules);
+    }
+
+    fn clamp_player_to_arena_and_cover(&mut self, rules: &ScenarioRules) {
+        let depth = self.config.kind.arena_depth();
+        let pad = SCENARIO_PLAYER_RADIUS;
+        let min_x = (f64::from(depth.arena_bounds_min[0]) + pad).min(0.0);
+        let max_x = (f64::from(depth.arena_bounds_max[0]) - pad).max(0.0);
+        let min_z = (f64::from(depth.arena_bounds_min[2]) + pad).min(0.0);
+        let max_z = (f64::from(depth.arena_bounds_max[2]) - pad).max(0.0);
+        if self.player.pos.x < min_x || self.player.pos.x > max_x {
+            self.player.pos.x = self.player.pos.x.clamp(min_x, max_x);
+            self.player.vel.x = 0.0;
+        }
+        if self.player.pos.z < min_z || self.player.pos.z > max_z {
+            self.player.pos.z = self.player.pos.z.clamp(min_z, max_z);
+            self.player.vel.z = 0.0;
+        }
+        let max_y = (f64::from(depth.arena_bounds_max[1]) - SCENARIO_EYE_HEIGHT).max(0.0);
+        if self.player.pos.y > max_y {
+            self.player.pos.y = max_y;
+            self.player.vel.y = self.player.vel.y.min(0.0);
+        }
+
+        for &(mn, mx) in rules.cover_boxes {
+            if self.player.pos.y + SCENARIO_EYE_HEIGHT < mn[1] || self.player.pos.y > mx[1] {
+                continue;
+            }
+            let min_bx = mn[0] - pad;
+            let max_bx = mx[0] + pad;
+            let min_bz = mn[2] - pad;
+            let max_bz = mx[2] + pad;
+            if self.player.pos.x > min_bx
+                && self.player.pos.x < max_bx
+                && self.player.pos.z > min_bz
+                && self.player.pos.z < max_bz
+            {
+                let dx_lo = self.player.pos.x - min_bx;
+                let dx_hi = max_bx - self.player.pos.x;
+                let dz_lo = self.player.pos.z - min_bz;
+                let dz_hi = max_bz - self.player.pos.z;
+                let min_pen = dx_lo.min(dx_hi).min(dz_lo).min(dz_hi);
+                if (min_pen - dx_lo).abs() < 1e-12 {
+                    self.player.pos.x = min_bx;
+                    self.player.vel.x = self.player.vel.x.min(0.0);
+                } else if (min_pen - dx_hi).abs() < 1e-12 {
+                    self.player.pos.x = max_bx;
+                    self.player.vel.x = self.player.vel.x.max(0.0);
+                } else if (min_pen - dz_lo).abs() < 1e-12 {
+                    self.player.pos.z = min_bz;
+                    self.player.vel.z = self.player.vel.z.min(0.0);
+                } else {
+                    self.player.pos.z = max_bz;
+                    self.player.vel.z = self.player.vel.z.max(0.0);
+                }
+            }
+        }
     }
 
     pub fn handle_auto_fire(
@@ -3139,12 +3414,31 @@ impl ScenarioEngine {
         }
     }
 
+    fn cover_hit_distance(&self, ray: &Ray, max_dist: f64) -> Option<f64> {
+        let dir = ray.normalized_dir()?;
+        let mut best = None;
+        for &(mn, mx) in self.active_rules().cover_boxes {
+            if let Some(t) = intersect_aabb(
+                ray.origin,
+                dir,
+                DVec3::from_array(mn),
+                DVec3::from_array(mx),
+            ) && t >= 0.0
+                && t < max_dist - 1e-6
+                && best.is_none_or(|b| t < b)
+            {
+                best = Some(t);
+            }
+        }
+        best
+    }
+
     fn raycast_best_zone(
         &self,
         ray: &Ray,
         archetype: BotArchetype,
     ) -> Option<crate::hit::ZoneHitResult> {
-        if !matches!(archetype, BotArchetype::Sphere) {
+        let hit = if !matches!(archetype, BotArchetype::Sphere) {
             let mut best_zone = None;
             let mut best_dist = f64::INFINITY;
             for t in &self.targets {
@@ -3168,7 +3462,8 @@ impl ScenarioEngine {
                     zone: HitZone::Body,
                 }
             })
-        }
+        };
+        hit.filter(|h| self.cover_hit_distance(ray, h.distance).is_none())
     }
 
     pub fn handle_shot(&mut self, ray: &Ray, now_ns: u64) -> ShotOutcome {
@@ -5405,6 +5700,9 @@ impl CalibrationBattery {
                 score_kill: 0,
                 score_miss: 0,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
             BatteryPhase::PhaseAMicroClick => {
                 let d = 15.0_f64;
@@ -5434,6 +5732,9 @@ impl CalibrationBattery {
                     score_kill: 100,
                     score_miss: 25,
                     headshot_multiplier: 1.0,
+                    player_movement: false,
+                    moving_inaccuracy_deg: 0.0,
+                    cover_boxes: &[],
                 }
             }
             BatteryPhase::PhaseBWideSwitch => {
@@ -5461,6 +5762,9 @@ impl CalibrationBattery {
                     score_kill: 120,
                     score_miss: 25,
                     headshot_multiplier: 1.0,
+                    player_movement: false,
+                    moving_inaccuracy_deg: 0.0,
+                    cover_boxes: &[],
                 }
             }
             BatteryPhase::PhaseCReactiveStrafe => ScenarioRules {
@@ -5496,6 +5800,9 @@ impl CalibrationBattery {
                 score_kill: 0,
                 score_miss: 200,
                 headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
             },
         }
     }
@@ -7598,6 +7905,61 @@ mod tests {
         assert_eq!(
             ScenarioKind::Cs2AngleHold.category_group(),
             CategoryGroup::Precision
+        );
+    }
+
+    #[test]
+    fn t10_stationary_scenarios_ignore_movement_and_movement_enabled_moves_jumps_and_crouches() {
+        let move_input = ScenarioPlayerInput {
+            forward: false,
+            back: false,
+            left: false,
+            right: true,
+            jump: false,
+            crouch: true,
+            aim_dir: DVec3::NEG_Z,
+        };
+        let mut static_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            duration_secs: 10.0,
+            seed: 1,
+        });
+        for _ in 0..30 {
+            static_eng.step_with_input(1.0 / 60.0, &move_input);
+        }
+        assert_eq!(static_eng.eye(), DEFAULT_EYE_ORIGIN);
+        assert_eq!(static_eng.player_speed(), 0.0);
+
+        let mut mv_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            duration_secs: 10.0,
+            seed: 1,
+        });
+        let mut custom = mv_eng.active_rules();
+        custom.player_movement = true;
+        mv_eng.custom_rules = Some(custom);
+        for _ in 0..30 {
+            mv_eng.step_with_input(1.0 / 60.0, &move_input);
+        }
+        assert!(mv_eng.eye().x > 0.5, "moved x={}", mv_eng.eye().x);
+        assert!(
+            mv_eng.eye().y < SCENARIO_EYE_HEIGHT - 0.3,
+            "crouched eye y={}",
+            mv_eng.eye().y
+        );
+        assert!(mv_eng.is_crouched());
+        assert!(mv_eng.player_speed() > 0.5);
+
+        let jump_input = ScenarioPlayerInput {
+            jump: true,
+            crouch: false,
+            ..Default::default()
+        };
+        mv_eng.step_with_input(1.0 / 60.0, &jump_input);
+        assert!(
+            mv_eng.eye().y > SCENARIO_CROUCH_EYE_HEIGHT,
+            "jumped eye y={}",
+            mv_eng.eye().y
         );
     }
 }

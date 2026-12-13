@@ -21,8 +21,8 @@ use aim_core::replay::{
     StatsCsvRow, export_stats_csv,
 };
 use aim_core::scenario::{
-    BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScorecardMetrics,
-    SessionStats, ShotOutcome,
+    BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScenarioPlayerInput,
+    ScorecardMetrics, SessionStats, ShotOutcome,
 };
 use aim_core::sens_finder::{FINDER_MODE_CYCLE, SensFinderSession};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
@@ -243,6 +243,7 @@ struct DrillKeys {
     left: bool,
     right: bool,
     jump: bool,
+    crouch: bool,
 }
 
 impl AimApp {
@@ -789,7 +790,10 @@ impl AimApp {
         self.engine = ScenarioEngine::new(self.scenario_cfg);
         self.ads_active = self.cfg.ads_active && self.drill.is_none();
         self.randomizer.reset();
-        let cam_pos = self.drill.as_ref().map_or(default_camera_pos(), Drill::eye);
+        let cam_pos = self
+            .drill
+            .as_ref()
+            .map_or_else(|| self.engine.eye(), Drill::eye);
         self.camera = Camera::from_sensitivity_config(cam_pos, &self.sens_cfg);
         self.drill_keys = DrillKeys::default();
         self.camera
@@ -991,8 +995,22 @@ impl AimApp {
             left: k.left,
             right: k.right,
             jump: k.jump,
+            crouch: k.crouch,
             fire: self.left_mouse_held,
             aim: self.camera.ray(),
+        }
+    }
+
+    fn scenario_player_input(&self) -> ScenarioPlayerInput {
+        let k = self.drill_keys;
+        ScenarioPlayerInput {
+            forward: k.forward,
+            back: k.back,
+            left: k.left,
+            right: k.right,
+            jump: k.jump,
+            crouch: k.crouch,
+            aim_dir: self.camera.forward(),
         }
     }
 
@@ -1722,6 +1740,7 @@ impl AimApp {
                 left: a.input.left,
                 right: a.input.right,
                 jump: a.input.jump,
+                crouch: a.input.crouch,
             };
             self.left_mouse_held = a.input.fire;
             if a.shoot {
@@ -1786,7 +1805,11 @@ impl AimApp {
         {
             self.randomizer.tick(dt_secs);
             let prev_despawns = self.engine.stats().despawns;
-            self.engine.tick(dt_secs);
+            let player_input = self.scenario_player_input();
+            self.engine.step_with_input(dt_secs, &player_input);
+            if self.engine.active_rules().player_movement {
+                self.camera.position = self.engine.eye();
+            }
             if self.engine.stats().despawns > prev_despawns {
                 self.audio.emit_cue(AudioCueKind::Spawn, 0);
             }
@@ -2359,7 +2382,6 @@ impl ApplicationHandler for AimApp {
                 }
                 if !is_synthetic
                     && !self.is_scripted
-                    && self.drill.is_some()
                     && let PhysicalKey::Code(code) = key_ev.physical_key
                 {
                     let down = key_ev.state == ElementState::Pressed
@@ -2375,6 +2397,9 @@ impl ApplicationHandler for AimApp {
                         KeyCode::KeyA => k.left = down,
                         KeyCode::KeyD => k.right = down,
                         KeyCode::Space => k.jump = down,
+                        KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::KeyC => {
+                            k.crouch = down
+                        }
                         _ => {}
                     }
                 }

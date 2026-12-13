@@ -13,6 +13,9 @@ use glam::{DVec2, DVec3};
 
 use crate::profile::MovementParams;
 
+pub const CROUCH_SPEED_SCALE: f64 = 0.55;
+const CROUCH_TRANSITION_RATE: f64 = 10.0;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mover {
     pub pos: DVec3,
@@ -22,6 +25,9 @@ pub struct Mover {
     pub release: Option<(f64, f64)>,
     /// Ground height under this mover (m); `new` uses 0.
     pub floor: f64,
+    pub crouched: bool,
+    /// 0.0 = standing, 1.0 = crouched.
+    pub crouch_blend: f64,
 }
 
 impl Mover {
@@ -32,6 +38,8 @@ impl Mover {
             grounded: pos.y <= 0.0,
             release: None,
             floor: 0.0,
+            crouched: false,
+            crouch_blend: 0.0,
         }
     }
 
@@ -48,10 +56,40 @@ impl Mover {
         DVec2::new(self.vel.x, self.vel.z).length()
     }
 
+    pub fn eye_height(&self, standing_y: f64, crouch_y: f64) -> f64 {
+        standing_y + (crouch_y - standing_y) * self.crouch_blend.clamp(0.0, 1.0)
+    }
+
     pub fn step(&mut self, dt: f64, wish: DVec2, jump: bool, m: &MovementParams) {
+        self.step_with_crouch(dt, wish, jump, false, m);
+    }
+
+    pub fn step_with_crouch(
+        &mut self,
+        dt: f64,
+        wish: DVec2,
+        jump: bool,
+        crouch: bool,
+        m: &MovementParams,
+    ) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
+        self.crouched = crouch;
+        let target_blend = if crouch { 1.0 } else { 0.0 };
+        let delta = CROUCH_TRANSITION_RATE * dt;
+        if (target_blend - self.crouch_blend).abs() <= delta {
+            self.crouch_blend = target_blend;
+        } else if target_blend > self.crouch_blend {
+            self.crouch_blend += delta;
+        } else {
+            self.crouch_blend -= delta;
+        }
+        let max_speed = if crouch {
+            m.run_speed * CROUCH_SPEED_SCALE
+        } else {
+            m.run_speed
+        };
         let wish = if wish.length_squared() > 1.0 {
             wish.normalize()
         } else if wish.is_finite() {
@@ -75,9 +113,9 @@ impl Mover {
         let (target, rate) = if wish == DVec2::ZERO {
             (DVec2::ZERO, stop_decel)
         } else if v.dot(wish) < 0.0 {
-            (wish * m.run_speed, m.accel + stop_decel)
+            (wish * max_speed, m.accel + stop_decel)
         } else {
-            (wish * m.run_speed, m.accel)
+            (wish * max_speed, m.accel)
         };
         let rate = if self.grounded {
             rate
@@ -202,5 +240,30 @@ mod tests {
         ground.step(0.02, DVec2::X, false, &m);
         air.step(0.02, DVec2::X, false, &m);
         assert!(air.vel.x < ground.vel.x);
+    }
+
+    #[test]
+    fn t10_crouch_lowers_eye_height_and_scales_horizontal_speed() {
+        let m = GameProfile::default_for(Game::Valorant).movement;
+        let mut mv = Mover::new(DVec3::ZERO);
+        let stand_eye = mv.eye_height(1.6, 1.15);
+        assert!((stand_eye - 1.6).abs() < 1e-9);
+        for _ in 0..64 {
+            mv.step_with_crouch(1.0 / 64.0, DVec2::X, false, true, &m);
+        }
+        assert!(mv.crouched);
+        assert!((mv.eye_height(1.6, 1.15) - 1.15).abs() < 1e-6);
+        assert!(
+            (mv.horizontal_speed() - m.run_speed * CROUCH_SPEED_SCALE).abs() < 1e-6,
+            "crouch speed {}",
+            mv.horizontal_speed()
+        );
+        // Releasing crouch restores standing eye height and run speed.
+        for _ in 0..64 {
+            mv.step_with_crouch(1.0 / 64.0, DVec2::X, false, false, &m);
+        }
+        assert!(!mv.crouched);
+        assert!((mv.eye_height(1.6, 1.15) - 1.6).abs() < 1e-6);
+        assert!((mv.horizontal_speed() - m.run_speed).abs() < 1e-6);
     }
 }

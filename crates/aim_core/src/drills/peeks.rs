@@ -407,6 +407,7 @@ impl Drill {
             left: false,
             right: false,
             jump: false,
+            crouch: false,
             fire: false,
             aim: Ray::new(eye, hold - eye),
         };
@@ -447,6 +448,7 @@ mod tests {
             left: false,
             right: false,
             jump: false,
+            crouch: false,
             fire: false,
             aim: Ray::new(d.eye(), DVec3::NEG_Z),
         }

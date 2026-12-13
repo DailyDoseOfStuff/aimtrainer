@@ -79,11 +79,12 @@ impl SettingsSection {
 }
 
 /// Fixed key reference (no rebinding exists yet).
-pub const CONTROLS: [(&str, &str); 6] = [
+pub const CONTROLS: [(&str, &str); 7] = [
     ("Left mouse", "Fire"),
     ("Right mouse", "Aim down sights (toggle, when ADS is on)"),
-    ("W / A / S / D", "Move (drills)"),
-    ("Space", "Jump (Overwatch drills)"),
+    ("W / A / S / D", "Move (drills & movement scenarios)"),
+    ("Space", "Jump (Overwatch drills & movement scenarios)"),
+    ("Ctrl / C", "Crouch (drills & movement scenarios)"),
     ("Esc", "Pause, or back out of a menu"),
     ("Mouse", "Look (raw input)"),
 ];
