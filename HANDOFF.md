@@ -25,6 +25,11 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 | `raw_input_manager_disabled...` test fails on this PC | Known; skipped in the check command. |
 | aim_render test failed once in parallel run | Passes alone; GPU contention, no change. |
 
+### Task status & choices (plan.md T1–T23)
+| Task | Status | Notes / Choices |
+|---|---|---|
+| T1 | done | Custom `Deserialize` for `UserPrefs` via `RawUserPrefs` (`Option<serde_json::Value>` per field) falling back per-field to `UserPrefs::default()` instead of `T::default()` so scalar defaults (`dpi`, `fov_deg`, `duration_secs`, `game`, etc.) stay valid. |
+
 ---
 
 ## Previous handoff: build & parity pass

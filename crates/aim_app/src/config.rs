@@ -187,8 +187,7 @@ impl HudMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct UserPrefs {
     pub game: String,
     pub in_game_sens: f64,
@@ -207,6 +206,61 @@ pub struct UserPrefs {
     pub ui_scale: UiScaleSetting,
     pub hud_mode: HudMode,
     pub weapon: WeaponKind,
+}
+
+impl<'de> Deserialize<'de> for UserPrefs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct RawUserPrefs {
+            game: Option<serde_json::Value>,
+            in_game_sens: Option<serde_json::Value>,
+            dpi: Option<serde_json::Value>,
+            r6_multiplier: Option<serde_json::Value>,
+            fov_deg: Option<serde_json::Value>,
+            invert_y: Option<serde_json::Value>,
+            ads: Option<serde_json::Value>,
+            randomizer: Option<serde_json::Value>,
+            duration_secs: Option<serde_json::Value>,
+            countdown_secs: Option<serde_json::Value>,
+            crosshair: Option<serde_json::Value>,
+            cosmetics: Option<serde_json::Value>,
+            render_options: Option<serde_json::Value>,
+            audio: Option<serde_json::Value>,
+            ui_scale: Option<serde_json::Value>,
+            hud_mode: Option<serde_json::Value>,
+            weapon: Option<serde_json::Value>,
+        }
+
+        fn field_or<T: serde::de::DeserializeOwned>(
+            val: Option<serde_json::Value>,
+            fallback: T,
+        ) -> T {
+            val.and_then(|v| T::deserialize(v).ok()).unwrap_or(fallback)
+        }
+
+        let raw = RawUserPrefs::deserialize(deserializer)?;
+        let def = Self::default();
+        Ok(Self {
+            game: field_or(raw.game, def.game),
+            in_game_sens: field_or(raw.in_game_sens, def.in_game_sens),
+            dpi: field_or(raw.dpi, def.dpi),
+            r6_multiplier: field_or(raw.r6_multiplier, def.r6_multiplier),
+            fov_deg: field_or(raw.fov_deg, def.fov_deg),
+            invert_y: field_or(raw.invert_y, def.invert_y),
+            ads: field_or(raw.ads, def.ads),
+            randomizer: field_or(raw.randomizer, def.randomizer),
+            duration_secs: field_or(raw.duration_secs, def.duration_secs),
+            countdown_secs: field_or(raw.countdown_secs, def.countdown_secs),
+            crosshair: field_or(raw.crosshair, def.crosshair),
+            cosmetics: field_or(raw.cosmetics, def.cosmetics),
+            render_options: field_or(raw.render_options, def.render_options),
+            audio: field_or(raw.audio, def.audio),
+            ui_scale: field_or(raw.ui_scale, def.ui_scale),
+            hud_mode: field_or(raw.hud_mode, def.hud_mode),
+            weapon: field_or(raw.weapon, def.weapon),
+        })
+    }
 }
 
 impl Default for UserPrefs {
@@ -2386,5 +2440,38 @@ entity
 
         assert!(parse_and_load(&args(&["--battery-step-ratio", "1.5"])).is_err());
         assert!(parse_and_load(&args(&["--load-map", "does_not_exist.map"])).is_err());
+    }
+
+    #[test]
+    fn lenient_user_prefs_preserves_valid_fields_on_unknown_enums_and_bad_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let raw = r#"{
+            "dpi": 1600,
+            "in_game_sens": 0.42,
+            "weapon": "Shotgun",
+            "hud_mode": "Unknown",
+            "ui_scale": "Huge",
+            "invert_y": "not_a_bool"
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let loaded = load_user_prefs(&path).expect("partial prefs should still load");
+        assert_eq!(loaded.dpi, 1600.0);
+        assert_eq!(loaded.in_game_sens, 0.42);
+        assert_eq!(loaded.weapon, WeaponKind::Classic);
+        assert_eq!(loaded.hud_mode, HudMode::Standard);
+        assert_eq!(loaded.ui_scale, UiScaleSetting::Auto);
+        assert!(!loaded.invert_y);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
