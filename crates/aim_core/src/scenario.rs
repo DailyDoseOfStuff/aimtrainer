@@ -216,6 +216,12 @@ pub enum ScenarioKind {
     CounterStrafeTap,
     HeadLevelAngleHold,
     FarMicroWall,
+    VerticalArcFlyer,
+    Orbit360Tracking,
+    DashBlinkTarget,
+    Turn180Flick,
+    WallRiderArcs,
+    CloseSpinTracking,
 }
 
 impl ScenarioKind {
@@ -243,7 +249,7 @@ impl ScenarioKind {
         Self::Blinkshot,
     ];
 
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 52] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -290,6 +296,12 @@ impl ScenarioKind {
         Self::CounterStrafeTap,
         Self::HeadLevelAngleHold,
         Self::FarMicroWall,
+        Self::VerticalArcFlyer,
+        Self::Orbit360Tracking,
+        Self::DashBlinkTarget,
+        Self::Turn180Flick,
+        Self::WallRiderArcs,
+        Self::CloseSpinTracking,
     ];
 
     /// Recoil practice: each one plays with a fixed recoil profile.
@@ -351,6 +363,12 @@ impl ScenarioKind {
             Self::CounterStrafeTap => "counter_strafe_tap",
             Self::HeadLevelAngleHold => "head_level_angle_hold",
             Self::FarMicroWall => "far_micro_wall",
+            Self::VerticalArcFlyer => "vertical_arc_flyer",
+            Self::Orbit360Tracking => "orbit_360_tracking",
+            Self::DashBlinkTarget => "dash_blink_target",
+            Self::Turn180Flick => "turn_180_flick",
+            Self::WallRiderArcs => "wall_rider_arcs",
+            Self::CloseSpinTracking => "close_spin_tracking",
         }
     }
 
@@ -382,7 +400,8 @@ impl ScenarioKind {
             | Self::CrouchPeek
             | Self::CounterStrafeTap
             | Self::HeadLevelAngleHold
-            | Self::FarMicroWall => ScenarioCategory::Flick,
+            | Self::FarMicroWall
+            | Self::Turn180Flick => ScenarioCategory::Flick,
             Self::Tracking
             | Self::Controlstrafes
             | Self::SmoothPill
@@ -395,7 +414,12 @@ impl ScenarioKind {
             | Self::GroundPlaza
             | Self::Skyglider
             | Self::ChaosTrack
-            | Self::CloseOrbit => ScenarioCategory::Track,
+            | Self::CloseOrbit
+            | Self::VerticalArcFlyer
+            | Self::Orbit360Tracking
+            | Self::DashBlinkTarget
+            | Self::WallRiderArcs
+            | Self::CloseSpinTracking => ScenarioCategory::Track,
             Self::Multiclick
             | Self::TargetSwitch
             | Self::Switchtrack
@@ -416,7 +440,13 @@ impl ScenarioKind {
             | Self::ChaosTrack
             | Self::Strafetrack
             | Self::CloseOrbit
-            | Self::Skyglider => CategoryGroup::Movement,
+            | Self::Skyglider
+            | Self::VerticalArcFlyer
+            | Self::Orbit360Tracking
+            | Self::DashBlinkTarget
+            | Self::Turn180Flick
+            | Self::WallRiderArcs
+            | Self::CloseSpinTracking => CategoryGroup::Movement,
             Self::Gridshot
             | Self::Flick
             | Self::Microshot
@@ -504,6 +534,12 @@ impl ScenarioKind {
             Self::CounterStrafeTap => "Counter-Strafe Tap",
             Self::HeadLevelAngleHold => "Head-Level Angle Hold",
             Self::FarMicroWall => "Far Micro Wall",
+            Self::VerticalArcFlyer => "Vertical Arc Flyer",
+            Self::Orbit360Tracking => "360 Orbit Tracking",
+            Self::DashBlinkTarget => "Dash & Blink Target",
+            Self::Turn180Flick => "180 Turn-Around Flick",
+            Self::WallRiderArcs => "Wall-Rider Arcs",
+            Self::CloseSpinTracking => "Close-Range Spin Tracking",
         }
     }
 
@@ -561,6 +597,12 @@ impl ScenarioKind {
                 "Hold a head-height angle beside cover as targets swing out"
             }
             Self::FarMicroWall => "Long-range 30m precision wall with sub-0.5 degree targets",
+            Self::VerticalArcFlyer => "High-ceiling open arena with soaring vertical arc flyers",
+            Self::Orbit360Tracking => "Full 360-degree continuous orbital tracking with reversals",
+            Self::DashBlinkTarget => "Open arena strafer executing high-speed dash-blink bursts",
+            Self::Turn180Flick => "Targets spawn 180 degrees behind you to train rapid turn flicks",
+            Self::WallRiderArcs => "Wide arena with curved high-speed wall-skimming arcs",
+            Self::CloseSpinTracking => "Close-range 4m high-angular-velocity 360 spin tracking",
         }
     }
 
@@ -751,6 +793,30 @@ impl ScenarioKind {
                 "Long-range sub-0.5 degree micro-precision across a 30m range",
                 "Steady grip · >=90% acc at 30m",
             ),
+            Self::VerticalArcFlyer => (
+                "Full vertical pitch tracking on high-arcing airborne targets",
+                "Smooth climb & fall · High OTR",
+            ),
+            Self::Orbit360Tracking => (
+                "Uninterrupted 360-degree mouse reset and wraparound tracking",
+                "Stay centered through full spins",
+            ),
+            Self::DashBlinkTarget => (
+                "Rapid re-acquisition after high-velocity dash bursts",
+                "Snap back on target after bursts",
+            ),
+            Self::Turn180Flick => (
+                "Fast 180-degree turns and immediate rear target acquisition",
+                "Clean 180 stop · Low under-rotation",
+            ),
+            Self::WallRiderArcs => (
+                "Sweeping curved arc tracking with vertical wall climbs",
+                "Match curved speed & elevation",
+            ),
+            Self::CloseSpinTracking => (
+                "High angular-velocity close-quarters tracking around your position",
+                "Keep up at 4m 360 spin speeds",
+            ),
         }
     }
 
@@ -921,11 +987,41 @@ impl ScenarioKind {
                 nominal_distance_m: 11.0,
                 depth_range_m: [-12.0, -10.0],
             },
-            Self::Audiospatial => ArenaDepthConfig {
-                arena_bounds_min: [-16.0, 0.0, -16.0],
-                arena_bounds_max: [16.0, 8.0, 16.0],
+            Self::Audiospatial | Self::Turn180Flick => ArenaDepthConfig {
+                arena_bounds_min: [-18.0, 0.0, -18.0],
+                arena_bounds_max: [18.0, 12.0, 18.0],
                 nominal_distance_m: 12.0,
                 depth_range_m: [-14.0, 14.0],
+            },
+            Self::VerticalArcFlyer => ArenaDepthConfig {
+                arena_bounds_min: [-16.0, 0.0, -28.0],
+                arena_bounds_max: [16.0, 18.0, 10.0],
+                nominal_distance_m: 16.0,
+                depth_range_m: [-22.0, -10.0],
+            },
+            Self::Orbit360Tracking => ArenaDepthConfig {
+                arena_bounds_min: [-16.0, 0.0, -16.0],
+                arena_bounds_max: [16.0, 12.0, 16.0],
+                nominal_distance_m: 9.5,
+                depth_range_m: [-12.0, 12.0],
+            },
+            Self::DashBlinkTarget => ArenaDepthConfig {
+                arena_bounds_min: [-16.0, 0.0, -26.0],
+                arena_bounds_max: [16.0, 12.0, 10.0],
+                nominal_distance_m: 15.0,
+                depth_range_m: [-22.0, -8.0],
+            },
+            Self::WallRiderArcs => ArenaDepthConfig {
+                arena_bounds_min: [-16.0, 0.0, -24.0],
+                arena_bounds_max: [16.0, 12.0, 8.0],
+                nominal_distance_m: 14.0,
+                depth_range_m: [-20.0, -8.0],
+            },
+            Self::CloseSpinTracking => ArenaDepthConfig {
+                arena_bounds_min: [-12.0, 0.0, -12.0],
+                arena_bounds_max: [12.0, 9.0, 12.0],
+                nominal_distance_m: 4.0,
+                depth_range_m: [-5.0, 5.0],
             },
         }
     }
@@ -955,6 +1051,11 @@ impl ScenarioKind {
                 | Self::Skyglider
                 | Self::ChaosTrack
                 | Self::CloseOrbit
+                | Self::VerticalArcFlyer
+                | Self::Orbit360Tracking
+                | Self::DashBlinkTarget
+                | Self::WallRiderArcs
+                | Self::CloseSpinTracking
         )
     }
 
@@ -2402,6 +2503,212 @@ impl ScenarioKind {
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &FAR_MICRO_WALL_COVER,
             },
+            Self::VerticalArcFlyer => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.36,
+                    height: 1.75,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 6.0, -16.0),
+                    radius: 0.36,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Glider {
+                    cruise_range: [5.5, 8.5],
+                    boost_speed: 14.5,
+                    boost_interval_range: [0.7, 1.5],
+                    gravity: 6.0,
+                    hover_y: 8.5,
+                    bounds_min: DVec3::new(-11.0, 2.0, -22.0),
+                    bounds_max: DVec3::new(11.0, 15.0, -10.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.36,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+            },
+            Self::Orbit360Tracking => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.36,
+                    height: 1.75,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 2.6, -9.5),
+                    radius: 0.36,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Whirl {
+                    anchor: DEFAULT_EYE_ORIGIN,
+                    radius_range: [7.5, 11.5],
+                    angular_speed_range: [1.0, 1.8],
+                    arc_half_rad: std::f64::consts::PI,
+                    flip_interval_range: [0.8, 2.0],
+                    bob_amp: 1.8,
+                    base_y: 2.6,
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.36,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+            },
+            Self::DashBlinkTarget => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.34,
+                    height: 1.70,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 2.0, -15.0),
+                    radius: 0.34,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Chaos {
+                    speed_range: [4.5, 6.5],
+                    flip_interval_range: [0.35, 0.75],
+                    dash_chance: 0.35,
+                    dash_speed: 24.0,
+                    snap_rate: 32.0,
+                    bounds_min: DVec3::new(-12.0, 1.2, -22.0),
+                    bounds_max: DVec3::new(12.0, 8.0, -8.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.34,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+            },
+            Self::Turn180Flick => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Ring360 {
+                    center: DEFAULT_EYE_ORIGIN,
+                    radius_range: [9.0, 13.5],
+                    height_range: [1.1, 3.2],
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.36,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 170,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+            },
+            Self::WallRiderArcs => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.36,
+                    height: 1.75,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 4.5, -18.5),
+                    radius: 0.36,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Whirl {
+                    anchor: DVec3::new(0.0, 1.6, -6.0),
+                    radius_range: [11.0, 14.0],
+                    angular_speed_range: [0.85, 1.35],
+                    arc_half_rad: 1.45,
+                    flip_interval_range: [0.8, 1.8],
+                    bob_amp: 3.4,
+                    base_y: 4.5,
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.36,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+            },
+            Self::CloseSpinTracking => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.28,
+                    height: 1.60,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.75, -4.0),
+                    radius: 0.28,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Whirl {
+                    anchor: DEFAULT_EYE_ORIGIN,
+                    radius_range: [3.2, 4.8],
+                    angular_speed_range: [2.2, 3.8],
+                    arc_half_rad: std::f64::consts::PI,
+                    flip_interval_range: [0.45, 1.15],
+                    bob_amp: 1.1,
+                    base_y: 1.75,
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.28,
+                max_hp: 3500,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+            },
         }
     }
 }
@@ -2487,6 +2794,20 @@ impl FromStr for ScenarioKind {
                 Ok(Self::HeadLevelAngleHold)
             }
             "far_micro_wall" | "far-micro-wall" | "farmicrowall" => Ok(Self::FarMicroWall),
+            "vertical_arc_flyer" | "vertical-arc-flyer" | "verticalarcflyer" => {
+                Ok(Self::VerticalArcFlyer)
+            }
+            "orbit_360_tracking" | "orbit-360-tracking" | "orbit360tracking" => {
+                Ok(Self::Orbit360Tracking)
+            }
+            "dash_blink_target" | "dash-blink-target" | "dashblinktarget" => {
+                Ok(Self::DashBlinkTarget)
+            }
+            "turn_180_flick" | "turn-180-flick" | "turn180flick" => Ok(Self::Turn180Flick),
+            "wall_rider_arcs" | "wall-rider-arcs" | "wallriderarcs" => Ok(Self::WallRiderArcs),
+            "close_spin_tracking" | "close-spin-tracking" | "closespintracking" => {
+                Ok(Self::CloseSpinTracking)
+            }
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -5227,10 +5548,25 @@ impl ScenarioEngine {
                 radius_range,
                 height_range,
             } => {
-                let az = self.rng.random_range(0.0..TAU);
+                let az = if self.config.kind == ScenarioKind::Turn180Flick {
+                    let cur_yaw = self.prev_aim_dir.x.atan2(-self.prev_aim_dir.z);
+                    cur_yaw
+                        + std::f64::consts::PI
+                        + self.rng.random_range(
+                            -std::f64::consts::FRAC_PI_4..=std::f64::consts::FRAC_PI_4,
+                        )
+                } else {
+                    self.rng.random_range(0.0..TAU)
+                };
+                let c = if self.config.kind == ScenarioKind::Turn180Flick {
+                    let eye = self.eye();
+                    DVec3::new(eye.x, center.y, eye.z)
+                } else {
+                    center
+                };
                 let r = self.rng.random_range(radius_range[0]..=radius_range[1]);
                 let y = self.rng.random_range(height_range[0]..=height_range[1]);
-                DVec3::new(center.x + r * az.sin(), y, center.z - r * az.cos())
+                DVec3::new(c.x + r * az.sin(), y, c.z - r * az.cos())
             }
         }
     }
@@ -5659,16 +5995,21 @@ impl ScenarioEngine {
                             .random_range(flip_interval_range[0]..=flip_interval_range[1]);
                     }
                     st.phase_rad += st.ang_speed * effective_dt;
-                    let lo = -FRAC_PI_2 - arc_half_rad;
-                    let hi = -FRAC_PI_2 + arc_half_rad;
-                    if st.phase_rad < lo {
-                        st.phase_rad = lo;
-                        st.orbit_dir = 1.0;
-                        st.ang_speed = st.ang_speed.abs();
-                    } else if st.phase_rad > hi {
-                        st.phase_rad = hi;
-                        st.orbit_dir = -1.0;
-                        st.ang_speed = -st.ang_speed.abs();
+                    if arc_half_rad >= std::f64::consts::PI - 1e-6 {
+                        st.phase_rad = (st.phase_rad + std::f64::consts::PI).rem_euclid(TAU)
+                            - std::f64::consts::PI;
+                    } else {
+                        let lo = -FRAC_PI_2 - arc_half_rad;
+                        let hi = -FRAC_PI_2 + arc_half_rad;
+                        if st.phase_rad < lo {
+                            st.phase_rad = lo;
+                            st.orbit_dir = 1.0;
+                            st.ang_speed = st.ang_speed.abs();
+                        } else if st.phase_rad > hi {
+                            st.phase_rad = hi;
+                            st.orbit_dir = -1.0;
+                            st.ang_speed = -st.ang_speed.abs();
+                        }
                     }
                     st.bob_phase = (st.bob_phase + 1.7 * effective_dt).rem_euclid(TAU);
                     let mid_r = (radius_range[0] + radius_range[1]) * 0.5;
@@ -7203,7 +7544,7 @@ mod tests {
     #[test]
     fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
         assert_eq!(ScenarioKind::PARITY_18.len(), 18);
-        assert_eq!(ScenarioKind::ALL.len(), 46);
+        assert_eq!(ScenarioKind::ALL.len(), 52);
 
         struct ParityRow {
             kind: ScenarioKind,
@@ -8174,7 +8515,7 @@ mod tests {
 
     #[test]
     fn arena_depth_bounds_valid_for_all_40_scenarios() {
-        assert_eq!(ScenarioKind::ALL.len(), 46);
+        assert_eq!(ScenarioKind::ALL.len(), 52);
         for kind in ScenarioKind::ALL {
             let depth = kind.arena_depth();
             for axis in 0..3 {
@@ -8241,6 +8582,12 @@ mod tests {
             ScenarioKind::Strafetrack,
             ScenarioKind::CloseOrbit,
             ScenarioKind::Skyglider,
+            ScenarioKind::VerticalArcFlyer,
+            ScenarioKind::Orbit360Tracking,
+            ScenarioKind::DashBlinkTarget,
+            ScenarioKind::Turn180Flick,
+            ScenarioKind::WallRiderArcs,
+            ScenarioKind::CloseSpinTracking,
         ];
         for kind in ScenarioKind::ALL {
             let group = kind.category_group();
@@ -8462,6 +8809,118 @@ mod tests {
             assert!(
                 (0.3..=0.5).contains(&ang_deg),
                 "FarMicroWall angular diameter {ang_deg:.4} deg out of [0.3, 0.5]"
+            );
+        }
+    }
+
+    #[test]
+    fn t12_movement_maps_spawn_in_large_arenas_and_satisfy_motion_contracts() {
+        let movement_maps = [
+            ScenarioKind::VerticalArcFlyer,
+            ScenarioKind::Orbit360Tracking,
+            ScenarioKind::DashBlinkTarget,
+            ScenarioKind::Turn180Flick,
+            ScenarioKind::WallRiderArcs,
+            ScenarioKind::CloseSpinTracking,
+        ];
+        for kind in movement_maps {
+            assert_eq!(kind.category_group(), CategoryGroup::Movement);
+            assert_eq!(ScenarioKind::from_str(kind.as_str()).unwrap(), kind);
+            let depth = kind.arena_depth();
+            assert!(
+                depth.arena_bounds_max[0] - depth.arena_bounds_min[0] >= 24.0,
+                "{kind} arena too narrow"
+            );
+            let mut eng = ScenarioEngine::new(ScenarioConfig {
+                kind,
+                duration_secs: 15.0,
+                seed: 11,
+            });
+            assert!(!eng.targets().is_empty(), "{kind} must spawn target");
+            let mut max_speed = 0.0_f64;
+            let mut max_y = 0.0_f64;
+            let mut min_y = f64::INFINITY;
+            for i in 0..240 {
+                eng.tick(1.0 / 60.0);
+                let c = eng.targets()[0].center();
+                assert!(
+                    c.x >= f64::from(depth.arena_bounds_min[0]) - 0.1
+                        && c.x <= f64::from(depth.arena_bounds_max[0]) + 0.1
+                        && c.y >= f64::from(depth.arena_bounds_min[1]) - 0.1
+                        && c.y <= f64::from(depth.arena_bounds_max[1]) + 0.1
+                        && c.z >= f64::from(depth.arena_bounds_min[2]) - 0.1
+                        && c.z <= f64::from(depth.arena_bounds_max[2]) + 0.1,
+                    "{kind} step {i} escaped arena: {c:?}"
+                );
+                max_speed = max_speed.max(eng.motion_states[0].vel.length());
+                max_y = max_y.max(c.y);
+                min_y = min_y.min(c.y);
+            }
+            if kind == ScenarioKind::VerticalArcFlyer {
+                assert!(
+                    max_y - min_y >= 2.0,
+                    "VerticalArcFlyer should arc vertically ({min_y}..{max_y})"
+                );
+            }
+            if kind == ScenarioKind::DashBlinkTarget {
+                assert!(
+                    max_speed >= 15.0,
+                    "DashBlinkTarget should burst >= 15 m/s, got {max_speed}"
+                );
+            }
+        }
+
+        // Turn180Flick spawns behind current facing (180 +/- 45 deg)
+        let mut turn_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Turn180Flick,
+            duration_secs: 20.0,
+            seed: 5,
+        });
+        for i in 0..6_u64 {
+            let eye = turn_eng.eye();
+            let tgt = turn_eng.targets()[0].center();
+            let to_tgt = DVec3::new(tgt.x - eye.x, 0.0, tgt.z - eye.z).normalize();
+            let prev_fwd =
+                DVec3::new(turn_eng.prev_aim_dir.x, 0.0, turn_eng.prev_aim_dir.z).normalize();
+            let cos_ang = to_tgt.dot(prev_fwd);
+            assert!(
+                cos_ang <= (-135.0_f64.to_radians().cos() + 1e-6),
+                "Turn180Flick target {i} did not spawn behind player (cos={cos_ang})"
+            );
+            let ray = Ray::new(eye, (tgt - eye).normalize());
+            assert!(matches!(
+                turn_eng.handle_shot(&ray, (i + 1) * 100_000_000),
+                ShotOutcome::Hit { .. }
+            ));
+        }
+
+        // Orbit360Tracking and CloseSpinTracking wrap continuously past 180 deg
+        for (kind, max_r) in [
+            (ScenarioKind::Orbit360Tracking, 12.0),
+            (ScenarioKind::CloseSpinTracking, 5.2),
+        ] {
+            let mut eng = ScenarioEngine::new(ScenarioConfig {
+                kind,
+                duration_secs: 20.0,
+                seed: 9,
+            });
+            let mut saw_front = false;
+            let mut saw_back = false;
+            for _ in 0..600 {
+                eng.tick(1.0 / 60.0);
+                let c = eng.targets()[0].center();
+                let horiz = ((c.x - eng.eye().x).powi(2) + (c.z - eng.eye().z).powi(2)).sqrt();
+                assert!(horiz <= max_r, "{kind} radius {horiz} > {max_r}");
+                if c.z < -0.5 {
+                    saw_front = true;
+                }
+                if c.z > 0.5 {
+                    saw_back = true;
+                }
+            }
+            assert!(
+                saw_front && saw_back,
+                "{kind} should orbit full 360 (front={saw_front}, back={saw_back})"
             );
         }
     }

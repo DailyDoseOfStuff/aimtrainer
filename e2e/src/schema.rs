@@ -441,7 +441,7 @@ pub fn normalize_game_name(raw: &str) -> String {
     }
 }
 
-pub const ALL_SCENARIO_SLUGS: [&str; 34] = [
+pub const ALL_SCENARIO_SLUGS: [&str; 52] = [
     "gridshot",
     "flick",
     "microshot",
@@ -476,12 +476,24 @@ pub const ALL_SCENARIO_SLUGS: [&str; 34] = [
     "reflex_flick",
     "decisionshot",
     "audiospatial",
+    "skyglider",
+    "chaos_track",
+    "pinpoint_chain",
+    "close_orbit",
+    "spray_control",
+    "hand_cannon",
     "angle_peek",
     "jiggle_peek",
     "crouch_peek",
     "counter_strafe_tap",
     "head_level_angle_hold",
     "far_micro_wall",
+    "vertical_arc_flyer",
+    "orbit_360_tracking",
+    "dash_blink_target",
+    "turn_180_flick",
+    "wall_rider_arcs",
+    "close_spin_tracking",
 ];
 
 pub fn normalize_scenario_name(raw: &str) -> String {
@@ -528,6 +540,18 @@ pub fn normalize_scenario_name(raw: &str) -> String {
         "counterstrafetap" => "counter_strafe_tap".to_string(),
         "headlevelanglehold" => "head_level_angle_hold".to_string(),
         "farmicrowall" => "far_micro_wall".to_string(),
+        "skyglider" | "glider" => "skyglider".to_string(),
+        "chaostrack" | "chaos" => "chaos_track".to_string(),
+        "pinpointchain" | "pinpoint" => "pinpoint_chain".to_string(),
+        "closeorbit" | "orbit" => "close_orbit".to_string(),
+        "spraycontrol" | "spray" => "spray_control".to_string(),
+        "handcannon" | "cannon" => "hand_cannon".to_string(),
+        "verticalarcflyer" => "vertical_arc_flyer".to_string(),
+        "orbit360tracking" => "orbit_360_tracking".to_string(),
+        "dashblinktarget" => "dash_blink_target".to_string(),
+        "turn180flick" => "turn_180_flick".to_string(),
+        "wallriderarcs" => "wall_rider_arcs".to_string(),
+        "closespintracking" => "close_spin_tracking".to_string(),
         other => other.to_string(),
     }
 }
