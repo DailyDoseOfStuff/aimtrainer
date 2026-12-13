@@ -340,6 +340,9 @@ impl Drill {
     /// its head height, time below crouched head height (floor) or at chest height, and
     /// the squared angle to its head point (corner glue).
     pub(super) fn grade_placement(&mut self, dt: f64, input: &DrillInput) {
+        if self.bots.iter().any(|b| self.visible(b)) {
+            return;
+        }
         let eye = self.eye();
         let (hy, _) = self.heights(false);
         let floor_y = self.hitbox.crouch_head_y.unwrap_or(hy * 0.75);
@@ -677,5 +680,41 @@ mod tests {
         assert!(m.corner_glue_rms_deg.unwrap() < 0.01);
         assert_eq!(m.floor_pct, Some(0.0));
         assert_eq!(m.chest_pct, Some(0.0));
+    }
+
+    #[test]
+    fn t7_6_elevation_preaim_does_not_count_visible_bot_aim_as_chest() {
+        let mut d = Drill::new(
+            DrillKind::ElevationPreAim,
+            GameProfile::default_for(Game::Valorant),
+            1,
+            7,
+            30.0,
+        );
+        let hy = d.heights(false).0;
+        let mut saw_visible = false;
+        while !d.is_finished() {
+            let eye = d.eye();
+            let mut a = d.autopilot();
+            if let Some(b) = d.bots.first()
+                && !d.visible(b)
+            {
+                // Hold the elevated corner at head height while no bot is visible.
+                a.input.aim = Ray::new(eye, b.aux + DVec3::Y * hy - eye);
+            } else if d.bots.iter().any(|b| d.visible(b)) {
+                saw_visible = true;
+            }
+            d.tick(1.0 / 120.0, &a.input);
+            if a.shoot {
+                d.shoot(a.input.aim);
+            }
+        }
+        assert!(saw_visible);
+        let m = d.metrics();
+        assert_eq!(
+            m.chest_pct,
+            Some(0.0),
+            "aiming at visible elevated bot must not count as chest pre-aim: {m:?}"
+        );
     }
 }

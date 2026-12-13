@@ -750,7 +750,9 @@ impl AimApp {
     }
 
     fn apply_kick(&mut self, kick: Kick) {
-        apply_view_kick(&mut self.camera, kick.yaw_deg, kick.pitch_deg);
+        let [_, applied_pitch] = apply_view_kick(&mut self.camera, kick.yaw_deg, kick.pitch_deg);
+        self.recoil
+            .clip_outstanding_pitch(kick.pitch_deg, applied_pitch);
         self.weapon_recoil = self.weapon_recoil.max(kick.visual);
     }
 
@@ -3531,5 +3533,26 @@ mod tests {
         );
         assert!((app.sens_cfg.in_game_sens - 0.42).abs() < 1e-9);
         assert!((app.scenario_cfg.duration_secs - 45.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn t7_8_rifle_spray_at_pitch_cap_does_not_over_recover_below_start() {
+        let mut app = playing_app_with(aim_core::weapon::WeaponKind::TacticalRifle);
+        app.camera.pitch_rad = 88.94_f64.to_radians();
+        let start_deg = app.camera.pitch_rad.to_degrees();
+
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        for _ in 0..180 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        app.on_mouse_input(MouseButton::Left, ElementState::Released);
+        for _ in 0..180 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        let end_deg = app.camera.pitch_rad.to_degrees();
+        assert!(
+            (end_deg - start_deg).abs() < 0.15,
+            "spraying near 89° pitch cap must not over-recover below start ({start_deg:.2}° -> {end_deg:.2}°)"
+        );
     }
 }

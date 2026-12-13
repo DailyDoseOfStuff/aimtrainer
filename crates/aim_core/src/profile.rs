@@ -481,6 +481,12 @@ impl GameProfile {
             if p.styles.is_empty() {
                 return Err("peek.styles is empty".into());
             }
+            if !p.styles.iter().any(|s| !s.bait) {
+                return Err("peek.styles needs at least one non-bait style".into());
+            }
+            if p.bait_share > 0.0 && !p.styles.iter().any(|s| s.bait) {
+                return Err("peek.styles needs at least one bait style when bait_share > 0".into());
+            }
             for st in &p.styles {
                 let ok = |r: [f64; 2]| r[0].is_finite() && r[0] >= 0.0 && r[1] >= r[0];
                 if !(ok(st.exposure) && ok(st.hold) && st.exposure[1] > 0.0) {
@@ -858,5 +864,28 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), corrupt);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t7_11_validate_rejects_peek_without_real_or_required_bait_style() {
+        let mut all_bait = GameProfile::default_for(Game::Valorant);
+        for st in &mut all_bait.peek.as_mut().unwrap().styles {
+            st.bait = true;
+        }
+        assert!(
+            all_bait.validate().is_err(),
+            "peek.styles with no non-bait style must fail validation"
+        );
+
+        let mut no_bait = GameProfile::default_for(Game::Valorant);
+        let peek = no_bait.peek.as_mut().unwrap();
+        peek.bait_share = 0.4;
+        for st in &mut peek.styles {
+            st.bait = false;
+        }
+        assert!(
+            no_bait.validate().is_err(),
+            "peek with bait_share > 0 and no bait style must fail validation"
+        );
     }
 }

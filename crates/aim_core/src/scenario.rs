@@ -2502,6 +2502,8 @@ struct TargetMotionState {
     orbit_radius: f64,
     /// Secondary oscillator phase (Glider bob, Whirl height/radius breathing).
     bob_phase: f64,
+    /// Glider: cruise speed rolled per waypoint/burst segment.
+    cruise_speed: f64,
 }
 
 impl Default for TargetMotionState {
@@ -2523,6 +2525,7 @@ impl Default for TargetMotionState {
             ang_speed: 0.0,
             orbit_radius: 0.0,
             bob_phase: 0.0,
+            cruise_speed: 0.0,
         }
     }
 }
@@ -3780,6 +3783,7 @@ impl ScenarioEngine {
                 let center = target.center();
                 st.waypoint = sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
                 let spd = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
+                st.cruise_speed = spd;
                 st.vel = (st.waypoint - center).normalize_or_zero() * spd;
                 st.target_vel = st.vel;
                 st.reversal_timer = self
@@ -4848,14 +4852,19 @@ impl ScenarioEngine {
                         let mut dir = (st.waypoint - center).normalize_or_zero();
                         dir.y = dir.y.max(0.0) + self.rng.random_range(0.35..=0.9);
                         st.vel = dir.normalize_or_zero() * boost_speed;
+                        st.cruise_speed = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
                         st.reversal_timer = self
                             .rng
                             .random_range(boost_interval_range[0]..=boost_interval_range[1]);
                     } else if (st.waypoint - center).length() <= 0.6 {
                         st.waypoint =
                             sample_random_waypoint(&mut self.rng, center, bounds_min, bounds_max);
+                        st.cruise_speed = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
                     }
-                    let cruise = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
+                    if !(cruise_range[0]..=cruise_range[1]).contains(&st.cruise_speed) {
+                        st.cruise_speed = self.rng.random_range(cruise_range[0]..=cruise_range[1]);
+                    }
+                    let cruise = st.cruise_speed;
                     let desired = (st.waypoint - center).normalize_or_zero() * cruise;
                     st.target_vel = desired;
                     // Floaty horizontal steering.
@@ -4871,7 +4880,7 @@ impl ScenarioEngine {
                     st.vel.y += (lift - gravity + 0.9 * st.bob_phase.sin()) * effective_dt;
                     // Drag bleeds burst speed back toward cruise.
                     let speed = st.vel.length();
-                    if speed > cruise_range[1] {
+                    if speed > cruise {
                         st.vel *= (-1.8 * effective_dt).exp();
                     }
                     st.vel.y *= (-0.6 * effective_dt).exp();
@@ -7473,5 +7482,27 @@ mod tests {
             ScenarioKind::ReflexFlick.rules().health_rule,
             HealthRule::ReflexTimedDecay { .. }
         ));
+    }
+
+    #[test]
+    fn t7_9_glider_cruise_speed_stays_constant_within_segment() {
+        let mut engine = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Skyglider,
+            duration_secs: 10.0,
+            seed: 42,
+        });
+        // Ensure target starts far from waypoint and not about to burst.
+        engine.motion_states[0].reversal_timer = 5.0;
+        engine.motion_states[0].waypoint = DVec3::new(10.0, 4.0, -18.0);
+        engine.tick(0.01);
+        let spd0 = engine.motion_states[0].target_vel.length();
+        for _ in 0..8 {
+            engine.tick(0.01);
+            let spd = engine.motion_states[0].target_vel.length();
+            assert!(
+                (spd - spd0).abs() < 1e-9,
+                "Glider cruise speed must stay constant within segment ({spd0} vs {spd})"
+            );
+        }
     }
 }
