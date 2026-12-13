@@ -841,6 +841,7 @@ impl AimApp {
         }
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+        self.save_user_prefs_if_configured();
     }
 
     fn save_user_prefs_if_configured(&mut self) {
@@ -850,11 +851,20 @@ impl AimApp {
         let Some(path) = self.cfg.user_prefs_path.as_deref() else {
             return;
         };
-        // Never persist a drill's temporary profile sensitivity: save the user's own.
-        let sens = self
-            .drill_saved
-            .as_ref()
-            .map_or(&self.sens_cfg, |s| &s.sens_cfg);
+        // Never persist a drill's temporary profile or an unapplied finder trial's sens/duration.
+        let sens = if let Some(s) = self.drill_saved.as_ref() {
+            &s.sens_cfg
+        } else if let Some(finder) = self.ui_state.finder_session.as_ref()
+            && !self.ui_state.finder_applied
+        {
+            &finder.base_sens_cfg
+        } else {
+            &self.sens_cfg
+        };
+        let duration_secs = self
+            .ui_state
+            .saved_normal_duration_secs
+            .unwrap_or(self.scenario_cfg.duration_secs);
         let prefs = UserPrefs {
             game: sens.game.cli_name().to_string(),
             in_game_sens: sens.in_game_sens,
@@ -864,7 +874,7 @@ impl AimApp {
             invert_y: sens.invert_y,
             ads: sens.ads,
             randomizer: sens.randomizer,
-            duration_secs: self.scenario_cfg.duration_secs,
+            duration_secs,
             countdown_secs: self.ui_state.countdown_secs,
             crosshair: self.crosshair_builder,
             cosmetics: self.cosmetics,
@@ -925,6 +935,9 @@ impl AimApp {
             self.sens_cfg.ads.zoom_fov_deg = fov;
         }
         self.world_brushes = drill.cover_meshes();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_world_brushes(&self.world_brushes);
+        }
         self.drill = Some(drill);
         self.randomizer.set_config(self.sens_cfg.randomizer);
         self.update_drill_hud();
@@ -944,6 +957,15 @@ impl AimApp {
             self.world_brushes = s.world_brushes;
             self.randomizer.set_config(self.sens_cfg.randomizer);
         }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_world_brushes(&self.world_brushes);
+        }
+    }
+
+    fn frame_world_brushes(
+        world_brushes: &[aim_core::formats::BrushMesh],
+    ) -> Option<&[aim_core::formats::BrushMesh]> {
+        Some(world_brushes)
     }
 
     fn drill_input(&self) -> DrillInput {
@@ -1067,6 +1089,7 @@ impl AimApp {
         self.randomizer.set_config(self.sens_cfg.randomizer);
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+        self.save_user_prefs_if_configured();
     }
 
     fn on_interactive_round_finished(&mut self) {
@@ -1144,6 +1167,19 @@ impl AimApp {
                 if let Some(w) = &self.window {
                     self.sync_cursor(w);
                 }
+            }
+            UiAction::OpenSensSettings => {
+                self.ui_state.drill.clear_playlist();
+                self.ui_state.playlist_index = 0;
+                self.ui_state.playlist_results.clear();
+                self.end_drill();
+                self.restore_finder_baseline_if_needed();
+                self.ui_state.nav_tab = crate::menu::NavTab::Settings;
+                self.ui_state.settings_section =
+                    crate::menu::settings::SettingsSection::Sensitivity;
+                self.ui_state.phase = AppPhase::MainMenu;
+                let win = self.window.clone();
+                self.reset_session(win.as_deref(), false);
             }
             UiAction::BackFromSettings => {
                 let from_pause =
@@ -1913,8 +1949,7 @@ impl AimApp {
             cosmetics_override: Some(self.cosmetics),
             post_processing_fx: Some(self.render_options.post_processing_fx),
             arena_bounds: Some((depth.arena_bounds_min, depth.arena_bounds_max)),
-            world_brushes: (!self.world_brushes.is_empty())
-                .then_some(self.world_brushes.as_slice()),
+            world_brushes: Self::frame_world_brushes(&self.world_brushes),
             hitmarker: Some(self.hitmarker),
             shot_vision: None,
             viewmodel: Some(viewmodel),
@@ -3364,5 +3399,137 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["in_game_sens"].as_f64(), Some(0.55));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_h3_apply_finder_recommendation_saves_user_prefs() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t6_h3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let mut cfg = AppConfig {
+            user_prefs_path: Some(path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        cfg.sensitivity.in_game_sens = 0.35;
+        let mut app = AimApp::new(cfg);
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        app.ui_state.phase = AppPhase::Playing;
+        simulate_engine_round(&mut app);
+        app.on_interactive_round_finished();
+        let expected_sens = app
+            .ui_state
+            .finder_session
+            .as_ref()
+            .map(|f| {
+                let rec = f.recommend();
+                f.sens_config_for_multiplier(rec.recommended_multiplier)
+                    .in_game_sens
+            })
+            .unwrap();
+
+        app.apply_ui_action(UiAction::ApplyRecommendedSens);
+        assert!(
+            path.exists(),
+            "ApplyRecommendedSens must persist recommended sensitivity to user_config.json"
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            (saved["in_game_sens"].as_f64().unwrap() - expected_sens).abs() < 1e-9,
+            "saved sens should match finder recommendation {expected_sens}, got {:?}",
+            saved["in_game_sens"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_h4_save_prefs_during_finder_preserves_base_sens_and_duration() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t6_h4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let mut cfg = AppConfig {
+            user_prefs_path: Some(path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        cfg.sensitivity.in_game_sens = 0.42;
+        cfg.scenario.duration_secs = 45.0;
+        let mut app = AimApp::new(cfg);
+        app.ui_state.finder_cfg.round_duration_secs = 15.0;
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        // Simulate running at a trial sens (!= 0.42) and finder duration (15.0).
+        app.sens_cfg.in_game_sens = 1.25;
+        assert!((app.scenario_cfg.duration_secs - 15.0).abs() < 1e-9);
+
+        app.save_user_prefs_if_configured();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            (saved["in_game_sens"].as_f64().unwrap() - 0.42).abs() < 1e-9,
+            "saving unrelated prefs during finder must not persist trial sens, got {:?}",
+            saved["in_game_sens"]
+        );
+        assert!(
+            (saved["duration_secs"].as_f64().unwrap() - 45.0).abs() < 1e-9,
+            "saving unrelated prefs during finder must not persist finder round duration, got {:?}",
+            saved["duration_secs"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_h2_end_drill_passes_empty_slice_not_none_for_world_brushes() {
+        let mut app = AimApp::new(AppConfig::default());
+        app.start_drill(aim_core::drills::DrillKind::PreAimWalk);
+        assert!(
+            !app.world_brushes.is_empty(),
+            "PreAimWalk should populate world_brushes"
+        );
+        app.end_drill();
+        assert_eq!(
+            AimApp::frame_world_brushes(&app.world_brushes).map(<[_]>::len),
+            Some(0),
+            "end_drill must pass Some(&[]) so renderer clears stale cover boxes"
+        );
+    }
+
+    #[test]
+    fn t6_h5_open_sens_settings_cleans_up_finder_and_drill() {
+        let mut cfg = AppConfig::default();
+        cfg.sensitivity.in_game_sens = 0.42;
+        cfg.scenario.duration_secs = 45.0;
+        let mut app = AimApp::new(cfg);
+        app.ui_state.finder_cfg.round_duration_secs = 15.0;
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        app.sens_cfg.in_game_sens = 1.5;
+        app.apply_ui_action(UiAction::OpenSensSettings);
+
+        assert!(app.ui_state.finder_session.is_none());
+        assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        assert_eq!(app.ui_state.nav_tab, crate::menu::NavTab::Settings);
+        assert_eq!(
+            app.ui_state.settings_section,
+            crate::menu::settings::SettingsSection::Sensitivity
+        );
+        assert!((app.sens_cfg.in_game_sens - 0.42).abs() < 1e-9);
+        assert!((app.scenario_cfg.duration_secs - 45.0).abs() < 1e-9);
     }
 }

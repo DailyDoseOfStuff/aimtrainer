@@ -114,28 +114,31 @@ pub fn draw_settings_content(
     bp: Breakpoint,
 ) {
     let finder_locked = d.ui_state.finder_session.is_some();
+    let drill_locked = d.ui_state.drill.hud.is_some();
+    let sens_locked = finder_locked || drill_locked;
     ui.label(theme::headline_md(if from_pause {
         "Settings (paused)"
     } else {
         "Settings"
     }));
     ui.add_space(theme::SP_S);
-    if finder_locked {
+    if finder_locked || drill_locked {
+        let notice = if finder_locked {
+            "Sensitivity and Reset All are locked during active AI Sensitivity Finder calibration."
+                .to_string()
+        } else {
+            format!(
+                "Sensitivity and Reset All are locked during an active drill ({} profile).",
+                d.sens_cfg.game.display_name()
+            )
+        };
         egui::Frame::new()
             .fill(theme::SURFACE_VARIANT)
             .stroke(egui::Stroke::new(1.0, theme::PRIMARY))
             .corner_radius(10.0)
             .inner_margin(theme::SP_M)
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        theme::label_md(
-                            "Sensitivity and Reset All are locked during active AI Sensitivity Finder calibration.",
-                        )
-                        .color(theme::PRIMARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(egui::Label::new(theme::label_md(notice).color(theme::PRIMARY)).wrap());
             });
         ui.add_space(theme::SP_M);
     }
@@ -154,9 +157,9 @@ pub fn draw_settings_content(
             }
         });
         ui.add_space(theme::SP_M);
-        draw_section(ui, d, section, from_pause, finder_locked, res);
+        draw_section(ui, d, section, from_pause, sens_locked, res);
         ui.add_space(theme::SP_M);
-        draw_footer(ui, d, from_pause, finder_locked, res);
+        draw_footer(ui, d, from_pause, sens_locked, res);
     } else {
         let content_w = (total_w - side_w - gap).clamp(280.0, 860.0);
         ui.horizontal_top(|ui| {
@@ -181,9 +184,9 @@ pub fn draw_settings_content(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(content_w);
-                    draw_section(ui, d, section, from_pause, finder_locked, res);
+                    draw_section(ui, d, section, from_pause, sens_locked, res);
                     ui.add_space(theme::SP_M);
-                    draw_footer(ui, d, from_pause, finder_locked, res);
+                    draw_footer(ui, d, from_pause, sens_locked, res);
                 },
             );
         });
@@ -196,7 +199,7 @@ fn draw_section(
     d: &mut UiDrawContext<'_>,
     section: SettingsSection,
     from_pause: bool,
-    finder_locked: bool,
+    sens_locked: bool,
     res: &mut UiFrameResult,
 ) {
     ui.label(theme::body_sm(section.blurb()).color(theme::ON_SURFACE_VARIANT));
@@ -210,7 +213,7 @@ fn draw_section(
         SettingsSection::Sensitivity => {
             calibre_card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                section_header(ui, "Sensitivity", !finder_locked, || {
+                section_header(ui, "Sensitivity", !sens_locked, || {
                     let def = SensitivityConfig::default();
                     d.sens_cfg.game = def.game;
                     d.sens_cfg.in_game_sens = def.in_game_sens;
@@ -228,13 +231,13 @@ fn draw_section(
                 });
                 draw_sensitivity_section(ui, d, res);
                 divider(ui);
-                section_header(ui, "ADS (Aim Down Sights)", !finder_locked, || {
+                section_header(ui, "ADS (Aim Down Sights)", !sens_locked, || {
                     d.sens_cfg.ads = AdsConfig::default();
                     res.sens_changed = true;
                 });
                 draw_ads_section(ui, d, res);
                 divider(ui);
-                section_header(ui, "Sensitivity Randomizer", !finder_locked, || {
+                section_header(ui, "Sensitivity Randomizer", !sens_locked, || {
                     d.sens_cfg.randomizer = SensitivityRandomizerConfig::default();
                     res.rand_changed = true;
                 });
@@ -333,7 +336,7 @@ fn draw_footer(
     ui: &mut egui::Ui,
     d: &mut UiDrawContext<'_>,
     from_pause: bool,
-    finder_locked: bool,
+    sens_locked: bool,
     res: &mut UiFrameResult,
 ) {
     calibre_card(ui, |ui| {
@@ -349,11 +352,10 @@ fn draw_footer(
         );
         ui.add_space(theme::SP_M);
         ui.horizontal_wrapped(|ui| {
-            let back_label = if from_pause { "Back to Pause" } else { "Back" };
-            if secondary_pill_button(ui, back_label).clicked() {
+            if from_pause && secondary_pill_button(ui, "Back to Pause").clicked() {
                 res.action = Some(UiAction::BackFromSettings);
             }
-            ui.add_enabled_ui(!finder_locked, |ui| {
+            ui.add_enabled_ui(!sens_locked, |ui| {
                 if secondary_pill_button(ui, "Reset All Defaults").clicked() {
                     res.action = Some(UiAction::ResetDefaults);
                 }
@@ -378,14 +380,19 @@ fn draw_footer(
 }
 
 fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    ui.add_enabled_ui(d.ui_state.finder_session.is_none(), |ui| {
+    let unlocked = d.ui_state.finder_session.is_none() && d.ui_state.drill.hud.is_none();
+    ui.add_enabled_ui(unlocked, |ui| {
         egui::Grid::new("settings_sens_grid")
             .num_columns(2)
             .spacing([theme::SP_M, theme::SP_S])
             .show(ui, |ui| {
                 ui.label("Game Preset")
                     .on_hover_text("Source game sensitivity scale used to convert to cm/360°.");
-                let current_name = GameId::ALL_PRESETS[*d.selected_game_idx].display_name();
+                let current_name = if d.ui_state.drill.hud.is_some() {
+                    d.sens_cfg.game.display_name()
+                } else {
+                    GameId::ALL_PRESETS[*d.selected_game_idx].display_name()
+                };
                 egui::ComboBox::from_id_salt("settings_game_preset")
                     .selected_text(current_name)
                     .show_ui(ui, |ui| {
@@ -487,7 +494,8 @@ fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &
 }
 
 fn draw_ads_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    ui.add_enabled_ui(d.ui_state.finder_session.is_none(), |ui| {
+    let unlocked = d.ui_state.finder_session.is_none() && d.ui_state.drill.hud.is_none();
+    ui.add_enabled_ui(unlocked, |ui| {
         egui::Grid::new("settings_ads_grid")
             .num_columns(2)
             .spacing([theme::SP_M, theme::SP_S])
@@ -552,7 +560,8 @@ fn draw_ads_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFr
 }
 
 fn draw_randomizer_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    ui.add_enabled_ui(d.ui_state.finder_session.is_none(), |ui| {
+    let unlocked = d.ui_state.finder_session.is_none() && d.ui_state.drill.hud.is_none();
+    ui.add_enabled_ui(unlocked, |ui| {
         egui::Grid::new("settings_rand_grid")
             .num_columns(2)
             .spacing([theme::SP_M, theme::SP_S])

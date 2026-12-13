@@ -589,10 +589,22 @@ impl GameProfile {
             });
         match parsed {
             Ok(p) => (p, None),
-            Err(e) => (
-                Self::default_for(game),
-                Some(format!("{}: {e}; using defaults", path.display())),
-            ),
+            Err(e) => {
+                let bak = path.with_extension("json.bak");
+                let saved = std::fs::copy(&path, &bak).is_ok();
+                (
+                    Self::default_for(game),
+                    Some(format!(
+                        "{}: {e}; {}",
+                        path.display(),
+                        if saved {
+                            format!("backed up to {}", bak.display())
+                        } else {
+                            "using defaults".to_string()
+                        }
+                    )),
+                )
+            }
         }
     }
 
@@ -824,6 +836,27 @@ mod tests {
             "brawl_bots[1] > 4 must be rejected"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_m7_load_or_default_backs_up_corrupt_profile_to_json_bak() {
+        let dir = tmp_dir("t6_m7_bak");
+        let path = GameProfile::path(&dir, Game::Valorant);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = "{ corrupt profile json";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let (p, warn) = GameProfile::load_or_default(&dir, Game::Valorant);
+        assert!(warn.is_some());
+        assert_eq!(p, GameProfile::default_for(Game::Valorant));
+
+        let bak = path.with_extension("json.bak");
+        assert!(
+            bak.exists(),
+            "corrupt profile must be backed up to .json.bak"
+        );
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), corrupt);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

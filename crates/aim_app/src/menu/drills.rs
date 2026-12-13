@@ -59,6 +59,8 @@ pub struct DrillUi {
     /// Running playlist (empty = none) and the index of the drill being played.
     pub playlist: Vec<DrillKind>,
     pub playlist_pos: usize,
+    /// Per-game dirty flags for debounced autosave on slider/drag release.
+    pub pending_save: [bool; 2],
 }
 
 impl DrillUi {
@@ -87,6 +89,7 @@ impl DrillUi {
             tag: None,
             playlist: Vec::new(),
             playlist_pos: 0,
+            pending_save: [false; 2],
         }
     }
 
@@ -483,7 +486,7 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
     );
 }
 
-/// Settings section: both game profiles, editable, with cm/360 and Save.
+/// Settings section: both game profiles, editable, with cm/360 and debounced autosave.
 pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
     let dui = &mut d.ui_state.drill;
     calibre_card(ui, |ui| {
@@ -492,6 +495,7 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
             "cm/360 = 360 / (dpi × sens × yaw) × 2.54. Used only by drills.",
         ));
         for p in &mut dui.profiles {
+            let mut changed = false;
             ui.add_space(theme::SP_S);
             ui.label(theme::label_md(p.game.name()).color(theme::PRIMARY));
             egui::Grid::new(("profile_grid", p.game.slug()))
@@ -499,18 +503,22 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
                 .spacing([theme::SP_M, theme::SP_XS])
                 .show(ui, |ui| {
                     ui.label("Sensitivity");
-                    ui.add(
-                        egui::DragValue::new(&mut p.sens)
-                            .range(0.001..=100.0)
-                            .speed(0.005),
-                    );
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut p.sens)
+                                .range(0.001..=100.0)
+                                .speed(0.005),
+                        )
+                        .changed();
                     ui.end_row();
                     ui.label("Mouse DPI");
-                    ui.add(
-                        egui::DragValue::new(&mut p.dpi)
-                            .range(100.0..=32000.0)
-                            .speed(10.0),
-                    );
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut p.dpi)
+                                .range(100.0..=32000.0)
+                                .speed(10.0),
+                        )
+                        .changed();
                     ui.end_row();
                     ui.label("FOV (horizontal)");
                     match p.game {
@@ -518,26 +526,32 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
                             ui.label("103° (fixed)");
                         }
                         Game::Overwatch => {
-                            ui.add(egui::Slider::new(&mut p.fov_h, 80.0..=103.0).suffix("°"));
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.fov_h, 80.0..=103.0).suffix("°"))
+                                .changed();
                         }
                     }
                     ui.end_row();
                     match p.game {
                         Game::Valorant => {
                             ui.label("Zoom sens multiplier");
-                            ui.add(
-                                egui::DragValue::new(&mut p.zoom)
-                                    .range(0.01..=5.0)
-                                    .speed(0.01),
-                            );
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut p.zoom)
+                                        .range(0.01..=5.0)
+                                        .speed(0.01),
+                                )
+                                .changed();
                         }
                         Game::Overwatch => {
                             ui.label("Relative zoom sens %");
-                            ui.add(
-                                egui::DragValue::new(&mut p.zoom)
-                                    .range(1.0..=100.0)
-                                    .speed(0.5),
-                            );
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut p.zoom)
+                                        .range(1.0..=100.0)
+                                        .speed(0.5),
+                                )
+                                .changed();
                         }
                     }
                     ui.end_row();
@@ -548,18 +562,22 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
                             .selected_text(p.hero_class.clone())
                             .show_ui(ui, |ui| {
                                 for k in keys {
-                                    ui.selectable_value(&mut p.hero_class, k.clone(), k);
+                                    changed |= ui
+                                        .selectable_value(&mut p.hero_class, k.clone(), k)
+                                        .changed();
                                 }
                             });
                         ui.end_row();
                         if let Some(speed) = &mut p.projectile_speed {
                             ui.label("Projectile speed");
-                            ui.add(
-                                egui::DragValue::new(speed)
-                                    .range(1.0..=200.0)
-                                    .speed(0.5)
-                                    .suffix(" m/s"),
-                            );
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(speed)
+                                        .range(1.0..=200.0)
+                                        .speed(0.5)
+                                        .suffix(" m/s"),
+                                )
+                                .changed();
                             ui.end_row();
                         }
                     }
@@ -567,6 +585,19 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
                     ui.label(theme::mono_sm(format!("{:.2}", p.cm_per_360())));
                     ui.end_row();
                 });
+            if changed {
+                dui.pending_save[game_idx(p.game)] = true;
+            }
+        }
+        let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().input(|i| i.pointer.any_down());
+        if dui.prefs_dir.is_some() && !dragging {
+            for game in Game::ALL {
+                let idx = game_idx(game);
+                if dui.pending_save[idx] {
+                    dui.pending_save[idx] = false;
+                    dui.save_profile(game);
+                }
+            }
         }
         ui.add_space(theme::SP_S);
         let can_save = dui.prefs_dir.is_some();
@@ -576,6 +607,7 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
             .on_disabled_hover_text("No preferences folder in this run")
             .clicked()
         {
+            dui.pending_save = [false; 2];
             dui.save_profiles();
         }
         draw_status(ui, &dui.status);

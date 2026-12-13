@@ -157,6 +157,7 @@ pub enum UiAction {
     OpenSettings {
         from_pause: bool,
     },
+    OpenSensSettings,
     BackFromSettings,
     ResetDefaults,
     Resume,
@@ -679,9 +680,7 @@ fn draw_top_command_bar(
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Open Sensitivity Settings");
                         if pill_resp.clicked() {
-                            d.ui_state.nav_tab = NavTab::Settings;
-                            d.ui_state.settings_section = settings::SettingsSection::Sensitivity;
-                            d.ui_state.phase = AppPhase::MainMenu;
+                            res.action = Some(UiAction::OpenSensSettings);
                         }
                     }
                 };
@@ -1433,5 +1432,277 @@ mod tests {
         assert!(crosshair::decode_crosshair_code("not!valid!base64").is_err());
         assert!(crosshair::decode_crosshair_code("e30=").is_ok()); // "{}" uses defaults
         assert!(crosshair::decode_crosshair_code("AAAA").is_err());
+    }
+
+    fn find_text_center_in_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) => {
+                    if t.galley.text().contains(needle) {
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        return Some(rect.center());
+                    }
+                    None
+                }
+                egui::Shape::Vec(vec) => vec.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    fn run_ui_frame(
+        ctx: &egui::Context,
+        ui_state: &mut UiState,
+        sens_cfg: &mut SensitivityConfig,
+        events: Vec<egui::Event>,
+    ) -> (UiFrameResult, egui::FullOutput) {
+        let mut r6_mult = R6S_DEFAULT_MULTIPLIER;
+        let mut selected_game_idx = 0;
+        let mut scenario_cfg = ScenarioConfig::default();
+        let mut crosshair_builder = CrosshairBuilderConfig::default();
+        let mut cosmetics = ArenaTargetCosmetics::default();
+        let mut render_options = LowLatencyRenderOptions::default();
+        let mut audio_cfg = AudioConfig::default();
+        let mut ui_scale = UiScaleSetting::Fixed(1.0);
+        let mut hud_mode = HudMode::Standard;
+        let mut res = UiFrameResult::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(raw, |ctx| {
+            let mut d = UiDrawContext {
+                ui_state,
+                sens_cfg,
+                r6_mult: &mut r6_mult,
+                selected_game_idx: &mut selected_game_idx,
+                scenario_cfg: &mut scenario_cfg,
+                crosshair_builder: &mut crosshair_builder,
+                cosmetics: &mut cosmetics,
+                render_options: &mut render_options,
+                audio_cfg: &mut audio_cfg,
+                ui_scale: &mut ui_scale,
+                hud_mode: &mut hud_mode,
+                stats: SessionStats::default(),
+                scorecard: ScorecardMetrics::default(),
+                hud_summary: LatencySummary::default(),
+                hud_vram: VramStats::default(),
+                hud_mem: aim_render::ProcessMemoryStats::default(),
+                present_label: "immediate",
+                ads_active: false,
+                rand_mult: 1.0,
+                left_mouse_held: false,
+            };
+            res = draw_ui(ctx, &mut d);
+        });
+        out.textures_delta.clear();
+        (res, out)
+    }
+
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn t6_h5_top_bar_sens_pill_emits_action_instead_of_escaping_finder() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        let mut sens_cfg = SensitivityConfig::default();
+        ui_state.finder_session = Some(SensFinderSession::new(
+            SensFinderConfig::default(),
+            sens_cfg,
+        ));
+        ui_state.phase = AppPhase::SensFinderPhase1Prompt;
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        let pill_pos = find_text_center_in_shapes(&out.shapes, "cm/360°)")
+            .expect("top-bar sens pill should render");
+
+        let (res, _) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, click_at(pill_pos));
+        assert!(
+            res.action.is_some(),
+            "clicking top-bar sens pill during active finder must emit a cleanup UiAction rather than mutating phase directly"
+        );
+    }
+
+    #[test]
+    fn t6_m3_sensitivity_controls_disabled_during_active_drill() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.phase = AppPhase::Settings { from_pause: true };
+        ui_state.settings_section = settings::SettingsSection::Sensitivity;
+        ui_state.drill.hud = Some(drills::DrillHud {
+            kind: aim_core::drills::DrillKind::PreAimWalk,
+            game: aim_core::profile::Game::Valorant,
+            level: 1,
+            time_left: 20.0,
+            duration: 30.0,
+            score: 0.0,
+            hits: 0,
+            shots: 0,
+            speed: 0.0,
+            recoil_deg: 0.0,
+            weapon: None,
+            charge: None,
+        });
+        let mut sens_cfg = SensitivityConfig {
+            in_game_sens: 2.5,
+            ..SensitivityConfig::default()
+        };
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        let reset_pos = find_text_center_in_shapes(&out.shapes, "Reset section")
+            .expect("Reset section button should be visible");
+
+        let (res, _) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, click_at(reset_pos));
+        assert!(
+            !res.sens_changed && (sens_cfg.in_game_sens - 2.5).abs() < 1e-9,
+            "Sensitivity Reset section must be disabled while a drill is active"
+        );
+    }
+
+    #[test]
+    fn t6_m4_reset_all_defaults_disabled_during_active_drill() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.phase = AppPhase::Settings { from_pause: true };
+        ui_state.drill.hud = Some(drills::DrillHud {
+            kind: aim_core::drills::DrillKind::PreAimWalk,
+            game: aim_core::profile::Game::Valorant,
+            level: 1,
+            time_left: 20.0,
+            duration: 30.0,
+            score: 0.0,
+            hits: 0,
+            shots: 0,
+            speed: 0.0,
+            recoil_deg: 0.0,
+            weapon: None,
+            charge: None,
+        });
+        let mut sens_cfg = SensitivityConfig::default();
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        let reset_all_pos = find_text_center_in_shapes(&out.shapes, "Reset All Defaults")
+            .expect("Reset All Defaults button should render");
+
+        let (res, _) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, click_at(reset_all_pos));
+        assert_ne!(
+            res.action,
+            Some(UiAction::ResetDefaults),
+            "Reset All Defaults must be disabled while a drill is active"
+        );
+    }
+
+    #[test]
+    fn t6_m5_settings_tab_does_not_show_dead_back_button() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.phase = AppPhase::MainMenu;
+        ui_state.nav_tab = NavTab::Settings;
+        let mut sens_cfg = SensitivityConfig::default();
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        assert!(
+            find_text_center_in_shapes(&out.shapes, "Back").is_none(),
+            "dead Back button must not appear on main-menu Settings tab"
+        );
+    }
+
+    #[test]
+    fn t6_m6_drill_profile_edits_autosave_without_manual_save_button() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_menu_t6_m6_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.drill = drills::DrillUi::load(Some(dir.clone()));
+        ui_state.phase = AppPhase::MainMenu;
+        ui_state.nav_tab = NavTab::Settings;
+        ui_state.settings_section = settings::SettingsSection::Profiles;
+        let mut sens_cfg = SensitivityConfig::default();
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        // Drag the Valorant sensitivity DragValue (default 0.289) across frames, then release.
+        let sens_val_pos = find_text_center_in_shapes(&out.shapes, "0.289")
+            .expect("Valorant sensitivity value should render in Profiles");
+
+        let _ = run_ui_frame(
+            &ctx,
+            &mut ui_state,
+            &mut sens_cfg,
+            vec![
+                egui::Event::PointerMoved(sens_val_pos),
+                egui::Event::PointerButton {
+                    pos: sens_val_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_ui_frame(
+            &ctx,
+            &mut ui_state,
+            &mut sens_cfg,
+            vec![egui::Event::PointerMoved(
+                sens_val_pos + egui::vec2(40.0, 0.0),
+            )],
+        );
+        // Release pointer on next frame -> should trigger debounced autosave.
+        let _ = run_ui_frame(
+            &ctx,
+            &mut ui_state,
+            &mut sens_cfg,
+            vec![egui::Event::PointerButton {
+                pos: sens_val_pos + egui::vec2(40.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+
+        let val_path =
+            aim_core::profile::GameProfile::path(&dir, aim_core::profile::Game::Valorant);
+        let ow_path =
+            aim_core::profile::GameProfile::path(&dir, aim_core::profile::Game::Overwatch);
+        assert!(
+            val_path.exists(),
+            "editing Valorant drill profile must autosave without clicking Save profiles"
+        );
+        assert!(
+            !ow_path.exists(),
+            "editing Valorant drill profile must not write Overwatch profile"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

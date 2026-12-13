@@ -197,7 +197,7 @@ struct SceneCore {
     brush_vb_cap: u64,
     brush_ib_cap: u64,
     brush_index_count: u32,
-    last_world_brushes_sig: Option<(usize, usize)>,
+    last_world_brushes_sig: Option<u64>,
     sphere_vb: wgpu::Buffer,
     sphere_ib: wgpu::Buffer,
     sphere_index_count: u32,
@@ -1209,7 +1209,7 @@ impl SceneCore {
         queue: &wgpu::Queue,
         brushes: &[aim_core::formats::BrushMesh],
     ) {
-        let sig = (brushes.as_ptr() as usize, brushes.len());
+        let sig = world_brushes_signature(brushes);
         if self.last_world_brushes_sig != Some(sig) {
             self.set_world_brushes(device, queue, brushes);
         }
@@ -1221,7 +1221,7 @@ impl SceneCore {
         queue: &wgpu::Queue,
         brushes: &[aim_core::formats::BrushMesh],
     ) {
-        self.last_world_brushes_sig = Some((brushes.as_ptr() as usize, brushes.len()));
+        self.last_world_brushes_sig = Some(world_brushes_signature(brushes));
         let mut verts = Vec::new();
         let mut indices = Vec::new();
         for brush in brushes {
@@ -2869,6 +2869,26 @@ fn create_buffer_init(
         .copy_from_slice(data);
     buf.unmap();
     buf
+}
+
+fn world_brushes_signature(brushes: &[aim_core::formats::BrushMesh]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&(brushes.len() as u64).to_le_bytes());
+    for brush in brushes {
+        mix(&(brush.vertices.len() as u64).to_le_bytes());
+        mix(bytemuck::cast_slice(&brush.vertices));
+        mix(&(brush.normals.len() as u64).to_le_bytes());
+        mix(bytemuck::cast_slice(&brush.normals));
+        mix(&(brush.indices.len() as u64).to_le_bytes());
+        mix(bytemuck::cast_slice(&brush.indices));
+    }
+    hash
 }
 
 fn align_to(value: u32, alignment: u32) -> u32 {
@@ -4571,5 +4591,42 @@ mod tests {
         assert_eq!(uniforms.quads[13].angle_pad[2], dot.radius);
         assert_eq!(uniforms.quads[13].extra[0], dot.outline_thickness);
         assert_eq!(uniforms.quads[13].color, dot.color);
+    }
+
+    #[test]
+    fn t6_h2_world_brushes_cache_detects_in_place_mutation_at_same_ptr_and_len() {
+        let adapter = pollster::block_on(request_headless_adapter(true))
+            .expect("WARP adapter should be available");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("t6_h2_brush_cache_test"),
+            ..Default::default()
+        }))
+        .expect("device should open");
+        let mut core = SceneCore::new(&device, OFFSCREEN_FORMAT);
+
+        let mut brushes = vec![aim_core::formats::BrushMesh {
+            vertices: vec![[0.0, 0.0, -5.0], [1.0, 0.0, -5.0], [0.0, 1.0, -5.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        }];
+        core.set_world_brushes_if_changed(&device, &queue, &brushes);
+        assert_eq!(core.brush_index_count, 3);
+
+        // Mutate the same Vec buffer (same ptr and len = 1) to hold two triangles (6 indices).
+        brushes[0] = aim_core::formats::BrushMesh {
+            vertices: vec![
+                [-1.0, 0.0, -5.0],
+                [1.0, 0.0, -5.0],
+                [1.0, 2.0, -5.0],
+                [-1.0, 2.0, -5.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        core.set_world_brushes_if_changed(&device, &queue, &brushes);
+        assert_eq!(
+            core.brush_index_count, 6,
+            "same (ptr, len) with modified brush contents must invalidate cache and re-upload"
+        );
     }
 }
