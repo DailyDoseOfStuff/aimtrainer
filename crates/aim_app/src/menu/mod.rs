@@ -797,6 +797,7 @@ pub fn reset_customizations_to_default(
     *render_options = def_app.render_options;
     *audio_cfg = def_app.audio;
     ui_state.countdown_secs = 3.0;
+    ui_state.weapon = aim_core::weapon::WeaponKind::Classic;
 }
 
 #[cfg(test)]
@@ -1704,5 +1705,32 @@ mod tests {
             "editing Valorant drill profile must not write Overwatch profile"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t8_l6_reset_customizations_resets_weapon_to_classic() {
+        let mut sens_cfg = SensitivityConfig::default();
+        let mut r6_mult = R6S_DEFAULT_MULTIPLIER;
+        let mut selected_game_idx = 0;
+        let mut scenario_cfg = ScenarioConfig::default();
+        let mut crosshair_builder = CrosshairBuilderConfig::default();
+        let mut cosmetics = ArenaTargetCosmetics::default();
+        let mut render_options = LowLatencyRenderOptions::default();
+        let mut audio_cfg = AudioConfig::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.weapon = aim_core::weapon::WeaponKind::TacticalRifle;
+
+        reset_customizations_to_default(
+            &mut sens_cfg,
+            &mut r6_mult,
+            &mut selected_game_idx,
+            &mut scenario_cfg,
+            &mut crosshair_builder,
+            &mut cosmetics,
+            &mut render_options,
+            &mut audio_cfg,
+            &mut ui_state,
+        );
+        assert_eq!(ui_state.weapon, aim_core::weapon::WeaponKind::Classic);
     }
 }

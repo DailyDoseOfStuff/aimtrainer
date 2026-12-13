@@ -214,6 +214,7 @@ struct AimApp {
     last_frame_start: Option<Instant>,
     last_frame_end: Option<Instant>,
     run_start_instant: Instant,
+    run_start_qpc_ns: u64,
     telemetry_written: bool,
     exited: bool,
     fatal_error: Option<String>,
@@ -353,6 +354,7 @@ impl AimApp {
             last_frame_start: None,
             last_frame_end: None,
             run_start_instant: Instant::now(),
+            run_start_qpc_ns: crate::raw_input::now_qpc_ns(),
             telemetry_written: false,
             exited: false,
             fatal_error: None,
@@ -427,7 +429,9 @@ impl AimApp {
                 self.ui_state.phase = AppPhase::MainMenu;
                 true
             }
-            AppPhase::SensFinderRoundReview
+            AppPhase::RoundComplete
+            | AppPhase::PlaylistComplete
+            | AppPhase::SensFinderRoundReview
             | AppPhase::SensFinderPhase1Prompt
             | AppPhase::SensFinderSummary => {
                 self.apply_ui_action(UiAction::BackToMainMenu);
@@ -464,7 +468,7 @@ impl AimApp {
         if self.record_replay {
             self.replay_mouse_deltas
                 .extend(self.raw_input_scratch.iter().map(|ev| RawMouseDeltaRecord {
-                    timestamp_ns: ev.timestamp_ns,
+                    timestamp_ns: ev.timestamp_ns.saturating_sub(self.run_start_qpc_ns),
                     dx: ev.dx,
                     dy: ev.dy,
                     button_flags: u32::from(ev.button_flags),
@@ -791,6 +795,8 @@ impl AimApp {
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         self.telemetry.clear();
+        self.replay_mouse_deltas.clear();
+        self.replay_events.clear();
         self.hud_summary = LatencySummary::default();
         self.hitmarker = HitmarkerState::default();
         self.weapon_recoil = 0.0;
@@ -808,6 +814,7 @@ impl AimApp {
         self.last_frame_start = Some(Instant::now());
         self.last_frame_end = None;
         self.run_start_instant = Instant::now();
+        self.run_start_qpc_ns = crate::raw_input::now_qpc_ns();
         if let Some(w) = window {
             self.sync_cursor(w);
         }
@@ -886,8 +893,14 @@ impl AimApp {
             hud_mode: self.hud_mode,
             weapon: self.ui_state.weapon,
         };
-        if save_user_prefs(path, &prefs).is_ok() {
-            self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+        match save_user_prefs(path, &prefs) {
+            Ok(()) => {
+                self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+            Err(e) => {
+                log::warn!("failed to save preferences to {}: {e}", path.display());
+                self.ui_state.export_status = Some(format!("Prefs save failed: {e}"));
+            }
         }
     }
 
@@ -1613,15 +1626,30 @@ impl AimApp {
     }
 
     fn export_stats_csv_for_current_view(&mut self) {
-        let filename = format!("telemetry_stats_{}.csv", self.scenario_cfg.kind.as_str());
-        let path = self
+        let stem = format!("telemetry_stats_{}", self.scenario_cfg.kind.as_str());
+        let base_dir = self
             .cfg
             .telemetry_json
             .as_deref()
             .and_then(|p| p.parent())
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.join(&filename))
-            .unwrap_or_else(|| PathBuf::from(&filename));
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let path_for = |name: String| {
+            base_dir
+                .map(|dir| dir.join(&name))
+                .unwrap_or_else(|| PathBuf::from(&name))
+        };
+        let mut path = path_for(format!("{stem}.csv"));
+        if path.exists() {
+            let mut idx = 2_u32;
+            loop {
+                let candidate = path_for(format!("{stem}_{idx}.csv"));
+                if !candidate.exists() {
+                    path = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        }
 
         let rows: Vec<StatsCsvRow> = if self.ui_state.phase == AppPhase::PlaylistComplete
             && self.ui_state.playlist_results.len() > 1
@@ -1730,6 +1758,7 @@ impl AimApp {
                 self.ui_state.phase = AppPhase::Playing;
                 self.audio.emit_cue(AudioCueKind::CountdownGo, 0);
                 self.run_start_instant = Instant::now();
+                self.run_start_qpc_ns = crate::raw_input::now_qpc_ns();
                 self.last_frame_start = Some(Instant::now());
             } else {
                 self.ui_state.phase = AppPhase::Countdown {
@@ -3554,5 +3583,118 @@ mod tests {
             (end_deg - start_deg).abs() < 0.15,
             "spraying near 89° pitch cap must not over-recover below start ({start_deg:.2}° -> {end_deg:.2}°)"
         );
+    }
+
+    #[test]
+    fn t8_l1_escape_on_round_or_playlist_complete_returns_to_main_menu() {
+        for phase in [AppPhase::RoundComplete, AppPhase::PlaylistComplete] {
+            let mut app = AimApp::new(AppConfig::default());
+            app.ui_state.phase = phase;
+            assert!(
+                app.handle_escape_key(),
+                "Esc on {phase:?} must be handled and return to MainMenu"
+            );
+            assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        }
+    }
+
+    #[test]
+    fn t8_l2_reset_session_clears_replay_buffers() {
+        let mut app = AimApp::new(AppConfig {
+            export_replay_path: Some(PathBuf::from("dummy.calibre_replay")),
+            ..Default::default()
+        });
+        app.replay_mouse_deltas.push(RawMouseDeltaRecord {
+            timestamp_ns: 1234,
+            dx: 5,
+            dy: -3,
+            button_flags: 0,
+        });
+        app.replay_events.push(ReplayEvent {
+            timestamp_ns: 1234,
+            kind: ReplayEventKind::ShotFired {
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                is_hit: false,
+            },
+        });
+        app.reset_session(None, false);
+        assert!(
+            app.replay_mouse_deltas.is_empty(),
+            "reset_session must clear replay_mouse_deltas"
+        );
+        assert!(
+            app.replay_events.is_empty(),
+            "reset_session must clear replay_events"
+        );
+    }
+
+    #[test]
+    fn t8_l4_failed_prefs_save_surfaces_status_message() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t8_l4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker_file = dir.join("not_a_dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let cfg = AppConfig {
+            user_prefs_path: Some(blocker_file.join("user_config.json")),
+            background_test: true,
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+        app.save_user_prefs_if_configured();
+        assert!(
+            app.ui_state.export_status.is_some(),
+            "failed prefs save must surface an error message in export_status"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t8_l10_csv_export_does_not_overwrite_existing_file() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t8_l10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = AppConfig {
+            telemetry_json: Some(tmp_dir.join("run.json")),
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+        app.ui_state.phase = AppPhase::PlaylistComplete;
+        simulate_engine_round(&mut app);
+
+        app.apply_ui_action(UiAction::ExportStatsCsv);
+        let first_csv = tmp_dir.join("telemetry_stats_gridshot.csv");
+        assert!(first_csv.exists());
+        let first_bytes = fs::read_to_string(&first_csv).unwrap();
+
+        // Second export after another round must not overwrite the first CSV file.
+        app.reset_session(None, true);
+        app.ui_state.phase = AppPhase::PlaylistComplete;
+        app.apply_ui_action(UiAction::ExportStatsCsv);
+
+        assert_eq!(
+            fs::read_to_string(&first_csv).unwrap(),
+            first_bytes,
+            "second CSV export must not clobber existing telemetry_stats_gridshot.csv"
+        );
+        let csv_count = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("csv"))
+            .count();
+        assert_eq!(csv_count, 2, "expected 2 distinct CSV export files");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
