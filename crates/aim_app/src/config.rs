@@ -972,7 +972,7 @@ pub fn help_text() -> &'static str {
        --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
        --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
        --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
-       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit|spray_control|hand_cannon>\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit|spray_control|hand_cannon|angle_peek|jiggle_peek|crouch_peek|counter_strafe_tap|head_level_angle_hold|far_micro_wall>\n\
                                      Training scenario (default: gridshot)\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
@@ -2398,7 +2398,7 @@ mod tests {
     #[test]
     fn cli_scenario_flag_and_help_cover_all_18_scenarios() {
         let help = help_text();
-        assert_eq!(ScenarioKind::ALL.len(), 40);
+        assert_eq!(ScenarioKind::ALL.len(), 46);
         for kind in ScenarioKind::ALL {
             let slug = kind.as_str();
             assert!(

@@ -294,7 +294,11 @@ impl AimApp {
             ads_active: cfg.ads_active,
             randomizer,
             crosshair_builder: cfg.crosshair,
-            world_brushes: cfg.world_brushes.clone(),
+            world_brushes: if cfg.world_brushes.is_empty() {
+                engine.cover_meshes()
+            } else {
+                cfg.world_brushes.clone()
+            },
             replay_mouse_deltas: Vec::new(),
             replay_events: Vec::new(),
             record_replay: cfg.export_replay_path.is_some() || cfg.export_perf_path.is_some(),
@@ -381,6 +385,12 @@ impl AimApp {
             self.ui_state.phase = AppPhase::Paused;
             self.left_mouse_held = false;
             self.drill_keys = DrillKeys::default();
+            if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+                self.world_brushes = self.engine.cover_meshes();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_world_brushes(&self.world_brushes);
+                }
+            }
             self.sync_raw_input_capture();
         }
     }
@@ -390,6 +400,12 @@ impl AimApp {
         if !self.focused {
             self.left_mouse_held = false;
             self.drill_keys = DrillKeys::default();
+            if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+                self.world_brushes = self.engine.cover_meshes();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_world_brushes(&self.world_brushes);
+                }
+            }
             if !self.is_scripted && !self.background_mode {
                 self.pause_active();
             }
@@ -796,6 +812,12 @@ impl AimApp {
             .map_or_else(|| self.engine.eye(), Drill::eye);
         self.camera = Camera::from_sensitivity_config(cam_pos, &self.sens_cfg);
         self.drill_keys = DrillKeys::default();
+        if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+            self.world_brushes = self.engine.cover_meshes();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_world_brushes(&self.world_brushes);
+            }
+        }
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         self.telemetry.clear();
@@ -967,6 +989,12 @@ impl AimApp {
     fn end_drill(&mut self) {
         self.drill = None;
         self.drill_keys = DrillKeys::default();
+        if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+            self.world_brushes = self.engine.cover_meshes();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_world_brushes(&self.world_brushes);
+            }
+        }
         self.ui_state.drill.hud = None;
         self.ui_state.drill.result = None;
         if let Some(s) = self.drill_saved.take() {
@@ -1067,6 +1095,12 @@ impl AimApp {
         self.was_finished = true;
         self.left_mouse_held = false;
         self.drill_keys = DrillKeys::default();
+        if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+            self.world_brushes = self.engine.cover_meshes();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_world_brushes(&self.world_brushes);
+            }
+        }
         self.sync_raw_input_capture();
         if self.drill.is_some() {
             self.update_drill_hud();
@@ -1755,6 +1789,14 @@ impl AimApp {
                 self.ads_active,
                 self.randomizer.current_multiplier(),
             );
+            self.drill_keys = DrillKeys {
+                forward: step.forward,
+                back: step.back,
+                left: step.left,
+                right: step.right,
+                jump: step.jump,
+                crouch: step.crouch,
+            };
             self.on_mouse_motion(step.dx, step.dy);
             if let Some(btn_state) = step.mouse_button {
                 self.on_mouse_input(MouseButton::Left, btn_state);

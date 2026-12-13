@@ -72,7 +72,38 @@ const BLINKSHOT_RADIUS: f64 = 0.30;
 const DEFAULT_EYE_ORIGIN: DVec3 = DVec3::new(0.0, 1.6, 0.0);
 pub const SCENARIO_EYE_HEIGHT: f64 = 1.6;
 pub const SCENARIO_CROUCH_EYE_HEIGHT: f64 = 1.15;
+pub const COUNTER_STRAFE_STILL_SPEED: f64 = 1.485;
 const SCENARIO_PLAYER_RADIUS: f64 = 0.35;
+
+const ANGLE_PEEK_COVER: [([f64; 3], [f64; 3]); 2] = [
+    ([-4.8, 0.0, -6.6], [-0.25, 2.8, -5.8]),
+    ([3.2, 0.0, -14.0], [5.5, 2.8, -13.0]),
+];
+
+const JIGGLE_PEEK_COVER: [([f64; 3], [f64; 3]); 2] = [
+    ([-6.0, 0.0, -7.0], [-0.35, 2.8, -6.2]),
+    ([0.75, 0.0, -7.0], [6.0, 2.8, -6.2]),
+];
+
+const CROUCH_PEEK_COVER: [([f64; 3], [f64; 3]); 4] = [
+    ([-5.5, 0.0, -6.4], [-2.2, 2.8, -5.6]),
+    ([2.2, 0.0, -6.4], [5.5, 2.8, -5.6]),
+    ([-2.2, 0.0, -6.4], [2.2, 0.75, -5.6]),
+    ([-2.2, 1.32, -6.4], [2.2, 2.8, -5.6]),
+];
+
+const COUNTER_STRAFE_COVER: [([f64; 3], [f64; 3]); 1] = [([-0.8, 0.0, -6.8], [0.8, 2.6, -6.0])];
+
+const HEAD_HOLD_COVER: [([f64; 3], [f64; 3]); 2] = [
+    ([-5.5, 0.0, -12.6], [-1.15, 2.8, -11.6]),
+    ([1.15, 0.0, -12.6], [5.5, 2.8, -11.6]),
+];
+
+const FAR_MICRO_WALL_COVER: [([f64; 3], [f64; 3]); 3] = [
+    ([-5.5, 0.0, -8.0], [-3.2, 2.6, -7.2]),
+    ([3.2, 0.0, -8.0], [5.5, 2.6, -7.2]),
+    ([-3.2, 0.0, -7.8], [3.2, 0.72, -7.4]),
+];
 
 const PRECISION_MOVEMENT: MovementParams = MovementParams {
     run_speed: 5.4,
@@ -179,6 +210,12 @@ pub enum ScenarioKind {
     CloseOrbit,
     SprayControl,
     HandCannon,
+    AnglePeek,
+    JigglePeek,
+    CrouchPeek,
+    CounterStrafeTap,
+    HeadLevelAngleHold,
+    FarMicroWall,
 }
 
 impl ScenarioKind {
@@ -206,7 +243,7 @@ impl ScenarioKind {
         Self::Blinkshot,
     ];
 
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 46] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -247,6 +284,12 @@ impl ScenarioKind {
         Self::CloseOrbit,
         Self::SprayControl,
         Self::HandCannon,
+        Self::AnglePeek,
+        Self::JigglePeek,
+        Self::CrouchPeek,
+        Self::CounterStrafeTap,
+        Self::HeadLevelAngleHold,
+        Self::FarMicroWall,
     ];
 
     /// Recoil practice: each one plays with a fixed recoil profile.
@@ -302,6 +345,12 @@ impl ScenarioKind {
             Self::CloseOrbit => "close_orbit",
             Self::SprayControl => "spray_control",
             Self::HandCannon => "hand_cannon",
+            Self::AnglePeek => "angle_peek",
+            Self::JigglePeek => "jiggle_peek",
+            Self::CrouchPeek => "crouch_peek",
+            Self::CounterStrafeTap => "counter_strafe_tap",
+            Self::HeadLevelAngleHold => "head_level_angle_hold",
+            Self::FarMicroWall => "far_micro_wall",
         }
     }
 
@@ -327,7 +376,13 @@ impl ScenarioKind {
             | Self::Audiospatial
             | Self::PinpointChain
             | Self::SprayControl
-            | Self::HandCannon => ScenarioCategory::Flick,
+            | Self::HandCannon
+            | Self::AnglePeek
+            | Self::JigglePeek
+            | Self::CrouchPeek
+            | Self::CounterStrafeTap
+            | Self::HeadLevelAngleHold
+            | Self::FarMicroWall => ScenarioCategory::Flick,
             Self::Tracking
             | Self::Controlstrafes
             | Self::SmoothPill
@@ -391,7 +446,13 @@ impl ScenarioKind {
             | Self::Audiospatial
             | Self::PinpointChain
             | Self::SprayControl
-            | Self::HandCannon => CategoryGroup::Precision,
+            | Self::HandCannon
+            | Self::AnglePeek
+            | Self::JigglePeek
+            | Self::CrouchPeek
+            | Self::CounterStrafeTap
+            | Self::HeadLevelAngleHold
+            | Self::FarMicroWall => CategoryGroup::Precision,
         }
     }
 
@@ -437,6 +498,12 @@ impl ScenarioKind {
             Self::CloseOrbit => "Close Orbit",
             Self::SprayControl => "Spray Control",
             Self::HandCannon => "Hand Cannon",
+            Self::AnglePeek => "Angle Peek",
+            Self::JigglePeek => "Jiggle Peek",
+            Self::CrouchPeek => "Crouch Peek",
+            Self::CounterStrafeTap => "Counter-Strafe Tap",
+            Self::HeadLevelAngleHold => "Head-Level Angle Hold",
+            Self::FarMicroWall => "Far Micro Wall",
         }
     }
 
@@ -486,6 +553,14 @@ impl ScenarioKind {
                 "Hold fire on a drifting target with the tactical rifle and pull down"
             }
             Self::HandCannon => "Heavy revolver: one big kick per shot, re-center and fire",
+            Self::AnglePeek => "Corner cover peek lane with WASD against head-height targets",
+            Self::JigglePeek => "Narrow gap jiggle-peek to spot and tap targets behind cover",
+            Self::CrouchPeek => "Overhead cover window requiring crouch to clear the sightline",
+            Self::CounterStrafeTap => "Center cover peek with moving inaccuracy; stop to 1-tap",
+            Self::HeadLevelAngleHold => {
+                "Hold a head-height angle beside cover as targets swing out"
+            }
+            Self::FarMicroWall => "Long-range 30m precision wall with sub-0.5 degree targets",
         }
     }
 
@@ -652,6 +727,30 @@ impl ScenarioKind {
                 "Recovering the crosshair after a heavy kick before the next shot",
                 "Reset, then fire",
             ),
+            Self::AnglePeek => (
+                "Slicing and peeking around a hard corner with WASD positioning",
+                "Clear the angle · 1-tap heads",
+            ),
+            Self::JigglePeek => (
+                "Quick A/D jiggle-peeks across a narrow corridor slit",
+                "Spot fast · Clean micro-tap",
+            ),
+            Self::CrouchPeek => (
+                "Dropping eye height under overhead cover to open the shot line",
+                "Crouch-peek cleanly · Hit headshots",
+            ),
+            Self::CounterStrafeTap => (
+                "Stopping horizontal velocity before firing around cover",
+                "Zero moving shots · 1-tap heads",
+            ),
+            Self::HeadLevelAngleHold => (
+                "Pre-aiming head height beside a doorway as strafers swing out",
+                "Minimal adjustment · Fast reaction",
+            ),
+            Self::FarMicroWall => (
+                "Long-range sub-0.5 degree micro-precision across a 30m range",
+                "Steady grip · >=90% acc at 30m",
+            ),
         }
     }
 
@@ -791,11 +890,24 @@ impl ScenarioKind {
                 nominal_distance_m: 26.0,
                 depth_range_m: [-31.0, -21.0],
             },
-            Self::Pasu | Self::ValorantHeadPeek | Self::Cs2AngleHold => ArenaDepthConfig {
+            Self::Pasu
+            | Self::ValorantHeadPeek
+            | Self::Cs2AngleHold
+            | Self::AnglePeek
+            | Self::JigglePeek
+            | Self::CrouchPeek
+            | Self::CounterStrafeTap
+            | Self::HeadLevelAngleHold => ArenaDepthConfig {
                 arena_bounds_min: [-10.0, 0.0, -20.0],
                 arena_bounds_max: [10.0, 8.0, 6.0],
                 nominal_distance_m: 15.0,
                 depth_range_m: [-16.0, -14.0],
+            },
+            Self::FarMicroWall => ArenaDepthConfig {
+                arena_bounds_min: [-12.0, 0.0, -35.0],
+                arena_bounds_max: [12.0, 9.0, 6.0],
+                nominal_distance_m: 30.0,
+                depth_range_m: [-32.0, -28.0],
             },
             Self::AirAether => ArenaDepthConfig {
                 arena_bounds_min: [-10.0, 0.0, -20.0],
@@ -2096,6 +2208,200 @@ impl ScenarioKind {
                 moving_inaccuracy_deg: 0.0,
                 cover_boxes: &[],
             },
+            Self::AnglePeek => ScenarioRules {
+                archetype: BotArchetype::Headshot {
+                    head_scale: 0.12 / (HUMANOID_HEAD_RADIUS_RATIO * 0.55),
+                },
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-2.4, 1.18, -16.0),
+                    max: DVec3::new(2.4, 1.22, -14.0),
+                    min_separation: 0.0,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [1.6, 2.6],
+                    interval_range: [0.6, 1.4],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-2.6, 1.18, -16.0),
+                    bounds_max: DVec3::new(2.6, 1.22, -14.0),
+                },
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.55,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 130,
+                score_miss: 25,
+                headshot_multiplier: 2.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &ANGLE_PEEK_COVER,
+            },
+            Self::JigglePeek => ScenarioRules {
+                archetype: BotArchetype::Headshot {
+                    head_scale: 0.11 / (HUMANOID_HEAD_RADIUS_RATIO * 0.55),
+                },
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-1.6, 1.18, -16.0),
+                    max: DVec3::new(1.8, 1.22, -14.5),
+                    min_separation: 0.0,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.55,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 140,
+                score_miss: 25,
+                headshot_multiplier: 2.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &JIGGLE_PEEK_COVER,
+            },
+            Self::CrouchPeek => ScenarioRules {
+                archetype: BotArchetype::Headshot {
+                    head_scale: 0.12 / (HUMANOID_HEAD_RADIUS_RATIO * 0.55),
+                },
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-2.0, 0.80, -15.5),
+                    max: DVec3::new(2.0, 0.86, -14.5),
+                    min_separation: 0.0,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [1.4, 2.2],
+                    interval_range: [0.6, 1.3],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-2.2, 0.80, -15.5),
+                    bounds_max: DVec3::new(2.2, 0.86, -14.5),
+                },
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.55,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 140,
+                score_miss: 25,
+                headshot_multiplier: 2.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &CROUCH_PEEK_COVER,
+            },
+            Self::CounterStrafeTap => ScenarioRules {
+                archetype: BotArchetype::Headshot {
+                    head_scale: 0.11 / (HUMANOID_HEAD_RADIUS_RATIO * 0.55),
+                },
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-3.2, 1.18, -16.0),
+                    max: DVec3::new(3.2, 1.22, -14.0),
+                    min_separation: 0.0,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [2.0, 3.2],
+                    interval_range: [0.5, 1.1],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-3.6, 1.18, -16.0),
+                    bounds_max: DVec3::new(3.6, 1.22, -14.0),
+                },
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.55,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 150,
+                score_miss: 30,
+                headshot_multiplier: 2.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 4.5,
+                cover_boxes: &COUNTER_STRAFE_COVER,
+            },
+            Self::HeadLevelAngleHold => ScenarioRules {
+                archetype: BotArchetype::Headshot {
+                    head_scale: 0.11 / (HUMANOID_HEAD_RADIUS_RATIO * 0.55),
+                },
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-1.0, 1.18, -15.2),
+                    max: DVec3::new(1.0, 1.22, -14.6),
+                    min_separation: 0.0,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [3.6, 5.4],
+                    interval_range: [0.45, 0.85],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-2.6, 1.18, -15.2),
+                    bounds_max: DVec3::new(2.6, 1.22, -14.6),
+                },
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.55,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 140,
+                score_miss: 25,
+                headshot_multiplier: 2.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &HEAD_HOLD_COVER,
+            },
+            Self::FarMicroWall => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Area {
+                    min: DVec3::new(-2.8, 1.1, -32.0),
+                    max: DVec3::new(2.8, 2.4, -28.0),
+                    min_separation: 0.8,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 4,
+                target_radius: 0.115,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 150,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &FAR_MICRO_WALL_COVER,
+            },
         }
     }
 }
@@ -2171,6 +2477,16 @@ impl FromStr for ScenarioKind {
             "close_orbit" | "close-orbit" | "closeorbit" | "orbit" => Ok(Self::CloseOrbit),
             "spray_control" | "spray-control" | "spraycontrol" | "spray" => Ok(Self::SprayControl),
             "hand_cannon" | "hand-cannon" | "handcannon" | "cannon" => Ok(Self::HandCannon),
+            "angle_peek" | "angle-peek" | "anglepeek" => Ok(Self::AnglePeek),
+            "jiggle_peek" | "jiggle-peek" | "jigglepeek" => Ok(Self::JigglePeek),
+            "crouch_peek" | "crouch-peek" | "crouchpeek" => Ok(Self::CrouchPeek),
+            "counter_strafe_tap" | "counter-strafe-tap" | "counterstrafetap" => {
+                Ok(Self::CounterStrafeTap)
+            }
+            "head_level_angle_hold" | "head-level-angle-hold" | "headlevelanglehold" => {
+                Ok(Self::HeadLevelAngleHold)
+            }
+            "far_micro_wall" | "far-micro-wall" | "farmicrowall" => Ok(Self::FarMicroWall),
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -3414,6 +3730,42 @@ impl ScenarioEngine {
         }
     }
 
+    pub fn is_target_visible_from(&self, eye: DVec3, target_idx: usize) -> bool {
+        let Some(target) = self.targets.get(target_idx) else {
+            return false;
+        };
+        let pt = target.aim_point();
+        let delta = pt - eye;
+        let dist = delta.length();
+        if dist <= 1e-6 {
+            return true;
+        }
+        self.cover_hit_distance(&Ray::new(eye, delta / dist), dist)
+            .is_none()
+    }
+
+    pub fn is_target_visible(&self, target_idx: usize) -> bool {
+        self.is_target_visible_from(self.eye(), target_idx)
+    }
+
+    fn apply_moving_inaccuracy(&mut self, ray: &Ray, rules: &ScenarioRules) -> Ray {
+        if rules.moving_inaccuracy_deg <= 0.0
+            || self.player.horizontal_speed() <= COUNTER_STRAFE_STILL_SPEED
+        {
+            return *ray;
+        }
+        let Some(dir) = ray.normalized_dir() else {
+            return *ray;
+        };
+        let (right, up) = screen_basis(dir);
+        let max_rad = rules.moving_inaccuracy_deg.to_radians();
+        let defl = self.rng.random_range(0.35..=1.0) * max_rad;
+        let phi = self.rng.random_range(0.0..TAU);
+        let spread_dir =
+            (dir * defl.cos() + (right * phi.cos() + up * phi.sin()) * defl.sin()).normalize();
+        Ray::new(ray.origin, spread_dir)
+    }
+
     fn cover_hit_distance(&self, ray: &Ray, max_dist: f64) -> Option<f64> {
         let dir = ray.normalized_dir()?;
         let mut best = None;
@@ -3488,7 +3840,8 @@ impl ScenarioEngine {
             _ => 0.0,
         };
 
-        let zone_hit = self.raycast_best_zone(ray, rules.archetype);
+        let shot_ray = self.apply_moving_inaccuracy(ray, &rules);
+        let zone_hit = self.raycast_best_zone(&shot_ray, rules.archetype);
 
         // Shooting the cue orb only reveals the choice targets and must not count as a scored shot.
         if self.config.kind == ScenarioKind::Decisionshot
@@ -3604,7 +3957,8 @@ impl ScenarioEngine {
         let rules = self.active_rules();
         let unit_dir = ray.normalized_dir().unwrap_or(DVec3::new(0.0, 0.0, -1.0));
 
-        let zone_hit = self.raycast_best_zone(ray, rules.archetype);
+        let shot_ray = self.apply_moving_inaccuracy(ray, &rules);
+        let zone_hit = self.raycast_best_zone(&shot_ray, rules.archetype);
 
         if let Some(hit) = zone_hit {
             self.tracking_hit_secs += dt_secs;
@@ -6849,7 +7203,7 @@ mod tests {
     #[test]
     fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
         assert_eq!(ScenarioKind::PARITY_18.len(), 18);
-        assert_eq!(ScenarioKind::ALL.len(), 40);
+        assert_eq!(ScenarioKind::ALL.len(), 46);
 
         struct ParityRow {
             kind: ScenarioKind,
@@ -7820,7 +8174,7 @@ mod tests {
 
     #[test]
     fn arena_depth_bounds_valid_for_all_40_scenarios() {
-        assert_eq!(ScenarioKind::ALL.len(), 40);
+        assert_eq!(ScenarioKind::ALL.len(), 46);
         for kind in ScenarioKind::ALL {
             let depth = kind.arena_depth();
             for axis in 0..3 {
@@ -7961,5 +8315,154 @@ mod tests {
             "jumped eye y={}",
             mv_eng.eye().y
         );
+    }
+
+    #[test]
+    fn t11_precision_maps_have_cover_occlusion_crouch_peek_counter_strafe_and_far_micro() {
+        let new_precision = [
+            ScenarioKind::AnglePeek,
+            ScenarioKind::JigglePeek,
+            ScenarioKind::CrouchPeek,
+            ScenarioKind::CounterStrafeTap,
+            ScenarioKind::HeadLevelAngleHold,
+            ScenarioKind::FarMicroWall,
+        ];
+        for kind in new_precision {
+            assert_eq!(kind.category_group(), CategoryGroup::Precision);
+            let rules = kind.rules();
+            assert!(rules.player_movement, "{kind} must enable player_movement");
+            assert!(!rules.cover_boxes.is_empty(), "{kind} needs cover_boxes");
+            let eng = ScenarioEngine::new(ScenarioConfig {
+                kind,
+                duration_secs: 15.0,
+                seed: 7,
+            });
+            assert_eq!(eng.cover_meshes().len(), rules.cover_boxes.len());
+            assert!(!eng.targets().is_empty(), "{kind} must spawn targets");
+            assert_eq!(ScenarioKind::from_str(kind.as_str()).unwrap(), kind);
+        }
+
+        // Cover blocks shots through AABBs on AnglePeek
+        let mut angle_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::AnglePeek,
+            duration_secs: 10.0,
+            seed: 1,
+        });
+        angle_eng.targets[0].collider = Collider::Sphere {
+            center: DVec3::new(-1.8, 1.2, -15.0),
+            radius: 0.55,
+        };
+        let blocked_ray = Ray::new(
+            angle_eng.eye(),
+            (angle_eng.targets[0].aim_point() - angle_eng.eye()).normalize(),
+        );
+        assert!(!angle_eng.is_target_visible(0));
+        assert_eq!(
+            angle_eng.handle_shot(&blocked_ray, 10_000_000),
+            ShotOutcome::Miss
+        );
+        // Peeking right clears the corner
+        let peek_input = ScenarioPlayerInput {
+            right: true,
+            aim_dir: DVec3::NEG_Z,
+            ..Default::default()
+        };
+        for _ in 0..40 {
+            angle_eng.step_with_input(1.0 / 60.0, &peek_input);
+        }
+        assert!(angle_eng.is_target_visible(0));
+        let clear_ray = Ray::new(
+            angle_eng.eye(),
+            (angle_eng.targets[0].aim_point() - angle_eng.eye()).normalize(),
+        );
+        assert!(matches!(
+            angle_eng.handle_shot(&clear_ray, 20_000_000),
+            ShotOutcome::Hit { .. }
+        ));
+
+        // CrouchPeek blocks standing eye height and clears when crouched
+        let mut crouch_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::CrouchPeek,
+            duration_secs: 10.0,
+            seed: 2,
+        });
+        assert!(
+            !crouch_eng.is_target_visible(0),
+            "standing ray should be blocked by overhead lintel"
+        );
+        let crouch_input = ScenarioPlayerInput {
+            crouch: true,
+            aim_dir: DVec3::NEG_Z,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            crouch_eng.step_with_input(1.0 / 60.0, &crouch_input);
+        }
+        assert!(crouch_eng.eye().y < 1.25);
+        assert!(
+            crouch_eng.is_target_visible(0),
+            "crouched ray should clear overhead lintel"
+        );
+        let crouch_ray = Ray::new(
+            crouch_eng.eye(),
+            (crouch_eng.targets[0].aim_point() - crouch_eng.eye()).normalize(),
+        );
+        assert!(matches!(
+            crouch_eng.handle_shot(&crouch_ray, 30_000_000),
+            ShotOutcome::Hit { .. }
+        ));
+
+        // CounterStrafeTap penalizes shots while running
+        let mut cs_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::CounterStrafeTap,
+            duration_secs: 10.0,
+            seed: 3,
+        });
+        let run_input = ScenarioPlayerInput {
+            right: true,
+            aim_dir: DVec3::NEG_Z,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            cs_eng.step_with_input(1.0 / 60.0, &run_input);
+        }
+        cs_eng.targets[0].collider = Collider::Sphere {
+            center: DVec3::new(cs_eng.eye().x, 1.18, -15.0),
+            radius: 0.55,
+        };
+        assert!(cs_eng.player_speed() > COUNTER_STRAFE_STILL_SPEED);
+        let mut moving_hits = 0;
+        for i in 0..20_u64 {
+            let aim = cs_eng.targets[0].aim_point();
+            let ray = Ray::new(cs_eng.eye(), (aim - cs_eng.eye()).normalize());
+            if matches!(
+                cs_eng.handle_shot(&ray, (40 + i) * 1_000_000),
+                ShotOutcome::Hit { .. }
+            ) {
+                moving_hits += 1;
+            }
+        }
+        assert!(
+            moving_hits < 10,
+            "moving inaccuracy should cause missed headshots, got {moving_hits}/20 hits"
+        );
+
+        // FarMicroWall targets sit at <= 0.5 deg and >= 0.3 deg angular diameter
+        let far_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::FarMicroWall,
+            duration_secs: 10.0,
+            seed: 4,
+        });
+        for t in far_eng.targets() {
+            let Collider::Sphere { center, radius } = t.collider else {
+                panic!("expected sphere");
+            };
+            let dist = (center - far_eng.eye()).length();
+            let ang_deg = 2.0 * (radius / dist).atan().to_degrees();
+            assert!(
+                (0.3..=0.5).contains(&ang_deg),
+                "FarMicroWall angular diameter {ang_deg:.4} deg out of [0.3, 0.5]"
+            );
+        }
     }
 }

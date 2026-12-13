@@ -41,6 +41,7 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 
 | T9 | done | Added `CategoryGroup { Precision, Movement }` + `label()` + `ScenarioKind::category_group()` in `aim_core::scenario`, and `DrillKind::category_group(selected_game)` in `aim_core::drills` (General drills delegate via `profile_game(selected_game)`). Added exhaustive unit tests over `ScenarioKind::ALL` and `DrillKind::ALL`. |
 | T10 | done | Added crouch (`step_with_crouch`, `eye_height`, `CROUCH_SPEED_SCALE = 0.55`) to `aim_core::movement::Mover`; wired `crouch: bool` into `DrillInput`, `Drill`, `DrillKeys` (`Ctrl`/`C`), and `menu/settings.rs` `CONTROLS`. Added `player_movement`, `moving_inaccuracy_deg`, `cover_boxes`, `ScenarioPlayerInput`, `step_with_input`, `eye()`, `cover_meshes()`, and cover-box collision/occlusion to `ScenarioRules`/`ScenarioEngine` while keeping existing stationary maps fixed at `(0.0, 1.6, 0.0)`. |
+| T11 | done | Added 6 Precision maps (`AnglePeek`, `JigglePeek`, `CrouchPeek`, `CounterStrafeTap`, `HeadLevelAngleHold`, `FarMicroWall`) with `cover_boxes` AABB occlusion (`raycast_best_zone`), moving inaccuracy (`apply_moving_inaccuracy`), `~0.44°` angular diameter on `FarMicroWall`, and `AimApp` wiring scenario `cover_meshes()` into `world_brushes` when `drill.is_none()`. Extended `ScriptedDriver` / `run_headless_profile` to crouch, peek around cover, and wait until still on `moving_inaccuracy_deg > 0.0`; updated `config.rs` (`help_text()` / `ALL.len() == 46`) and `e2e/src/schema.rs`. |
 
 ---
 

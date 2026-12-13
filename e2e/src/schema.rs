@@ -476,6 +476,12 @@ pub const ALL_SCENARIO_SLUGS: [&str; 34] = [
     "reflex_flick",
     "decisionshot",
     "audiospatial",
+    "angle_peek",
+    "jiggle_peek",
+    "crouch_peek",
+    "counter_strafe_tap",
+    "head_level_angle_hold",
+    "far_micro_wall",
 ];
 
 pub fn normalize_scenario_name(raw: &str) -> String {
@@ -516,6 +522,12 @@ pub fn normalize_scenario_name(raw: &str) -> String {
         "reflexflick" => "reflex_flick".to_string(),
         "decisionshot" => "decisionshot".to_string(),
         "audiospatial" | "audiospatial8" => "audiospatial".to_string(),
+        "anglepeek" => "angle_peek".to_string(),
+        "jigglepeek" => "jiggle_peek".to_string(),
+        "crouchpeek" => "crouch_peek".to_string(),
+        "counterstrafetap" => "counter_strafe_tap".to_string(),
+        "headlevelanglehold" => "head_level_angle_hold".to_string(),
+        "farmicrowall" => "far_micro_wall".to_string(),
         other => other.to_string(),
     }
 }
