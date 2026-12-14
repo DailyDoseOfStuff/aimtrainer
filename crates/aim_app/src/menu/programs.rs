@@ -206,18 +206,18 @@ pub fn draw_programs_page(
         let effective_deg = kind.effective_angular_diameter_deg(active_tier);
         let effective_radius = kind.effective_radius(active_tier);
         let motion_label = match rules.motion {
-            MotionProfile::Static => "Static",
-            MotionProfile::Strafer { .. } => "Strafer",
-            MotionProfile::SourceStrafe { .. } => "SourceStrafe",
-            MotionProfile::CircleTrack { .. } => "CircleTrack",
-            MotionProfile::RandomPath { .. } => "RandomPath 3D",
-            MotionProfile::Vertical { .. } => "Vertical",
-            MotionProfile::ForwardBack { .. } => "ForwardBack",
-            MotionProfile::Jumper { .. } => "Jumper",
+            MotionProfile::Static => "Still",
+            MotionProfile::Strafer { .. } => "Side to side",
+            MotionProfile::SourceStrafe { .. } => "Strafing",
+            MotionProfile::CircleTrack { .. } => "Circling",
+            MotionProfile::RandomPath { .. } => "Weaving",
+            MotionProfile::Vertical { .. } => "Up and down",
+            MotionProfile::ForwardBack { .. } => "In and out",
+            MotionProfile::Jumper { .. } => "Jumping",
             MotionProfile::Chasing { .. } => "Chasing",
-            MotionProfile::Glider { .. } => "Glider",
-            MotionProfile::Chaos { .. } => "Chaos",
-            MotionProfile::Whirl { .. } => "Orbit",
+            MotionProfile::Glider { .. } => "Gliding",
+            MotionProfile::Chaos { .. } => "Erratic",
+            MotionProfile::Whirl { .. } => "Orbiting",
         };
 
         calibre_card(ui, |ui| {
