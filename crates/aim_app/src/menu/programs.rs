@@ -59,6 +59,15 @@ impl PlayCard {
     }
 }
 
+/// The chip word for a skill.
+pub fn skill_word(skill: ScenarioCategory) -> &'static str {
+    match skill {
+        ScenarioCategory::Flick => "Click",
+        ScenarioCategory::Track => "Track",
+        ScenarioCategory::Switch => "Switch",
+    }
+}
+
 /// Cards under the tab for `game`, after the skill chip and the search box.
 pub fn play_cards(game: Game, filter: ProgramFilter, query: &str) -> Vec<PlayCard> {
     let q = query.trim().to_ascii_lowercase();
@@ -98,7 +107,23 @@ fn draw_card(
         .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
             calibre_card(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 120.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(rect, 6.0, theme::SURFACE_DIM);
+                ui.add_space(theme::SP_S);
                 ui.label(theme::headline_sm(card.name()));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(card.summary())
+                            .size(12.0)
+                            .color(theme::ON_SURFACE_VARIANT),
+                    )
+                    .truncate(),
+                );
+                let skill = card.skill();
+                ui.label(theme::label_md(skill_word(skill)).color(theme::category_color(skill)));
                 let best = match card {
                     PlayCard::Map(k) => d.ui_state.best_for_scenario(k).map(|(_, s)| s as f64),
                     PlayCard::Drill(k) => {
