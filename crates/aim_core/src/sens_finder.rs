@@ -440,6 +440,19 @@ impl SensFinderSession {
         }
         let mean_y_u = if n > 0 { y_u_sum / n as f64 } else { 0.5 };
 
+        // Compare each round with its own map, so a hard map does not read as a bad sens.
+        let y_u_orig = y_u;
+        for (i, t) in slice.iter().enumerate() {
+            let (sum, count) = slice
+                .iter()
+                .zip(&y_u_orig)
+                .filter(|(o, _)| o.scenario_kind == t.scenario_kind)
+                .fold((0.0, 0usize), |(s, c), (_, y)| (s + y, c + 1));
+            if count >= 2 {
+                y_u[i] = (y_u_orig[i] - sum / count as f64 + mean_y_u).clamp(0.0, 1.0);
+            }
+        }
+
         // Dual Gaussian Process (utility + balance) via in-place Cholesky-Banachiewicz
         let gp_u = Gp1d::fit(
             &u_obs[..n],
@@ -1961,5 +1974,61 @@ mod tests {
         let (lo, _) = multiplier_bounds(&cfg);
         let expected_lo = (expected_cm / MAX_CM_PER_360).max(MIN_MULT);
         assert!((lo - expected_lo).abs() < 1e-9);
+    }
+
+    fn fixed_trial(kind: ScenarioKind, mult: f64, fitness: f64, bias: f64) -> SensTrialResult {
+        SensTrialResult {
+            round_index: 0,
+            scenario_kind: kind,
+            multiplier: mult,
+            in_game_sens: 0.0,
+            cm_per_360: 0.0,
+            accuracy_pct: 0.0,
+            hits: 0,
+            shots: 0,
+            kills_per_sec: 0.0,
+            mean_abs_error_deg: 0.0,
+            mean_error_deg: 0.0,
+            overshoot_ratio: 0.0,
+            undershoot_ratio: 0.0,
+            tracking_otr: 0.0,
+            tracking_smoothness: 0.0,
+            bias,
+            fitness_score: fitness,
+            weight: 1.0,
+        }
+    }
+
+    #[test]
+    fn hard_map_does_not_look_like_bad_sens() {
+        // Map B is tried at faster multipliers than map A, so without the per-map
+        // correction its constant 30-point penalty would read as "faster is worse".
+        let rec_cm = |offset: f64| {
+            let mut f =
+                SensFinderSession::new(SensFinderConfig::default(), SensitivityConfig::default());
+            let score = |m: f64| 85.0 - 60.0 * (m / 1.1_f64).ln().powi(2);
+            for (a, b) in [(0.6, 1.3), (0.75, 1.6), (0.9, 2.0)] {
+                f.trials
+                    .push(fixed_trial(ScenarioKind::Microshot, a, score(a), 0.0));
+                f.trials.push(fixed_trial(
+                    ScenarioKind::Turn180Flick,
+                    b,
+                    score(b) - offset,
+                    0.0,
+                ));
+            }
+            f.recommend().recommended_cm_per_360
+        };
+        let (plain, hard) = (rec_cm(0.0), rec_cm(30.0));
+        assert!(
+            (hard / plain - 1.0).abs() < 0.02,
+            "offset map moved the recommendation: {plain:.2} -> {hard:.2} cm/360"
+        );
+        // The Kalman prior dominates the score term, so even without the correction the
+        // shift is only ~1%; the tight bound is what fails if the correction is removed.
+        assert!(
+            (hard / plain - 1.0).abs() < 0.001,
+            "{plain:.3} vs {hard:.3}"
+        );
     }
 }
