@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "memhub": {
+      "command": "node",
+      "args": ["${MEMHUB_HOME:-../memHub}/server/src/mcp.js"]
+    }
+  }
+}
