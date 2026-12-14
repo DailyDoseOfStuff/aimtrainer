@@ -10,7 +10,7 @@
 | Built | T1-T14 (below) |
 | Not built | T15-T23: per-game sensitivity finder, pad width, theme, plain language, per-map visuals, 4-tab navigation, new map select, saved per-map history, quiet HUD/results |
 | Checks at `562ce52` | fmt clean; clippy `-D warnings` clean; 310 unit tests pass (`raw_input_manager_disabled` skipped) |
-| e2e | 138/138 passed, but against a release binary dated 16:02, **before the T14 commit (16:12)**. Run `cargo build --release --workspace` and e2e again. |
+| e2e | 138/138 passed, but against a release binary dated 16:02, **before the T13 (16:08) and T14 (16:12) commits**. So e2e has not run T13 or T14. Run `cargo build --release --workspace` and e2e again. |
 | Hand testing | Nobody has played this build. |
 | Rollback point | tag `pre-agy` (plan committed, no code changes) |
 | Owner's old edit | stashed: `git stash list` → "local nav_tab=Settings tweak (pre-integration)" |
@@ -148,5 +148,5 @@ Base commit: `168a550 feat: add Aimlabs parity modes, two-phase AI sens finder, 
 ### agy run log (Claude)
 - 15:01 agy /teamwork started on plan.md.
 - 17:57 agy stopped: individual quota reached (HTTP 429, five-hour limit). T1-T14 committed, tree clean.
-- 18:05 Claude verified T1-T14: fmt, clippy -D warnings clean; workspace tests 310 pass (raw_input test skipped); e2e 138/138.
+- 18:05 Claude verified T1-T14: fmt, clippy -D warnings clean; workspace tests 310 pass (raw_input test skipped); e2e 138/138 (correction: the release binary predated T13 and T14, so e2e covered T1-T12 only).
 - Resume planned after quota reset (~19:32) with `agy -c`.

@@ -52,8 +52,8 @@ cd e2e; cargo test; cd ..
 
 ## Task order
 
-T15 → T16 → T21 → T17 → T22 → T20 → T18 → T19 → T23.
-(T21 moved earlier because T18 and T19 need saved scores.)
+T15 → T16 → T21 → T17 → T22 → T20 → T18 steps 1-3 → **T19** → T18 step 4 → T23.
+(T21 is earlier because T18 and T19 need saved scores. T19 comes before the tabs are removed, so there is never a build with no way to pick a map.)
 
 ---
 
@@ -62,6 +62,8 @@ T15 → T16 → T21 → T17 → T22 → T20 → T18 → T19 → T23.
 **Goal:** Valorant and Overwatch each get their own prior, round list and saved result. All other games behave as today.
 
 **Files:** `aim_core/src/scenario.rs`, `aim_core/src/sens_finder.rs`, `aim_core/src/profile.rs`, `aim_app/src/menu/sens_finder.rs`, `aim_app/src/app.rs`.
+
+**Which game:** the finder uses the game picked in Settings (`sens_cfg.game`, a `GameId`). No new picker. Show the game name on the setup card. Mapping to `profile::Game`: `GameId::Valorant` → `Game::Valorant`, `GameId::Overwatch` → `Game::Overwatch`, every other `GameId` has no profile (nothing extra is saved).
 
 **Already exists:** `FINDER_MODE_CYCLE` (4 modes), `SensFinderSession` (its `base_sens_cfg.game` is a `GameId`), `eval_h4_model` (starts the estimate with `u_kf` and `p_kf`; `u` means ln(cm/360)), maps `Microshot`, `FarMicroWall`, `WideWall`, `OneWallOneTarget`, `Controlstrafes`, `Turn180Flick`, `VerticalArcFlyer`, `DashBlinkTarget`, `CloseSpinTracking`.
 
@@ -85,7 +87,7 @@ In `sens_finder.rs` add `pub fn mode_cycle(game: GameId) -> &'static [ScenarioKi
 
 Every other `GameId`: today's `FINDER_MODE_CYCLE`.
 
-Then replace **every** use of `FINDER_MODE_CYCLE` (find with `git grep -n FINDER_MODE_CYCLE`: `new`, `current_scenario_kind`, `distinct_modes_tested`, `record_trial_with_insights`, both `diversity` lines, `menu/sens_finder.rs` mode chips, `app.rs` fallback) with the session's cycle. "Number of modes" means the number of **different** maps in the cycle (6 for Valorant and Overwatch, 4 otherwise), not the cycle length. Menu chips show each different map once.
+Then replace **every** use of `FINDER_MODE_CYCLE` (find with `git grep -n FINDER_MODE_CYCLE`: `new`, `current_scenario_kind`, `distinct_modes_tested` (it uses a fixed array `[false; FINDER_MODE_CYCLE.len()]`; count the distinct kinds in the cycle that appear in `trials` instead), `record_trial_with_insights`, both `diversity` lines, `menu/sens_finder.rs` mode chips, `app.rs` fallback) with the session's cycle. "Number of modes" means the number of **different** maps in the cycle (6 for Valorant and Overwatch, 4 otherwise), not the cycle length. Menu chips show each different map once.
 If you miss one use, confidence is silently wrong.
 
 Existing finder tests use `GameId::Valorant` and expect 4 modes. Change those tests to `GameId::Cs2`. Do not delete them.
@@ -101,6 +103,7 @@ In `eval_h4_model`, replace the two starting values of `u_kf` and `p_kf`:
 | Overwatch | ln(35) | (ln(60/20)/4)² |
 | other | unchanged | unchanged |
 
+Clamp the new `u_kf` start to `[u_min, u_max]`.
 This is a soft starting guess only. Do **not** change `multiplier_bounds` or the 0.25x-4x and 5-160 cm limits.
 Test `valorant_prior_pulls_toward_60`: base 40 cm/360, four rounds with no hits; recommended cm/360 is closer to 60 than to 40. If this fails, report it; do not tune constants.
 
@@ -123,8 +126,14 @@ pub finder: Option<FinderResult>,
 ```
 
 with `pub struct FinderResult { pub cm_per_360: f64, pub confidence_pct: f64 }` (derive the same traits as `Hitbox` plus serde). Fix every `GameProfile { .. }` literal with `finder: None`.
-In `app.rs` `apply_finder_recommendation`: if the finder's game is Valorant or Overwatch, set that profile's `finder` in `self.ui_state.drill.profiles`, then call `self.ui_state.drill.save_profile(game)`.
+In `app.rs` `apply_finder_recommendation`, keep what it does today (sets the free-play sens). Then, if the game maps to a `Game`, take that profile (`self.ui_state.drill.profiles[game_idx(game)]`), and:
+- set `finder = Some(FinderResult { cm_per_360: rec.recommended_cm_per_360, confidence_pct: rec.confidence_pct })`;
+- set its `sens` so drills feel the same, using the **profile's own DPI**: `sens = 360.0 * 2.54 / (yaw * profile.dpi * cm_per_360)`, yaw = 0.07 for Valorant, 0.0066 for Overwatch;
+- call `self.ui_state.drill.save_profile(game)`.
+
+Check the result with `GameProfile::cm_per_360()`.
 On the finder setup card show "Last result: 52.3 cm/360 (91%)" for the selected game, when present.
+Test: after Apply, the profile's `cm_per_360()` equals the recommendation within 0.5%, also when the profile DPI differs from the free-play DPI.
 Test: old profile JSON without `finder` still loads; a saved result survives reload.
 
 **Done when:** all checks pass and e2e passes.
@@ -151,7 +160,7 @@ Test `hard_map_does_not_look_like_bad_sens`: two maps whose scores differ only b
   `let cm180 = u.exp() / 2.0; let room = mousepad_cm * k; lp -= 8.0 * (cm180 / room - 1.0).max(0.0).powi(2);`
   where `k` = 0.8 for Overwatch, 1.0 otherwise.
 
-Test `small_pad_raises_sensitivity`: with a 20 cm pad the recommended cm/360 is not higher than with pad 0, for a player whose raw result is about 60 cm.
+Test `small_pad_raises_sensitivity`: with a 20 cm pad the recommended cm/360 is at least 5% lower than with pad 0, for a player whose raw result is about 60 cm.
 
 ---
 
@@ -249,9 +258,9 @@ Then:
 | Air (indigo) | .048 .036 .078 | .036 .030 .062 | .200 .140 .340 | .028 .022 .052 |
 
 2. Add four `vec4<f32>` fields `map_floor, map_wall, map_grid, map_sky` **at the end** of `FrameUniforms`: in the Rust struct in `renderer.rs` **and** in all four WGSL files, same order. All five must match or rendering breaks.
-3. Add `set_map_theme(..)` to the renderer, stored the same way arena bounds are (`git grep -n set_arena_bounds`), default = Still. Do not add a field to `FrameEffects`.
+3. In `renderer.rs`: add a field `map_theme: MapTheme` to `struct SceneCore` (default = the Still colours), use it where `let frame_uniforms = FrameUniforms` is built, and add `pub fn set_map_theme(&mut self, theme: MapTheme)` on `Renderer` that writes that field. `aim_render` already depends on `aim_core`. Do not add a field to `FrameEffects`.
 4. In `arena.wgsl` replace the hard-coded colours: floor base → `frame.map_floor.rgb`; all wall bases → `frame.map_wall.rgb`; ceiling base and fog colour → `frame.map_sky.rgb`; major grid and axis colours → `frame.map_grid.rgb`; minor grid → `mix(base, frame.map_grid.rgb, 0.4)`. Keep the user tint multiplications.
-5. In `app.rs`, where `arena_bounds` is set each frame, call the setter with the current map's theme. For drills: Precision → Peek theme, Movement → Open theme.
+5. In `app.rs`, just before the `FrameEffects { .. }` literal (`git grep -n "FrameEffects {" -- crates/aim_app`), call `set_map_theme` on the renderer with the current map's theme. For drills: Precision → Peek theme, Movement → Open theme.
 
 Tests: every `ScenarioKind::ALL` returns a theme; the four themes differ. Then run the app and look at one map from each family.
 
@@ -266,7 +275,7 @@ One commit per step. Each must compile and pass tests.
 1. Add `NavTab::Progress`: a page listing recent runs and, per map, best score and accuracy from `ScenarioHistory`, plus the accuracy chart from `hub.rs`.
 2. Add `NavTab::SensFinder`: clicking it does what `UiAction::OpenSensFinderSetup` does.
 3. Crosshair: the existing `SettingsSection::Crosshair` shows the full crosshair editor (`draw_crosshair_page`) instead of a link. Keep the top-bar tab until step 4.
-4. Top bar shows exactly **Play, Sens Finder, Progress, Settings**. Default tab = `NavTab::Play`. Remove `Programs`, `Crosshair`, `Drills` from the bar. Delete an enum variant only after nothing uses it; update tests that name it.
+4. **Only after T19 is committed.** Top bar shows exactly **Play, Sens Finder, Progress, Settings**. Default tab = `NavTab::Play`. Remove `Programs`, `Crosshair`, `Drills` from the bar. Delete an enum variant only after nothing uses it; update tests that name it.
 
 Keep saved playlists, settings and drill profiles exactly as they are.
 
@@ -276,7 +285,9 @@ Keep saved playlists, settings and drill profiles exactly as they are.
 
 **Files:** `aim_app/src/menu/programs.rs` (turn it into the Play page), `menu/mod.rs`.
 
-1. Top: two large tabs **Precision** and **Movement** (from `category_group()`). Below: search box, chips `All / Click / Track / Switch`, chips `All games / Valorant / Overwatch`. Delete `ProgramSort` if nothing else uses it.
+Wiring: in `draw_ui`, `NavTab::Play` must draw this new page (not `hub.rs`), and the `is_split_page` match that lists `NavTab::Programs | NavTab::Crosshair` must include `NavTab::Play`.
+
+1. Top: two large tabs labelled **Precision (Valorant style)** and **Movement (Overwatch style)**, from `category_group()`. Below: search box and chips `All / Click / Track / Switch`. No game chips (scenarios have no game field; the two tabs are the game split). Delete `ProgramSort` if nothing else uses it.
 2. Below: a card grid: 3 columns, 2 when compact-medium, 1 when `Breakpoint::Compact`. Scenarios and drills both appear; drills follow the same category tab.
 3. Card content, top to bottom: preview (120 px tall), name (18), one-line `summary()` (12), skill word in its colour, "Best 4210" or "Not played", a **Play** button.
 4. Preview is drawn with `egui::Painter` from `map_theme()`: rectangle filled with `wall`; lower third filled with `floor`; 4 vertical and 2 horizontal lines in `grid`; cover boxes as darker rectangles; 1-3 circles in the accent for targets. Colours are linear: convert with `pow(x, 1/2.2)` before `Color32`.
