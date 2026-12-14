@@ -500,7 +500,7 @@ fn draw_hero_range_preview(ui: &mut egui::Ui, width: f32, height: f32) {
     p.circle_filled(c, 1.8, theme::ON_SURFACE);
 }
 
-fn draw_accuracy_chart(ui: &mut egui::Ui, recent: &[RecentSessionEntry]) {
+pub(super) fn draw_accuracy_chart(ui: &mut egui::Ui, recent: &[RecentSessionEntry]) {
     let mut entries: Vec<&RecentSessionEntry> = recent.iter().take(7).collect();
     entries.reverse();
     let delta_text = if entries.len() >= 2 {

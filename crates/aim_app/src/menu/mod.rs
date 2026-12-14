@@ -4,6 +4,7 @@ pub mod hub;
 pub mod hud;
 pub mod modals;
 pub mod programs;
+pub mod progress;
 pub mod sens_finder;
 pub mod settings;
 
@@ -58,6 +59,7 @@ pub enum NavTab {
     Programs,
     Crosshair,
     Drills,
+    Progress,
     Settings,
 }
 
@@ -501,6 +503,9 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                                     NavTab::Drills => {
                                                         drills::draw_drills_page(ui, d, &mut res)
                                                     }
+                                                    NavTab::Progress => {
+                                                        progress::draw_progress_page(ui, d)
+                                                    }
                                                     NavTab::Settings => {
                                                         settings::draw_settings_content(
                                                             ui, d, false, &mut res, bp,
@@ -618,6 +623,11 @@ fn draw_top_command_bar(
                                     NavTab::Crosshair,
                                     "Crosshair",
                                     "Crosshair editor with preview",
+                                ),
+                                (
+                                    NavTab::Progress,
+                                    "Progress",
+                                    "Recent runs and best score per map",
                                 ),
                                 (
                                     NavTab::Settings,
@@ -1062,6 +1072,14 @@ mod tests {
             accuracy_pct: 92.5,
             time_per_kill_ms: 210.0,
         });
+        ui_state.scenario_history.record(
+            ScenarioKind::Gridshot,
+            aim_core::scenario_history::Run {
+                score: 1500,
+                accuracy_pct: 92.5,
+                time_per_kill_ms: 210.0,
+            },
+        );
         ui_state.playlist_results.push(ModeRunRecord {
             kind: ScenarioKind::Gridshot,
             stats: SessionStats {
@@ -1136,6 +1154,7 @@ mod tests {
             NavTab::Programs,
             NavTab::Crosshair,
             NavTab::Drills,
+            NavTab::Progress,
             NavTab::Settings,
         ] {
             ui_state.phase = AppPhase::MainMenu;
@@ -1357,6 +1376,7 @@ mod tests {
             (AppPhase::MainMenu, NavTab::Play),
             (AppPhase::MainMenu, NavTab::Programs),
             (AppPhase::MainMenu, NavTab::Crosshair),
+            (AppPhase::MainMenu, NavTab::Progress),
             (AppPhase::MainMenu, NavTab::Settings),
             (AppPhase::Playing, NavTab::Play),
             (
