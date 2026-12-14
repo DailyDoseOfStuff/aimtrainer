@@ -14,6 +14,7 @@ use aim_core::benchmarks::{AIMLABS_S2_TASKS, VoltaicDifficulty, voltaic_s5_scena
 use aim_core::scenario::{
     ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics, SessionStats, TargetSizeTier,
 };
+use aim_core::scenario_history::ScenarioHistory;
 use aim_core::sens_finder::{SensFinderConfig, SensFinderSession};
 use aim_core::sensitivity::{GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig};
 use aim_core::telemetry::LatencySummary;
@@ -230,6 +231,8 @@ pub struct UiState {
     pub paste_code_open: bool,
     pub paste_code_buf: String,
     pub drill: drills::DrillUi,
+    /// Best score and recent runs per map; read and written only when `drill.prefs_dir` is set.
+    pub scenario_history: ScenarioHistory,
     pub settings_section: settings::SettingsSection,
     /// Recoil profile picked in Settings; the app applies it after the UI pass.
     pub weapon: aim_core::weapon::WeaponKind,
@@ -267,6 +270,7 @@ impl UiState {
             paste_code_open: false,
             paste_code_buf: String::new(),
             drill: drills::DrillUi::load(None),
+            scenario_history: ScenarioHistory::default(),
             settings_section: settings::SettingsSection::default(),
             weapon: aim_core::weapon::WeaponKind::Classic,
         }

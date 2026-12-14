@@ -26,6 +26,7 @@ use aim_core::scenario::{
     BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScenarioPlayerInput,
     ScorecardMetrics, SessionStats, ShotOutcome,
 };
+use aim_core::scenario_history::ScenarioHistory;
 use aim_core::sens_finder::{SensFinderSession, mode_cycle};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
@@ -283,6 +284,11 @@ impl AimApp {
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
         );
+        if let Some(dir) = &ui_state.drill.prefs_dir {
+            let (h, warn) = ScenarioHistory::load(&ScenarioHistory::path(dir));
+            ui_state.scenario_history = h;
+            ui_state.drill.status.extend(warn);
+        }
         ui_state.countdown_secs = cfg.countdown_secs;
         let prefs_save_blocked = cfg.prefs_load_warning.is_some();
         if let Some(warn) = &cfg.prefs_load_warning {
