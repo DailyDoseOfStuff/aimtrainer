@@ -1,17 +1,33 @@
 # Handoff — aimtrainer
 
-## Current status (2026-12-13, 23:10)
+## Current status (2026-12-14)
 
-**Next work: follow [BUILD_SPEC.md](BUILD_SPEC.md).** It has T15-T23 step by step.
+**BUILD_SPEC.md T15-T23 is built**, except T15 step 3 (stopped, needs a decision, see below). Built in a Linux cloud session: nothing has been run or seen on Windows.
 
 | Item | State |
 |---|---|
-| Branch | `work/integration`, not merged to `main` (owner has not tested yet) |
-| Built | T1-T14 (below) |
-| Not built | T15-T23: per-game sensitivity finder, pad width, theme, plain language, per-map visuals, 4-tab navigation, new map select, saved per-map history, quiet HUD/results |
-| Checks at `562ce52` | fmt clean; clippy `-D warnings` clean; 310 unit tests pass (`raw_input_manager_disabled` skipped) |
-| e2e | 138/138 passed, but against a release binary dated 16:02, **before the T13 (16:08) and T14 (16:12) commits**. So e2e has not run T13 or T14. Run `cargo build --release --workspace` and e2e again. |
-| Hand testing | Nobody has played this build. |
+| Branch | `claude/project-thread-1j30n2`, started from `work/integration` at `e1c86f1` (fast-forward only; the cloud session may push only to its own branch). PR into `main`, not merged: owner playtests first. To continue locally: `git fetch origin && git checkout work/integration && git merge --ff-only origin/claude/project-thread-1j30n2`. |
+| Built | T1-T23 (table below). T15 step 3 not built. |
+| Checks at the T23 commits | `cargo fmt --check` clean; `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` clean; aim_core 186 + aim_app 111 unit tests pass (`raw_input_manager_disabled` skipped); aim_render tests compile; e2e compiles (`cargo check --tests` for the Windows target). |
+| Not run | aim_render GPU tests (no GPU adapter on Linux; 19 of them failed there before any change too), e2e (needs the game window on Windows), `launch.bat`. |
+| e2e | Last pass 138/138 was against a binary **before T13 and T14**, so e2e has not run T13-T23. Run `cargo build --release --workspace`, then e2e. |
+| Hand testing | Nobody has played or looked at this build. See "Test on Windows" below. |
+
+### Test on Windows (T15-T23)
+| Where | Check |
+|---|---|
+| Build | `cargo build --release --workspace`, e2e, `launch.bat` starts the app |
+| Render tests | `cargo test -p aim_render` passes on a machine with a GPU (T20 added 4 fields to the shader uniforms) |
+| Map visuals (T20) | Play one map per family (Still, Peek, Open, Air): each has its own arena colours, grid lines readable |
+| Theme (T17) | Amber accent and grey surfaces read well; check the sizes left unchanged (24, 16, 20, 15, 17, 72) |
+| Top bar (T18) | Exactly Play, Sens Finder, Progress, Settings; app opens on Play |
+| Play page (T19) | Precision/Movement tabs, search, chips; clicking a card opens details, its Play button starts the map; previews look right at small and full window sizes |
+| Overwatch weapon (T18) | Weapon picker now in Settings > Profiles and still saves |
+| Crosshair (T18) | Settings > Crosshair shows the full editor; pasting a crosshair code applies it |
+| Sens Finder (T15, T16) | Valorant and Overwatch round lists differ (Overwatch includes Wide Swing Flick); mousepad width in the setup card; the result is saved per game profile |
+| HUD (T23) | During a run only timer and score show. "Hold Left Click to track" now shows only in Debug: decide if tracking players need it back |
+| Results (T23) | Score with +/- from best (blank first run), chart after 2 runs, one advice sentence, Retry/Back, Details opens |
+| Progress (T21) | Best scores survive a restart; existing users start with no PBs until they replay each map |
 | Rollback point | tag `pre-agy` (plan committed, no code changes) |
 | Owner's old edit | stashed: `git stash list` → "local nav_tab=Settings tweak (pre-integration)" |
 
