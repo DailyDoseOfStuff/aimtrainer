@@ -318,9 +318,9 @@ pub fn slider_row(
 
 pub fn category_color(category: ScenarioCategory) -> Color32 {
     match category {
-        ScenarioCategory::Flick => PRIMARY,
-        ScenarioCategory::Track => SECONDARY,
-        ScenarioCategory::Switch => TERTIARY,
+        ScenarioCategory::Flick => Color32::from_rgb(0xF8, 0x71, 0x71),
+        ScenarioCategory::Track => Color32::from_rgb(0x60, 0xA5, 0xFA),
+        ScenarioCategory::Switch => Color32::from_rgb(0xC0, 0x84, 0xFC),
     }
 }
 
