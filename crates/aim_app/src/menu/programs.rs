@@ -562,19 +562,6 @@ fn draw_depth_schematic(ui: &mut egui::Ui, kind: ScenarioKind, effective_radius:
     );
 
     p.text(
-        egui::pos2(rect.left() + theme::SP_M, rect.top() + theme::SP_S),
-        egui::Align2::LEFT_TOP,
-        format!(
-            "TOP-DOWN ARENA BOUNDS: X[{:.0}, {:.0}]m  Z[{:.0}, {:.0}]m",
-            depth.arena_bounds_min[0],
-            depth.arena_bounds_max[0],
-            depth.arena_bounds_min[2],
-            depth.arena_bounds_max[2],
-        ),
-        egui::FontId::monospace(12.0),
-        theme::ON_SURFACE_VARIANT,
-    );
-    p.text(
         egui::pos2(rect.right() - theme::SP_M, rect.bottom() - theme::SP_S),
         egui::Align2::RIGHT_BOTTOM,
         format!("Nominal {:.1}m", depth.nominal_distance_m),
