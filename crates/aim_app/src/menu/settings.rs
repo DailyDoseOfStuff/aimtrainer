@@ -1,7 +1,7 @@
 use super::{Breakpoint, UiAction, UiDrawContext, UiFrameResult};
 use crate::audio::AudioConfig;
 use crate::config::{HudMode, UiScaleSetting};
-use crate::theme::{self, calibre_card, primary_pill_button, secondary_pill_button};
+use crate::theme::{self, calibre_card, secondary_pill_button};
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
@@ -158,7 +158,7 @@ pub fn draw_settings_content(
             }
         });
         ui.add_space(theme::SP_M);
-        draw_section(ui, d, section, from_pause, sens_locked, res);
+        draw_section(ui, d, section, sens_locked, res);
         ui.add_space(theme::SP_M);
         draw_footer(ui, d, from_pause, sens_locked, res);
     } else {
@@ -185,7 +185,7 @@ pub fn draw_settings_content(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(content_w);
-                    draw_section(ui, d, section, from_pause, sens_locked, res);
+                    draw_section(ui, d, section, sens_locked, res);
                     ui.add_space(theme::SP_M);
                     draw_footer(ui, d, from_pause, sens_locked, res);
                 },
@@ -199,7 +199,6 @@ fn draw_section(
     ui: &mut egui::Ui,
     d: &mut UiDrawContext<'_>,
     section: SettingsSection,
-    from_pause: bool,
     sens_locked: bool,
     res: &mut UiFrameResult,
 ) {
@@ -266,26 +265,14 @@ fn draw_section(
             });
         }
         SettingsSection::Crosshair => {
-            calibre_card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(theme::headline_sm("Crosshair"));
-                ui.add(
-                    egui::Label::new(theme::body_md(
-                        "The crosshair editor has its own page with a live preview and share codes.",
-                    ))
-                    .wrap(),
-                );
-                ui.add_space(theme::SP_S);
-                if from_pause {
-                    ui.label(
-                        theme::body_sm("Open it from the main menu after this run.")
-                            .color(theme::ON_SURFACE_VARIANT),
-                    );
-                } else if primary_pill_button(ui, "Open crosshair editor").clicked() {
-                    d.ui_state.nav_tab = super::NavTab::Crosshair;
-                    d.ui_state.phase = super::AppPhase::MainMenu;
-                }
-            });
+            // Stacked (Compact) layout: the settings column is narrow and already scrolls.
+            super::crosshair::draw_crosshair_page(
+                ui,
+                d,
+                res,
+                ui.available_height(),
+                Breakpoint::Compact,
+            );
         }
         SettingsSection::Hud => {
             calibre_card(ui, |ui| {
