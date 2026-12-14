@@ -236,10 +236,8 @@ pub fn draw_programs_page(
                     .wrap(),
             );
             ui.add_space(theme::SP_XS);
-            ui.horizontal_wrapped(|ui| {
-                info_pill(ui, &format!("Purpose: {purpose}"));
-                info_pill(ui, &format!("Goal: {goal}"));
-            });
+            ui.add(egui::Label::new(theme::body_md(format!("Purpose: {purpose}"))).wrap());
+            ui.add(egui::Label::new(theme::body_md(format!("Goal: {goal}"))).wrap());
             ui.add_space(theme::SP_M);
             draw_depth_schematic(
                 ui,
