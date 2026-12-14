@@ -2,7 +2,7 @@
 
 ## Current status (2026-12-14)
 
-**BUILD_SPEC.md T15-T23 is built**, except T15 step 3 (stopped, needs a decision, see below). Built in a Linux cloud session: nothing has been run or seen on Windows.
+**BUILD_SPEC.md T15-T23 is built**, except T15 step 3 (stopped, needs a decision, see below). Built in a Linux cloud session; tested on Windows 2026-12-14 (all automated checks pass), not yet hand-played.
 
 | Item | State |
 |---|---|
@@ -24,8 +24,8 @@ Run on this PC after `git merge --ff-only origin/claude/project-thread-1j30n2` i
 | GPU render tests (T20 uniforms) | `cargo test -p aim_render -- --test-threads=1` | 34/34 |
 | e2e | `cargo test --manifest-path e2e/Cargo.toml --no-fail-fast -- --test-threads=1` | lib 17, tier1 53, tier2 39, tier3 16, tier4 9, tier5 4 = 138/138 |
 | `launch.bat` smoke | run it, check process after 8 s | `aimtrainer.exe` running and responding; stopped by PID |
-| Prefs safety (T1-T4) | backed up `%APPDATA%\Calibre\user_config.json`, launched twice against it, diffed | file unchanged byte for byte, no `.bak` written. Scripted/e2e runs use no prefs path (`config.rs` ~1606), so they never touch real prefs or `scenario_history.json` |
-| Menu checklist rows | — | **not done**: computer-use could not be granted over Remote Control for `aimtrainer.exe` (not a Start-menu app). All UI rows below remain for a human |
+| Prefs safety (T1-T4) | backed up `%APPDATA%\Calibre\user_config.json`, launched twice against it (no settings changed), diffed | **load path** verified on real prefs: file unchanged byte for byte, no `.bak`. Save path (atomic write, debounce, `.bak`) not exercised: nothing was changed in the UI. Scripted/e2e runs use no prefs path (`config.rs` ~1606), so they never touch real prefs or `scenario_history.json` |
+| Menu checklist rows | — | **not done on screen**: computer-use could not be granted over Remote Control for `aimtrainer.exe` (not a Start-menu app). To let an agent do them, send the request from the Claude desktop app on this PC. Test-covered only (not seen): Overwatch finder rounds include Wide Swing Flick (`overwatch_cycle_counts`), weapon save (`set_weapon_saves_only_the_target_game_profile`), PB save (`finished_round_is_saved_to_scenario_history`), results card drawn with no best/gain/loss (menu smoke test). Eyes-only: colours, previews, card vs Play hit-testing, crosshair paste, HUD look |
 
 ### Test on Windows (T15-T23)
 | Where | Check |
@@ -116,7 +116,9 @@ Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md
 | Error | Fix / status |
 |---|---|
 | Clippy `chunks_exact_to_as_chunks` at `renderer.rs:4481` | Fixed in T5 (`as_chunks::<4>().0`); workspace clippy clean |
-| `raw_input_manager_disabled...` test fails on this PC | Known; skipped in the check command. |
+| `raw_input_manager_disabled...` test fails on this PC | Known; skipped in the check command. Passed on 12-14: may be flaky, not proven fixed. |
+| 12-14: `cmd //c launch.bat` from Git Bash said "not recognized" | Use PowerShell `cmd /c <absolute path>\launch.bat`. |
+| 12-14: computer-use refused `aimtrainer.exe` over Remote Control | Only Start-menu apps by display name can be granted remotely; approve from the desktop app on the PC instead. Do not screen-capture by script to get around it. |
 | aim_render test failed once in parallel run | Passes alone; GPU contention, no change. |
 | T6 `handle_redraw` borrow error on `self.frame_world_brushes()` | Changed to associated helper `AimApp::frame_world_brushes(&self.world_brushes)` for split-borrow compatibility. |
 | T7 `ElevationPreAim` / `PreAimWalk` `harder_level_never_scores_higher_for_ideal_play` failed when changing `autopilot` | Kept `autopilot` in `drills/mod.rs` unchanged and fixed `grade_placement` in `drills/peeks.rs` to skip corner grading while a bot is visible (`SPEC.md`). |
