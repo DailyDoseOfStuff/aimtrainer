@@ -1,6 +1,6 @@
 use crate::config::ScriptedProfile;
 use aim_core::camera::{Camera, MAX_PITCH_RAD};
-use aim_core::scenario::ScenarioEngine;
+use aim_core::scenario::{COUNTER_STRAFE_STILL_SPEED, ScenarioEngine, ScenarioKind};
 use aim_core::sensitivity::SensitivityConfig;
 use glam::DVec3;
 use std::f64::consts::{PI, TAU};
@@ -11,6 +11,12 @@ pub struct ScriptedStep {
     pub dx: f64,
     pub dy: f64,
     pub mouse_button: Option<ElementState>,
+    pub forward: bool,
+    pub back: bool,
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+    pub crouch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -21,6 +27,8 @@ pub struct ScriptedDriver {
     shot_count: u64,
     tracking_timer_secs: f64,
     tracking_holding: bool,
+    prev_target_aim: Option<DVec3>,
+    prev_dt_secs: f64,
 }
 
 impl ScriptedDriver {
@@ -32,6 +40,8 @@ impl ScriptedDriver {
             shot_count: 0,
             tracking_timer_secs: 0.0,
             tracking_holding: false,
+            prev_target_aim: None,
+            prev_dt_secs: 0.0,
         }
     }
 
@@ -64,12 +74,63 @@ impl ScriptedDriver {
         let is_tracking = engine.config().kind.is_tracking();
         let first_target_aim = engine.targets().first().map(|t| t.aim_point());
         let first_target_body = engine.targets().first().map(|t| t.center());
+        let rules = engine.active_rules();
+        let mut forward = false;
+        let mut back = false;
+        let mut left = false;
+        let mut right = false;
+        let jump = false;
+        let mut crouch = false;
+        let mut target_visible = true;
+
+        if self.profile == ScriptedProfile::AimHits && rules.player_movement {
+            if engine.config().kind == ScenarioKind::CrouchPeek {
+                crouch = true;
+            }
+            target_visible = engine
+                .targets()
+                .first()
+                .is_some_and(|_| engine.is_target_visible(0));
+            if !target_visible {
+                let eye = engine.eye();
+                let mut best_dx = 0.0_f64;
+                for mag in [0.6, 1.2, 1.8, 2.4, 3.0] {
+                    if engine.is_target_visible_from(eye + DVec3::X * mag, 0) {
+                        best_dx = mag;
+                        break;
+                    }
+                    if engine.is_target_visible_from(eye - DVec3::X * mag, 0) {
+                        best_dx = -mag;
+                        break;
+                    }
+                }
+                if best_dx > 0.0 {
+                    right = true;
+                } else if best_dx < 0.0 {
+                    left = true;
+                }
+            }
+        }
+        let _ = (&mut forward, &mut back);
 
         let (dx, dy, mouse_button) = if is_tracking {
             self.tracking_timer_secs += dt;
             let (dx, dy) = match self.profile {
                 ScriptedProfile::AimHits => match first_target_aim {
-                    Some(c) => aim_deltas_to_point_xy(camera, c, rad_x, rad_y),
+                    Some(c) => {
+                        let lead = if let Some(prev) = self.prev_target_aim
+                            && self.prev_dt_secs > 1e-6
+                            && dt > 0.0
+                            && (c - prev).length() < 2.0
+                        {
+                            c + ((c - prev) / self.prev_dt_secs) * dt
+                        } else {
+                            c
+                        };
+                        self.prev_target_aim = Some(c);
+                        self.prev_dt_secs = dt;
+                        aim_deltas_to_point_xy(camera, lead, rad_x, rad_y)
+                    }
                     None => (0.0, 0.0),
                 },
                 ScriptedProfile::Mixed => {
@@ -110,8 +171,12 @@ impl ScriptedDriver {
         } else {
             self.shot_cooldown_secs -= dt;
             let ready_to_fire = self.shot_cooldown_secs <= 0.0;
-            let fire_allowed =
-                ready_to_fire && (self.profile != ScriptedProfile::MissOnly || self.frame_idx >= 1);
+            let still_ok = rules.moving_inaccuracy_deg <= 0.0
+                || engine.player_speed() <= COUNTER_STRAFE_STILL_SPEED;
+            let vis_ok = self.profile != ScriptedProfile::AimHits || target_visible;
+            let fire_allowed = ready_to_fire
+                && (self.profile != ScriptedProfile::MissOnly || self.frame_idx >= 1)
+                && (self.profile != ScriptedProfile::AimHits || (vis_ok && still_ok));
 
             let (dx, dy) = match self.profile {
                 ScriptedProfile::AimHits => match first_target_aim {
@@ -154,6 +219,12 @@ impl ScriptedDriver {
             dx,
             dy,
             mouse_button,
+            forward,
+            back,
+            left,
+            right,
+            jump,
+            crouch,
         }
     }
 }
@@ -253,7 +324,7 @@ fn shortest_signed_angle_diff(target: f64, current: f64) -> f64 {
 mod tests {
     use super::*;
     use aim_core::hit::Collider;
-    use aim_core::scenario::{ScenarioConfig, ScenarioKind, ShotOutcome};
+    use aim_core::scenario::{ScenarioConfig, ScenarioKind, ScenarioPlayerInput, ShotOutcome};
     use aim_core::sensitivity::GameId;
 
     fn run_headless_profile(
@@ -269,6 +340,7 @@ mod tests {
             kind,
             duration_secs,
             seed: 42,
+            ..ScenarioConfig::default()
         });
         let mut driver = ScriptedDriver::new(profile);
 
@@ -289,7 +361,17 @@ mod tests {
                     ElementState::Released => holding = false,
                 }
             }
-            engine.tick(dt);
+            let player_input = ScenarioPlayerInput {
+                forward: step.forward,
+                back: step.back,
+                left: step.left,
+                right: step.right,
+                jump: step.jump,
+                crouch: step.crouch,
+                aim_dir: cam.forward(),
+            };
+            engine.step_with_input(dt, &player_input);
+            cam.position = engine.eye();
             if kind.is_tracking() {
                 engine.handle_tracking_sample(&cam.ray(), dt, holding);
             }
@@ -421,6 +503,7 @@ mod tests {
                 kind: ScenarioKind::Gridshot,
                 duration_secs: 1.5,
                 seed: 42,
+                ..ScenarioConfig::default()
             });
             let mut driver = ScriptedDriver::new(ScriptedProfile::AimHits);
             let mut elapsed_ns = 0_u64;

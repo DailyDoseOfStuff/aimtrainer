@@ -4,6 +4,7 @@ pub mod hub;
 pub mod hud;
 pub mod modals;
 pub mod programs;
+pub mod progress;
 pub mod sens_finder;
 pub mod settings;
 
@@ -12,8 +13,9 @@ use crate::config::{AppConfig, HudMode, UiScaleSetting};
 use crate::theme;
 use aim_core::benchmarks::{AIMLABS_S2_TASKS, VoltaicDifficulty, voltaic_s5_scenarios};
 use aim_core::scenario::{
-    ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics, SessionStats,
+    ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics, SessionStats, TargetSizeTier,
 };
+use aim_core::scenario_history::ScenarioHistory;
 use aim_core::sens_finder::{SensFinderConfig, SensFinderSession};
 use aim_core::sensitivity::{GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig};
 use aim_core::telemetry::LatencySummary;
@@ -23,13 +25,6 @@ use aim_render::{
 use std::time::Instant;
 
 pub const MAX_RECENT_SESSIONS: usize = 20;
-
-pub const WARMUP_PACK: [ScenarioKind; 4] = [
-    ScenarioKind::Microshot,
-    ScenarioKind::Strafetrack,
-    ScenarioKind::Spidershot,
-    ScenarioKind::Switchtrack,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Breakpoint {
@@ -54,9 +49,8 @@ impl Breakpoint {
 pub enum NavTab {
     #[default]
     Play,
-    Programs,
-    Crosshair,
-    Drills,
+    Progress,
+    SensFinder,
     Settings,
 }
 
@@ -75,7 +69,7 @@ impl ProgramFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Flick => "Flick",
+            Self::Flick => "Click",
             Self::Track => "Track",
             Self::Switch => "Switch",
         }
@@ -87,28 +81,6 @@ impl ProgramFilter {
             Self::Flick => cat == ScenarioCategory::Flick,
             Self::Track => cat == ScenarioCategory::Track,
             Self::Switch => cat == ScenarioCategory::Switch,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProgramSort {
-    #[default]
-    Default,
-    Name,
-    Pb,
-    Category,
-}
-
-impl ProgramSort {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Name, Self::Pb, Self::Category];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Name => "Name",
-            Self::Pb => "Best PB",
-            Self::Category => "Category",
         }
     }
 }
@@ -157,6 +129,7 @@ pub enum UiAction {
     OpenSettings {
         from_pause: bool,
     },
+    OpenSensSettings,
     BackFromSettings,
     ResetDefaults,
     Resume,
@@ -208,9 +181,10 @@ pub struct UiState {
     pub pre_pause_phase: Option<AppPhase>,
     pub nav_tab: NavTab,
     pub program_filter: ProgramFilter,
-    pub program_sort: ProgramSort,
     pub program_search: String,
-    pub inspected_scenario: ScenarioKind,
+    /// Map whose details panel is open on the Play page.
+    pub inspected_scenario: Option<ScenarioKind>,
+    pub scenario_size_tiers: std::collections::HashMap<ScenarioKind, TargetSizeTier>,
     pub countdown_secs: f64,
     pub selected_modes: Vec<ScenarioKind>,
     pub playlist_index: usize,
@@ -228,6 +202,11 @@ pub struct UiState {
     pub paste_code_open: bool,
     pub paste_code_buf: String,
     pub drill: drills::DrillUi,
+    /// Best score and recent runs per map; read and written only when `drill.prefs_dir` is set.
+    pub scenario_history: ScenarioHistory,
+    /// Map's best score before the last finished run (`None` on its first run); the results
+    /// card shows the difference from it.
+    pub best_before_run: Option<i64>,
     pub settings_section: settings::SettingsSection,
     /// Recoil profile picked in Settings; the app applies it after the UI pass.
     pub weapon: aim_core::weapon::WeaponKind,
@@ -242,11 +221,11 @@ impl UiState {
                 AppPhase::MainMenu
             },
             pre_pause_phase: None,
-            nav_tab: NavTab::Drills,
+            nav_tab: NavTab::Play,
             program_filter: ProgramFilter::All,
-            program_sort: ProgramSort::Default,
             program_search: String::new(),
-            inspected_scenario: default_kind,
+            inspected_scenario: None,
+            scenario_size_tiers: std::collections::HashMap::new(),
             countdown_secs: if is_scripted { 0.0 } else { 3.0 },
             selected_modes: vec![default_kind],
             playlist_index: 0,
@@ -264,6 +243,8 @@ impl UiState {
             paste_code_open: false,
             paste_code_buf: String::new(),
             drill: drills::DrillUi::load(None),
+            scenario_history: ScenarioHistory::default(),
+            best_before_run: None,
             settings_section: settings::SettingsSection::default(),
             weapon: aim_core::weapon::WeaponKind::Classic,
         }
@@ -312,19 +293,33 @@ impl UiState {
         self.selected_modes.get(self.playlist_index).copied()
     }
 
+    pub fn size_tier_for(&self, kind: ScenarioKind) -> TargetSizeTier {
+        if !kind.supports_size_tier() {
+            return TargetSizeTier::Default;
+        }
+        self.scenario_size_tiers
+            .get(&kind)
+            .copied()
+            .unwrap_or(TargetSizeTier::Default)
+    }
+
+    pub fn set_size_tier_for(&mut self, kind: ScenarioKind, tier: TargetSizeTier) {
+        if !kind.supports_size_tier() || tier == TargetSizeTier::Default {
+            self.scenario_size_tiers.remove(&kind);
+        } else {
+            self.scenario_size_tiers.insert(kind, tier);
+        }
+    }
+
     pub fn push_recent_session(&mut self, entry: RecentSessionEntry) {
         self.recent_sessions.insert(0, entry);
         self.recent_sessions.truncate(MAX_RECENT_SESSIONS);
     }
 
     pub fn best_for_scenario(&self, kind: ScenarioKind) -> Option<(f64, i64)> {
-        let mut best_acc: Option<f64> = None;
-        let mut best_score: Option<i64> = None;
-        for entry in self.recent_sessions.iter().filter(|e| e.kind == kind) {
-            best_acc = Some(best_acc.map_or(entry.accuracy_pct, |b| b.max(entry.accuracy_pct)));
-            best_score = Some(best_score.map_or(entry.score, |b| b.max(entry.score)));
-        }
-        best_acc.zip(best_score)
+        self.scenario_history
+            .record_of(kind)
+            .map(|r| (r.best_accuracy, r.best_score))
     }
 
     pub fn playlist_totals(&self) -> (i64, u64, u64, f64) {
@@ -433,7 +428,7 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                     .show(ui, |ui| {
                         let avail = ui.available_size();
                         let is_split_page = matches!(d.ui_state.phase, AppPhase::MainMenu)
-                            && matches!(d.ui_state.nav_tab, NavTab::Programs | NavTab::Crosshair)
+                            && d.ui_state.nav_tab == NavTab::Play
                             && bp != Breakpoint::Compact;
                         if is_split_page {
                             let max_w = avail.x.min(1560.0);
@@ -441,15 +436,7 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(max_w, avail.y),
                                     egui::Layout::top_down(egui::Align::Min),
-                                    |ui| match d.ui_state.nav_tab {
-                                        NavTab::Programs => programs::draw_programs_page(
-                                            ui, d, &mut res, avail.y, bp,
-                                        ),
-                                        NavTab::Crosshair => crosshair::draw_crosshair_page(
-                                            ui, d, &mut res, avail.y, bp,
-                                        ),
-                                        _ => {}
-                                    },
+                                    |ui| programs::draw_programs_page(ui, d, &mut res, avail.y, bp),
                                 );
                             });
                         } else {
@@ -464,21 +451,16 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| match d.ui_state.phase {
                                                 AppPhase::MainMenu => match d.ui_state.nav_tab {
-                                                    NavTab::Play => {
-                                                        hub::draw_hub_page(ui, d, &mut res, bp)
+                                                    NavTab::Play => programs::draw_programs_page(
+                                                        ui, d, &mut res, avail.y, bp,
+                                                    ),
+                                                    NavTab::Progress => {
+                                                        progress::draw_progress_page(ui, d)
                                                     }
-                                                    NavTab::Programs => {
-                                                        programs::draw_programs_page(
-                                                            ui, d, &mut res, avail.y, bp,
+                                                    NavTab::SensFinder => {
+                                                        sens_finder::draw_sens_finder_setup(
+                                                            ui, d, &mut res,
                                                         )
-                                                    }
-                                                    NavTab::Crosshair => {
-                                                        crosshair::draw_crosshair_page(
-                                                            ui, d, &mut res, avail.y, bp,
-                                                        )
-                                                    }
-                                                    NavTab::Drills => {
-                                                        drills::draw_drills_page(ui, d, &mut res)
                                                     }
                                                     NavTab::Settings => {
                                                         settings::draw_settings_content(
@@ -556,94 +538,94 @@ fn draw_top_command_bar(
                 )),
         )
         .show(ui, |ui| {
-            let draw_nav = |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                let p = ui.painter_at(icon_rect);
-                p.rect_filled(icon_rect, 6.0, theme::PRIMARY);
-                let c = icon_rect.center();
-                p.circle_stroke(c, 7.5, egui::Stroke::new(1.8, theme::ON_PRIMARY));
-                p.circle_filled(c, 2.0, theme::ON_PRIMARY);
-                ui.add_space(theme::SP_XS);
-                ui.label(theme::headline_sm("CALIBRE"));
-                ui.add_space(theme::SP_S);
+            let draw_nav =
+                |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    let p = ui.painter_at(icon_rect);
+                    p.rect_filled(icon_rect, 6.0, theme::PRIMARY);
+                    let c = icon_rect.center();
+                    p.circle_stroke(c, 7.5, egui::Stroke::new(1.8, theme::ON_PRIMARY));
+                    p.circle_filled(c, 2.0, theme::ON_PRIMARY);
+                    ui.add_space(theme::SP_XS);
+                    ui.label(theme::headline_sm("CALIBRE"));
+                    ui.add_space(theme::SP_S);
 
-                let can_switch_tabs = matches!(
-                    d.ui_state.phase,
-                    AppPhase::MainMenu
-                        | AppPhase::SensFinderSetup
-                        | AppPhase::Settings { from_pause: false }
-                );
-                egui::Frame::new()
-                    .fill(theme::SURFACE_CONTAINER_LOW)
-                    .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(20.0)
-                    .inner_margin(egui::Margin::symmetric(4, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let tabs = [
-                                (
-                                    NavTab::Drills,
-                                    "Drills",
-                                    "Valorant, Overwatch and General drills, playlists",
-                                ),
-                                (NavTab::Play, "Free play", "Quick start and recent sessions"),
-                                (
-                                    NavTab::Programs,
-                                    "Programs",
-                                    "Scenario library and playlists",
-                                ),
-                                (
-                                    NavTab::Crosshair,
-                                    "Crosshair",
-                                    "Crosshair editor with preview",
-                                ),
-                                (
-                                    NavTab::Settings,
-                                    "Settings",
-                                    "Sens, profiles, video, HUD, audio, controls",
-                                ),
-                            ];
-                            for (i, (tab, label, tip)) in tabs.into_iter().enumerate() {
-                                if i == 1 {
-                                    ui.add(
-                                        egui::Separator::default().vertical().spacing(theme::SP_S),
-                                    );
-                                }
-                                let on_tab = d.ui_state.nav_tab == tab;
-                                let active = match d.ui_state.phase {
-                                    AppPhase::MainMenu => on_tab,
-                                    AppPhase::Settings { .. } => tab == NavTab::Settings,
-                                    _ => false,
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(label).size(13.0).strong().color(
-                                        if active {
-                                            theme::ON_PRIMARY
-                                        } else {
-                                            theme::ON_SURFACE_VARIANT
-                                        },
+                    let can_switch_tabs = matches!(
+                        d.ui_state.phase,
+                        AppPhase::MainMenu
+                            | AppPhase::SensFinderSetup
+                            | AppPhase::Settings { from_pause: false }
+                    );
+                    egui::Frame::new()
+                        .fill(theme::SURFACE_CONTAINER_LOW)
+                        .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let tabs = [
+                                    (NavTab::Play, "Play", "Pick a map or drill and play it"),
+                                    (
+                                        NavTab::SensFinder,
+                                        "Sens Finder",
+                                        "Find your sensitivity for a game",
                                     ),
-                                )
-                                .fill(if active {
-                                    theme::PRIMARY
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                })
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(16.0);
-                                if ui
-                                    .add_enabled(can_switch_tabs, btn)
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    d.ui_state.nav_tab = tab;
-                                    d.ui_state.phase = AppPhase::MainMenu;
+                                    (
+                                        NavTab::Progress,
+                                        "Progress",
+                                        "Recent runs and best score per map",
+                                    ),
+                                    (
+                                        NavTab::Settings,
+                                        "Settings",
+                                        "Sens, profiles, video, HUD, audio, controls",
+                                    ),
+                                ];
+                                for (tab, label, tip) in tabs {
+                                    let on_tab = d.ui_state.nav_tab == tab;
+                                    let active = match d.ui_state.phase {
+                                        AppPhase::MainMenu => on_tab,
+                                        AppPhase::Settings { .. } => tab == NavTab::Settings,
+                                        AppPhase::SensFinderSetup
+                                        | AppPhase::SensFinderRoundReview
+                                        | AppPhase::SensFinderPhase1Prompt
+                                        | AppPhase::SensFinderSummary => tab == NavTab::SensFinder,
+                                        _ => false,
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(label).size(14.0).strong().color(
+                                            if active {
+                                                theme::ON_PRIMARY
+                                            } else {
+                                                theme::ON_SURFACE_VARIANT
+                                            },
+                                        ),
+                                    )
+                                    .fill(if active {
+                                        theme::PRIMARY
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(10.0);
+                                    if ui
+                                        .add_enabled(can_switch_tabs, btn)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        if tab == NavTab::SensFinder {
+                                            // The finder is a flow of phases, not a page; keep the tab we came from.
+                                            res.action = Some(UiAction::OpenSensFinderSetup);
+                                        } else {
+                                            d.ui_state.nav_tab = tab;
+                                            d.ui_state.phase = AppPhase::MainMenu;
+                                        }
+                                    }
                                 }
-                            }
+                            });
                         });
-                    });
-            };
+                };
 
             let draw_right_controls =
                 |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
@@ -663,7 +645,7 @@ fn draw_top_command_bar(
                         let pill_resp = egui::Frame::new()
                             .fill(theme::SURFACE_CONTAINER_LOW)
                             .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                            .corner_radius(16.0)
+                            .corner_radius(10.0)
                             .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
                                 ui.label(theme::label_md(format!(
@@ -679,16 +661,14 @@ fn draw_top_command_bar(
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text("Open Sensitivity Settings");
                         if pill_resp.clicked() {
-                            d.ui_state.nav_tab = NavTab::Settings;
-                            d.ui_state.settings_section = settings::SettingsSection::Sensitivity;
-                            d.ui_state.phase = AppPhase::MainMenu;
+                            res.action = Some(UiAction::OpenSensSettings);
                         }
                     }
                 };
 
             if compact_bar {
                 ui.horizontal_wrapped(|ui| {
-                    draw_nav(ui, d);
+                    draw_nav(ui, d, res);
                     if ui
                         .add(
                             egui::Button::new(
@@ -703,7 +683,7 @@ fn draw_top_command_bar(
                 });
             } else {
                 ui.horizontal(|ui| {
-                    draw_nav(ui, d);
+                    draw_nav(ui, d, res);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         draw_right_controls(ui, d, res);
                     });
@@ -716,7 +696,7 @@ pub fn info_pill(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(theme::SURFACE_CONTAINER_LOW)
         .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-        .corner_radius(12.0)
+        .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(theme::label_sm(text));
@@ -766,7 +746,7 @@ pub fn benchmark_status_label(kind: ScenarioKind) -> Option<String> {
 pub fn draw_benchmark_pill(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(theme::SURFACE_VARIANT)
-        .corner_radius(12.0)
+        .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(theme::label_sm(text).color(theme::SECONDARY));
@@ -793,11 +773,14 @@ pub fn reset_customizations_to_default(
         .position(|g| g.cli_name() == sens_cfg.game.cli_name())
         .unwrap_or(0);
     scenario_cfg.duration_secs = ScenarioConfig::default().duration_secs;
+    scenario_cfg.size_tier = TargetSizeTier::Default;
     *crosshair_builder = def_app.crosshair;
     *cosmetics = def_app.cosmetics;
     *render_options = def_app.render_options;
     *audio_cfg = def_app.audio;
     ui_state.countdown_secs = 3.0;
+    ui_state.weapon = aim_core::weapon::WeaponKind::Classic;
+    ui_state.scenario_size_tiers.clear();
 }
 
 #[cfg(test)]
@@ -979,6 +962,7 @@ mod tests {
             kind: ScenarioKind::SmoothPill,
             duration_secs: 75.0,
             seed: 99,
+            ..ScenarioConfig::default()
         };
         let mut crosshair_builder = CrosshairBuilderConfig {
             length_px: 22.0,
@@ -1039,6 +1023,14 @@ mod tests {
             accuracy_pct: 92.5,
             time_per_kill_ms: 210.0,
         });
+        ui_state.scenario_history.record(
+            ScenarioKind::Gridshot,
+            aim_core::scenario_history::Run {
+                score: 1500,
+                accuracy_pct: 92.5,
+                time_per_kill_ms: 210.0,
+            },
+        );
         ui_state.playlist_results.push(ModeRunRecord {
             kind: ScenarioKind::Gridshot,
             stats: SessionStats {
@@ -1110,21 +1102,15 @@ mod tests {
 
         for tab in [
             NavTab::Play,
-            NavTab::Programs,
-            NavTab::Crosshair,
-            NavTab::Drills,
+            NavTab::Progress,
+            NavTab::SensFinder,
             NavTab::Settings,
         ] {
             ui_state.phase = AppPhase::MainMenu;
             ui_state.nav_tab = tab;
             run_frame(&mut ui_state);
         }
-        // Drills page with the Overwatch profile selected for General drills.
-        ui_state.drill.game = aim_core::profile::Game::Overwatch;
-        ui_state.nav_tab = NavTab::Drills;
-        run_frame(&mut ui_state);
-
-        // Redesigned menu: every settings section and drill category, narrow to wide.
+        // Redesigned menu: every settings section and the Play page, narrow to wide.
         for size in [
             egui::vec2(600.0, 640.0),
             egui::vec2(960.0, 720.0),
@@ -1136,24 +1122,21 @@ mod tests {
                 ui_state.settings_section = s;
                 run_frame(&mut ui_state);
             }
-            ui_state.nav_tab = NavTab::Drills;
-            let tags = aim_core::drills::DrillTag::ALL.map(Some);
-            for t in [None].into_iter().chain(tags) {
-                ui_state.drill.tag = t;
-                ui_state.drill.category = None;
-                run_frame(&mut ui_state);
-                for c in drills::categories_for(t) {
-                    ui_state.drill.category = Some(c);
+            ui_state.nav_tab = NavTab::Play;
+            for game in aim_core::profile::Game::ALL {
+                ui_state.drill.game = game;
+                for f in ProgramFilter::ALL {
+                    ui_state.program_filter = f;
                     run_frame(&mut ui_state);
                 }
             }
+            ui_state.program_filter = ProgramFilter::All;
+            ui_state.inspected_scenario = Some(ScenarioKind::Microshot);
+            run_frame(&mut ui_state);
+            ui_state.inspected_scenario = Some(ScenarioKind::Strafetrack);
+            run_frame(&mut ui_state);
+            ui_state.inspected_scenario = None;
         }
-        // A category with no drills under the chosen tag is cleared, not left as an empty page.
-        ui_state.drill.tag = Some(aim_core::drills::DrillTag::Valorant);
-        ui_state.drill.category = Some(aim_core::drills::DrillCategory::Tracking);
-        run_frame(&mut ui_state);
-        assert_eq!(ui_state.drill.category, None);
-        ui_state.drill.tag = None;
         screen.set(egui::vec2(1280.0, 720.0));
 
         // Drill HUD (countdown, playing, paused) and the drill results panel.
@@ -1197,6 +1180,24 @@ mod tests {
         run_frame(&mut ui_state);
         ui_state.drill.hud = None;
         ui_state.drill.result = None;
+
+        // Results card (T23): a second stored run draws the score line; the best before the
+        // run gives no difference, a gain and a loss.
+        ui_state.scenario_history.record(
+            ScenarioKind::Gridshot,
+            aim_core::scenario_history::Run {
+                score: 1300,
+                accuracy_pct: 88.0,
+                time_per_kill_ms: 230.0,
+            },
+        );
+        for best in [None, Some(1000), Some(1500)] {
+            ui_state.best_before_run = best;
+            for phase in [AppPhase::RoundComplete, AppPhase::PlaylistComplete] {
+                ui_state.phase = phase;
+                run_frame(&mut ui_state);
+            }
+        }
 
         for phase in [
             AppPhase::Settings { from_pause: false },
@@ -1332,8 +1333,8 @@ mod tests {
 
         for (phase, tab) in [
             (AppPhase::MainMenu, NavTab::Play),
-            (AppPhase::MainMenu, NavTab::Programs),
-            (AppPhase::MainMenu, NavTab::Crosshair),
+            (AppPhase::MainMenu, NavTab::Progress),
+            (AppPhase::MainMenu, NavTab::SensFinder),
             (AppPhase::MainMenu, NavTab::Settings),
             (AppPhase::Playing, NavTab::Play),
             (
@@ -1433,5 +1434,340 @@ mod tests {
         assert!(crosshair::decode_crosshair_code("not!valid!base64").is_err());
         assert!(crosshair::decode_crosshair_code("e30=").is_ok()); // "{}" uses defaults
         assert!(crosshair::decode_crosshair_code("AAAA").is_err());
+    }
+
+    fn find_text_center_in_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) => {
+                    if t.galley.text().contains(needle) {
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        return Some(rect.center());
+                    }
+                    None
+                }
+                egui::Shape::Vec(vec) => vec.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    }
+
+    fn run_ui_frame(
+        ctx: &egui::Context,
+        ui_state: &mut UiState,
+        sens_cfg: &mut SensitivityConfig,
+        events: Vec<egui::Event>,
+    ) -> (UiFrameResult, egui::FullOutput) {
+        let mut r6_mult = R6S_DEFAULT_MULTIPLIER;
+        let mut selected_game_idx = 0;
+        let mut scenario_cfg = ScenarioConfig::default();
+        let mut crosshair_builder = CrosshairBuilderConfig::default();
+        let mut cosmetics = ArenaTargetCosmetics::default();
+        let mut render_options = LowLatencyRenderOptions::default();
+        let mut audio_cfg = AudioConfig::default();
+        let mut ui_scale = UiScaleSetting::Fixed(1.0);
+        let mut hud_mode = HudMode::Standard;
+        let mut res = UiFrameResult::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 1400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_pass(raw, |ctx| {
+            let mut d = UiDrawContext {
+                ui_state,
+                sens_cfg,
+                r6_mult: &mut r6_mult,
+                selected_game_idx: &mut selected_game_idx,
+                scenario_cfg: &mut scenario_cfg,
+                crosshair_builder: &mut crosshair_builder,
+                cosmetics: &mut cosmetics,
+                render_options: &mut render_options,
+                audio_cfg: &mut audio_cfg,
+                ui_scale: &mut ui_scale,
+                hud_mode: &mut hud_mode,
+                stats: SessionStats::default(),
+                scorecard: ScorecardMetrics::default(),
+                hud_summary: LatencySummary::default(),
+                hud_vram: VramStats::default(),
+                hud_mem: aim_render::ProcessMemoryStats::default(),
+                present_label: "immediate",
+                ads_active: false,
+                rand_mult: 1.0,
+                left_mouse_held: false,
+            };
+            res = draw_ui(ctx, &mut d);
+        });
+        out.textures_delta.clear();
+        (res, out)
+    }
+
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn t6_h5_top_bar_sens_pill_emits_action_instead_of_escaping_finder() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        let mut sens_cfg = SensitivityConfig::default();
+        ui_state.finder_session = Some(SensFinderSession::new(
+            SensFinderConfig::default(),
+            sens_cfg,
+        ));
+        ui_state.phase = AppPhase::SensFinderPhase1Prompt;
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        let pill_pos = find_text_center_in_shapes(&out.shapes, "cm/360°)")
+            .expect("top-bar sens pill should render");
+
+        let (res, _) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, click_at(pill_pos));
+        assert!(
+            res.action.is_some(),
+            "clicking top-bar sens pill during active finder must emit a cleanup UiAction rather than mutating phase directly"
+        );
+    }
+
+    #[test]
+    fn t6_m3_sensitivity_controls_disabled_during_active_drill() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.phase = AppPhase::Settings { from_pause: true };
+        ui_state.settings_section = settings::SettingsSection::Sensitivity;
+        ui_state.drill.hud = Some(drills::DrillHud {
+            kind: aim_core::drills::DrillKind::PreAimWalk,
+            game: aim_core::profile::Game::Valorant,
+            level: 1,
+            time_left: 20.0,
+            duration: 30.0,
+            score: 0.0,
+            hits: 0,
+            shots: 0,
+            speed: 0.0,
+            recoil_deg: 0.0,
+            weapon: None,
+            charge: None,
+        });
+        let mut sens_cfg = SensitivityConfig {
+            in_game_sens: 2.5,
+            ..SensitivityConfig::default()
+        };
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        let reset_pos = find_text_center_in_shapes(&out.shapes, "Reset section")
+            .expect("Reset section button should be visible");
+
+        let (res, _) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, click_at(reset_pos));
+        assert!(
+            !res.sens_changed && (sens_cfg.in_game_sens - 2.5).abs() < 1e-9,
+            "Sensitivity Reset section must be disabled while a drill is active"
+        );
+    }
+
+    #[test]
+    fn t6_m4_reset_all_defaults_disabled_during_active_drill() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.phase = AppPhase::Settings { from_pause: true };
+        ui_state.drill.hud = Some(drills::DrillHud {
+            kind: aim_core::drills::DrillKind::PreAimWalk,
+            game: aim_core::profile::Game::Valorant,
+            level: 1,
+            time_left: 20.0,
+            duration: 30.0,
+            score: 0.0,
+            hits: 0,
+            shots: 0,
+            speed: 0.0,
+            recoil_deg: 0.0,
+            weapon: None,
+            charge: None,
+        });
+        let mut sens_cfg = SensitivityConfig::default();
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        let reset_all_pos = find_text_center_in_shapes(&out.shapes, "Reset All Defaults")
+            .expect("Reset All Defaults button should render");
+
+        let (res, _) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, click_at(reset_all_pos));
+        assert_ne!(
+            res.action,
+            Some(UiAction::ResetDefaults),
+            "Reset All Defaults must be disabled while a drill is active"
+        );
+    }
+
+    #[test]
+    fn t6_m5_settings_tab_does_not_show_dead_back_button() {
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.phase = AppPhase::MainMenu;
+        ui_state.nav_tab = NavTab::Settings;
+        let mut sens_cfg = SensitivityConfig::default();
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        assert!(
+            find_text_center_in_shapes(&out.shapes, "Back").is_none(),
+            "dead Back button must not appear on main-menu Settings tab"
+        );
+    }
+
+    #[test]
+    fn t6_m6_drill_profile_edits_autosave_without_manual_save_button() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_menu_t6_m6_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.drill = drills::DrillUi::load(Some(dir.clone()));
+        ui_state.phase = AppPhase::MainMenu;
+        ui_state.nav_tab = NavTab::Settings;
+        ui_state.settings_section = settings::SettingsSection::Profiles;
+        let mut sens_cfg = SensitivityConfig::default();
+
+        let (_, out) = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+        // Drag the Valorant sensitivity DragValue (default 0.289) across frames, then release.
+        let sens_val_pos = find_text_center_in_shapes(&out.shapes, "0.289")
+            .expect("Valorant sensitivity value should render in Profiles");
+
+        let _ = run_ui_frame(
+            &ctx,
+            &mut ui_state,
+            &mut sens_cfg,
+            vec![
+                egui::Event::PointerMoved(sens_val_pos),
+                egui::Event::PointerButton {
+                    pos: sens_val_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_ui_frame(
+            &ctx,
+            &mut ui_state,
+            &mut sens_cfg,
+            vec![egui::Event::PointerMoved(
+                sens_val_pos + egui::vec2(40.0, 0.0),
+            )],
+        );
+        // Release pointer on next frame -> should trigger debounced autosave.
+        let _ = run_ui_frame(
+            &ctx,
+            &mut ui_state,
+            &mut sens_cfg,
+            vec![egui::Event::PointerButton {
+                pos: sens_val_pos + egui::vec2(40.0, 0.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let _ = run_ui_frame(&ctx, &mut ui_state, &mut sens_cfg, vec![]);
+
+        let val_path =
+            aim_core::profile::GameProfile::path(&dir, aim_core::profile::Game::Valorant);
+        let ow_path =
+            aim_core::profile::GameProfile::path(&dir, aim_core::profile::Game::Overwatch);
+        assert!(
+            val_path.exists(),
+            "editing Valorant drill profile must autosave without clicking Save profiles"
+        );
+        assert!(
+            !ow_path.exists(),
+            "editing Valorant drill profile must not write Overwatch profile"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t8_l6_reset_customizations_resets_weapon_to_classic() {
+        let mut sens_cfg = SensitivityConfig::default();
+        let mut r6_mult = R6S_DEFAULT_MULTIPLIER;
+        let mut selected_game_idx = 0;
+        let mut scenario_cfg = ScenarioConfig::default();
+        let mut crosshair_builder = CrosshairBuilderConfig::default();
+        let mut cosmetics = ArenaTargetCosmetics::default();
+        let mut render_options = LowLatencyRenderOptions::default();
+        let mut audio_cfg = AudioConfig::default();
+        let mut ui_state = UiState::new(ScenarioKind::Gridshot, false);
+        ui_state.weapon = aim_core::weapon::WeaponKind::TacticalRifle;
+
+        reset_customizations_to_default(
+            &mut sens_cfg,
+            &mut r6_mult,
+            &mut selected_game_idx,
+            &mut scenario_cfg,
+            &mut crosshair_builder,
+            &mut cosmetics,
+            &mut render_options,
+            &mut audio_cfg,
+            &mut ui_state,
+        );
+        assert_eq!(ui_state.weapon, aim_core::weapon::WeaponKind::Classic);
+    }
+
+    #[test]
+    fn t13_microshot_tier_selector_updates_scenario_size_tier() {
+        let mut ui_state = UiState::new(ScenarioKind::Microshot, false);
+        assert_eq!(
+            ui_state.size_tier_for(ScenarioKind::Microshot),
+            TargetSizeTier::Default
+        );
+        assert!(
+            (ScenarioKind::Microshot.effective_angular_diameter_deg(TargetSizeTier::Default)
+                - 0.64)
+                .abs()
+                < 1e-6
+        );
+        ui_state.set_size_tier_for(ScenarioKind::Microshot, TargetSizeTier::FarMicro);
+        assert_eq!(
+            ui_state.size_tier_for(ScenarioKind::Microshot),
+            TargetSizeTier::FarMicro
+        );
+        assert_eq!(
+            ui_state.size_tier_for(ScenarioKind::Gridshot),
+            TargetSizeTier::Default
+        );
+        assert!(
+            (ScenarioKind::Microshot.effective_angular_diameter_deg(TargetSizeTier::FarMicro)
+                - 0.45)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (ScenarioKind::Microshot.effective_angular_diameter_deg(TargetSizeTier::Standard)
+                - 1.0)
+                .abs()
+                < 1e-6
+        );
     }
 }

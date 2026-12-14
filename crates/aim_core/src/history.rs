@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::drills::{DrillKind, DrillMetrics, MAX_LEVEL};
@@ -64,30 +65,7 @@ impl DrillHistory {
     /// Missing file = empty. Corrupt file is copied to `<file>.bak` and an empty history is
     /// returned with a warning, so the next save never destroys the only copy.
     pub fn load(path: &Path) -> (Self, Option<String>) {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Self::default(), None),
-            Err(e) => return (Self::default(), Some(format!("{}: {e}", path.display()))),
-        };
-        match serde_json::from_str(&text) {
-            Ok(h) => (h, None),
-            Err(e) => {
-                let bak = path.with_extension("json.bak");
-                let saved = std::fs::copy(path, &bak).is_ok();
-                (
-                    Self::default(),
-                    Some(format!(
-                        "{}: {e}; {}",
-                        path.display(),
-                        if saved {
-                            format!("backed up to {}", bak.display())
-                        } else {
-                            "backup failed".to_string()
-                        }
-                    )),
-                )
-            }
-        }
+        load_json(path)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -142,6 +120,35 @@ impl DrillHistory {
             new_best,
             leveled_up,
             level: r.level,
+        }
+    }
+}
+
+/// Shared loader for the history files: missing file = default; corrupt file is copied to
+/// `<file>.bak` and the default is returned with a warning.
+pub(crate) fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (T::default(), None),
+        Err(e) => return (T::default(), Some(format!("{}: {e}", path.display()))),
+    };
+    match serde_json::from_str(&text) {
+        Ok(h) => (h, None),
+        Err(e) => {
+            let bak = path.with_extension("json.bak");
+            let saved = std::fs::copy(path, &bak).is_ok();
+            (
+                T::default(),
+                Some(format!(
+                    "{}: {e}; {}",
+                    path.display(),
+                    if saved {
+                        format!("backed up to {}", bak.display())
+                    } else {
+                        "backup failed".to_string()
+                    }
+                )),
+            )
         }
     }
 }

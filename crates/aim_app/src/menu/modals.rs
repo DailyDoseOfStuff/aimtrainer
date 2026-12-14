@@ -34,7 +34,7 @@ pub fn modal(
             egui::Frame::new()
                 .fill(theme::SURFACE_CONTAINER_LOWEST)
                 .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                .corner_radius(12.0)
+                .corner_radius(10.0)
                 .inner_margin(theme::SP_XL),
         )
         .show(ctx, add_contents);
@@ -242,6 +242,157 @@ pub fn draw_scorecard_details(
     );
 }
 
+/// Short results for one finished map: score with the difference from the best before this run,
+/// accuracy, one skill stat, the last 20 scores, the buttons; everything else under "Details".
+/// With `next` the main button is "Next: <map>", otherwise Retry and Back.
+fn draw_results_card(
+    ui: &mut egui::Ui,
+    d: &UiDrawContext<'_>,
+    res: &mut UiFrameResult,
+    max_h: f32,
+    retry: UiAction,
+    next: Option<&str>,
+    extras: &[(&str, UiAction)],
+) {
+    let kind = d.scenario_cfg.kind;
+    let (stats, sc) = (d.stats, d.scorecard);
+    ui.horizontal(|ui| {
+        ui.label(theme::headline_lg(stats.score.to_string()));
+        if let Some(best) = d.ui_state.best_before_run {
+            let diff = stats.score - best;
+            let (text, color) = if diff >= 0 {
+                (format!("+{diff}"), theme::SUCCESS)
+            } else {
+                (diff.to_string(), theme::ERROR)
+            };
+            ui.label(theme::headline_md(text).color(color));
+        }
+    });
+    ui.label(theme::body_md(format!(
+        "Accuracy {:.1}%",
+        stats.accuracy_pct
+    )));
+    ui.label(theme::body_md(if kind.is_tracking() {
+        format!("Time on target {:.0}%", sc.tracking.otr * 100.0)
+    } else {
+        format!("Time per kill {:.0} ms", sc.time_per_kill_ms)
+    }));
+    if let Some(r) = d.ui_state.scenario_history.record_of(kind) {
+        let scores: Vec<i64> = r.runs.iter().map(|run| run.score).collect();
+        draw_score_line(ui, &scores);
+    }
+    ui.add_space(theme::SP_XS);
+    ui.label(theme::body_md(results_sentence(
+        kind.is_tracking(),
+        stats.accuracy_pct,
+        &sc,
+    )));
+    ui.add_space(theme::SP_S);
+    ui.horizontal_wrapped(|ui| {
+        if let Some(next) = next {
+            if primary_pill_button(ui, &format!("Next: {next}")).clicked() {
+                res.action = Some(UiAction::NextPlaylistMode);
+            }
+            if secondary_pill_button(ui, "Retry").clicked() {
+                res.action = Some(retry);
+            }
+        } else {
+            if primary_pill_button(ui, "Retry").clicked() {
+                res.action = Some(retry);
+            }
+            if secondary_pill_button(ui, "Back").clicked() {
+                res.action = Some(UiAction::BackToMainMenu);
+            }
+        }
+    });
+    ui.add_space(theme::SP_XS);
+    egui::CollapsingHeader::new("Details")
+        .id_salt("results_details")
+        .default_open(false)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("results_details_scroll")
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    draw_scorecard_details(
+                        ui,
+                        kind,
+                        stats,
+                        sc,
+                        d.hud_summary,
+                        d.hud_vram,
+                        d.hud_mem,
+                    );
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                for &(label, action) in extras {
+                    if secondary_pill_button(ui, label).clicked() {
+                        res.action = Some(action);
+                    }
+                }
+            });
+            if let Some(status) = &d.ui_state.export_status {
+                ui.add_space(theme::SP_XS);
+                ui.label(theme::body_sm(status).color(theme::SECONDARY));
+            }
+        });
+}
+
+/// One sentence of advice for the results card; the first rule that matches wins. `over` and
+/// `under` are the share of flick samples that over- or undershot (0 with no samples).
+fn results_sentence(tracking: bool, accuracy_pct: f64, sc: &ScorecardMetrics) -> &'static str {
+    let f = &sc.flick_error;
+    let (over, under) = if f.sample_count == 0 {
+        (0.0, 0.0)
+    } else {
+        let n = f.sample_count as f64;
+        (f.overshoots as f64 / n, f.undershoots as f64 / n)
+    };
+    if tracking && sc.tracking.otr * 100.0 < 50.0 {
+        "Follow the target smoothly instead of flicking to it."
+    } else if over - under > 0.10 {
+        "You are overshooting. Stop on the target before you click."
+    } else if under - over > 0.10 {
+        "You are stopping short. Commit to the full flick."
+    } else if accuracy_pct < 70.0 {
+        "Slow down slightly and aim for accuracy."
+    } else {
+        "Solid run. Push for more speed."
+    }
+}
+
+/// Small line chart of a map's stored scores, oldest first. Needs two runs to draw a line.
+fn draw_score_line(ui: &mut egui::Ui, scores: &[i64]) {
+    if scores.len() < 2 {
+        return;
+    }
+    ui.add_space(theme::SP_XS);
+    ui.label(theme::label_sm(format!("LAST {} RUNS", scores.len())));
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(320.0), 48.0),
+        egui::Sense::hover(),
+    );
+    let lo = scores.iter().copied().min().unwrap_or(0);
+    let hi = scores.iter().copied().max().unwrap_or(0);
+    let span = (hi - lo).max(1) as f32;
+    let step = rect.width() / (scores.len() - 1) as f32;
+    let points = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            egui::pos2(
+                rect.left() + i as f32 * step,
+                rect.bottom() - (s - lo) as f32 / span * rect.height(),
+            )
+        })
+        .collect();
+    ui.painter().add(egui::Shape::line(
+        points,
+        egui::Stroke::new(2.0, theme::PRIMARY),
+    ));
+}
+
 pub fn draw_round_complete(ctx: &egui::Context, d: &UiDrawContext<'_>, res: &mut UiFrameResult) {
     if let Some(r) = &d.ui_state.drill.result {
         super::drills::draw_drill_results(ctx, d, r, res);
@@ -257,7 +408,7 @@ pub fn draw_round_complete(ctx: &egui::Context, d: &UiDrawContext<'_>, res: &mut
         .unwrap_or("Next");
 
     let max_w = (ctx.content_rect().width() - theme::SP_XL).clamp(280.0, 640.0);
-    let max_h = (ctx.content_rect().height() * 0.60).max(180.0);
+    let max_h = (ctx.content_rect().height() * 0.40).max(120.0);
     modal(ctx, egui::Id::unique("round_complete_modal"), max_w, |ui| {
         ui.label(theme::headline_md(format!(
             "Mode {}/{} Complete — {}",
@@ -266,39 +417,18 @@ pub fn draw_round_complete(ctx: &egui::Context, d: &UiDrawContext<'_>, res: &mut
             d.scenario_cfg.kind.display_name()
         )));
         ui.add_space(theme::SP_S);
-        egui::ScrollArea::vertical()
-            .id_salt("round_complete_scroll")
-            .max_height(max_h)
-            .show(ui, |ui| {
-                draw_scorecard_details(
-                    ui,
-                    d.scenario_cfg.kind,
-                    d.stats,
-                    d.scorecard,
-                    d.hud_summary,
-                    d.hud_vram,
-                    d.hud_mem,
-                );
-            });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if primary_pill_button(ui, &format!("Next Mode: {next_name}")).clicked() {
-                res.action = Some(UiAction::NextPlaylistMode);
-            }
-            if secondary_pill_button(ui, "Replay This Mode").clicked() {
-                res.action = Some(UiAction::ReplayPlaylistMode);
-            }
-            if secondary_pill_button(ui, "Export Stats.csv").clicked() {
-                res.action = Some(UiAction::ExportStatsCsv);
-            }
-            if secondary_pill_button(ui, "Back to Main Menu").clicked() {
-                res.action = Some(UiAction::BackToMainMenu);
-            }
-        });
-        if let Some(status) = &d.ui_state.export_status {
-            ui.add_space(theme::SP_XS);
-            ui.label(theme::body_sm(status).color(theme::SECONDARY));
-        }
+        draw_results_card(
+            ui,
+            d,
+            res,
+            max_h,
+            UiAction::ReplayPlaylistMode,
+            Some(next_name),
+            &[
+                ("Export Stats.csv", UiAction::ExportStatsCsv),
+                ("Back to Main Menu", UiAction::BackToMainMenu),
+            ],
+        );
     });
 }
 
@@ -308,17 +438,39 @@ pub fn draw_playlist_complete(
     res: &mut UiFrameResult,
     bp: Breakpoint,
 ) {
-    let multi = d.ui_state.playlist_results.len() > 1;
-    let title = if multi {
-        format!(
-            "Playlist Complete ({} Modes)",
-            d.ui_state.playlist_results.len()
-        )
-    } else {
-        format!("Scenario Complete — {}", d.scenario_cfg.kind.display_name())
-    };
-
     let max_w = (ctx.content_rect().width() - theme::SP_XL).clamp(280.0, 720.0);
+    if d.ui_state.playlist_results.len() <= 1 {
+        let max_h = (ctx.content_rect().height() * 0.40).max(120.0);
+        modal(
+            ctx,
+            egui::Id::unique("playlist_complete_modal"),
+            max_w,
+            |ui| {
+                ui.label(theme::headline_md(format!(
+                    "Scenario Complete — {}",
+                    d.scenario_cfg.kind.display_name()
+                )));
+                ui.add_space(theme::SP_S);
+                draw_results_card(
+                    ui,
+                    d,
+                    res,
+                    max_h,
+                    UiAction::StartPlaylist,
+                    None,
+                    &[
+                        ("Export Stats.csv", UiAction::ExportStatsCsv),
+                        ("Quit", UiAction::Quit),
+                    ],
+                );
+            },
+        );
+        return;
+    }
+    let title = format!(
+        "Playlist Complete ({} Modes)",
+        d.ui_state.playlist_results.len()
+    );
     let max_h = (ctx.content_rect().height() * 0.56).max(180.0);
     modal(
         ctx,
@@ -327,95 +479,68 @@ pub fn draw_playlist_complete(
         |ui| {
             ui.label(theme::headline_md(title));
             ui.add_space(theme::SP_S);
-            if multi {
-                let (total_score, total_hits, total_shots, overall_acc) =
-                    d.ui_state.playlist_totals();
-                ui.add(
-                    egui::Label::new(theme::headline_sm(format!(
-                        "Total Score: {}  |  Overall Accuracy: {:.2}% ({}/{})",
-                        total_score, overall_acc, total_hits, total_shots
-                    )))
-                    .wrap(),
-                );
-                ui.separator();
-                let compact = bp == Breakpoint::Compact;
-                let cols = if compact { 3 } else { 6 };
-                egui::ScrollArea::vertical()
-                    .id_salt("playlist_complete_scroll")
-                    .max_height(max_h)
-                    .show(ui, |ui| {
-                        egui::Grid::new("playlist_results_grid")
-                            .num_columns(cols)
-                            .spacing([theme::SP_M, theme::SP_XS])
-                            .show(ui, |ui| {
-                                ui.label(theme::label_sm("MODE"));
-                                ui.label(theme::label_sm("SCORE"));
-                                ui.label(theme::label_sm("ACCURACY"));
+            let (total_score, total_hits, total_shots, overall_acc) = d.ui_state.playlist_totals();
+            ui.add(
+                egui::Label::new(theme::headline_sm(format!(
+                    "Total Score: {}  |  Overall Accuracy: {:.2}% ({}/{})",
+                    total_score, overall_acc, total_hits, total_shots
+                )))
+                .wrap(),
+            );
+            ui.separator();
+            let compact = bp == Breakpoint::Compact;
+            let cols = if compact { 3 } else { 6 };
+            egui::ScrollArea::vertical()
+                .id_salt("playlist_complete_scroll")
+                .max_height(max_h)
+                .show(ui, |ui| {
+                    egui::Grid::new("playlist_results_grid")
+                        .num_columns(cols)
+                        .spacing([theme::SP_M, theme::SP_XS])
+                        .show(ui, |ui| {
+                            ui.label(theme::label_sm("MODE"));
+                            ui.label(theme::label_sm("SCORE"));
+                            ui.label(theme::label_sm("ACCURACY"));
+                            if !compact {
+                                ui.label(theme::label_sm("KILLS / OTR"));
+                                ui.label(theme::label_sm("FPS"));
+                                ui.label(theme::label_sm("CM/360°"));
+                            }
+                            ui.end_row();
+                            for rec in &d.ui_state.playlist_results {
+                                ui.label(theme::body_md(rec.kind.display_name()));
+                                ui.label(theme::mono_md(format!("{}", rec.stats.score)));
+                                ui.label(theme::mono_md(if rec.kind.is_tracking() {
+                                    format!("{:.1}%", rec.stats.accuracy_pct)
+                                } else {
+                                    format!(
+                                        "{:.1}% ({}/{})",
+                                        rec.stats.accuracy_pct, rec.stats.hits, rec.stats.shots
+                                    )
+                                }));
                                 if !compact {
-                                    ui.label(theme::label_sm("KILLS / OTR"));
-                                    ui.label(theme::label_sm("FPS"));
-                                    ui.label(theme::label_sm("CM/360°"));
-                                }
-                                ui.end_row();
-                                for rec in &d.ui_state.playlist_results {
-                                    ui.label(theme::body_md(rec.kind.display_name()));
-                                    ui.label(theme::mono_md(format!("{}", rec.stats.score)));
-                                    ui.label(theme::mono_md(if rec.kind.is_tracking() {
-                                        format!("{:.1}%", rec.stats.accuracy_pct)
-                                    } else {
-                                        format!(
-                                            "{:.1}% ({}/{})",
-                                            rec.stats.accuracy_pct, rec.stats.hits, rec.stats.shots
-                                        )
-                                    }));
-                                    if !compact {
-                                        if rec.kind.is_tracking() {
-                                            ui.label(theme::mono_md(format!(
-                                                "{:.1}% OTR",
-                                                rec.scorecard.tracking.otr * 100.0
-                                            )));
-                                        } else {
-                                            ui.label(theme::mono_md(format!(
-                                                "{} ({:.2} KPS)",
-                                                rec.stats.kill_total, rec.stats.kills_per_sec
-                                            )));
-                                        }
-                                        ui.label(theme::mono_md(format!("{:.0}", rec.mean_fps)));
+                                    if rec.kind.is_tracking() {
                                         ui.label(theme::mono_md(format!(
-                                            "{:.1} cm",
-                                            rec.cm_per_360
+                                            "{:.1}% OTR",
+                                            rec.scorecard.tracking.otr * 100.0
+                                        )));
+                                    } else {
+                                        ui.label(theme::mono_md(format!(
+                                            "{} ({:.2} KPS)",
+                                            rec.stats.kill_total, rec.stats.kills_per_sec
                                         )));
                                     }
-                                    ui.end_row();
+                                    ui.label(theme::mono_md(format!("{:.0}", rec.mean_fps)));
+                                    ui.label(theme::mono_md(format!("{:.1} cm", rec.cm_per_360)));
                                 }
-                            });
-                    });
-                ui.separator();
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("single_complete_scroll")
-                    .max_height(max_h)
-                    .show(ui, |ui| {
-                        draw_scorecard_details(
-                            ui,
-                            d.scenario_cfg.kind,
-                            d.stats,
-                            d.scorecard,
-                            d.hud_summary,
-                            d.hud_vram,
-                            d.hud_mem,
-                        );
-                    });
-                ui.separator();
-            }
+                                ui.end_row();
+                            }
+                        });
+                });
+            ui.separator();
 
             ui.horizontal_wrapped(|ui| {
-                let replay_label = if multi {
-                    "Play Playlist Again"
-                } else {
-                    "Restart"
-                };
-                if primary_pill_button(ui, replay_label).clicked() {
+                if primary_pill_button(ui, "Play Playlist Again").clicked() {
                     res.action = Some(UiAction::StartPlaylist);
                 }
                 if secondary_pill_button(ui, "Export Stats.csv").clicked() {
@@ -434,4 +559,74 @@ pub fn draw_playlist_complete(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aim_core::scenario::{FlickErrorSummary, TrackingMetrics};
+
+    fn sc(samples: u64, over: u64, under: u64, otr: f64) -> ScorecardMetrics {
+        ScorecardMetrics {
+            flick_error: FlickErrorSummary {
+                sample_count: samples,
+                overshoots: over,
+                undershoots: under,
+                ..FlickErrorSummary::default()
+            },
+            tracking: TrackingMetrics {
+                otr,
+                ..TrackingMetrics::default()
+            },
+            ..ScorecardMetrics::default()
+        }
+    }
+
+    #[test]
+    fn results_sentence_low_time_on_target_on_tracking() {
+        assert_eq!(
+            results_sentence(true, 90.0, &sc(10, 5, 0, 0.4)),
+            "Follow the target smoothly instead of flicking to it."
+        );
+    }
+
+    #[test]
+    fn results_sentence_overshooting() {
+        assert_eq!(
+            results_sentence(false, 90.0, &sc(10, 4, 2, 0.0)),
+            "You are overshooting. Stop on the target before you click."
+        );
+    }
+
+    #[test]
+    fn results_sentence_stopping_short() {
+        assert_eq!(
+            results_sentence(true, 90.0, &sc(10, 1, 3, 0.8)),
+            "You are stopping short. Commit to the full flick."
+        );
+    }
+
+    #[test]
+    fn results_sentence_low_accuracy() {
+        assert_eq!(
+            results_sentence(false, 65.0, &sc(10, 2, 2, 0.0)),
+            "Slow down slightly and aim for accuracy."
+        );
+    }
+
+    #[test]
+    fn results_sentence_solid_run() {
+        assert_eq!(
+            results_sentence(false, 85.0, &sc(10, 2, 1, 0.0)),
+            "Solid run. Push for more speed."
+        );
+    }
+
+    #[test]
+    fn results_sentence_no_flick_samples_does_not_divide_by_zero() {
+        assert_eq!(
+            results_sentence(false, 85.0, &sc(0, 3, 0, 0.0)),
+            "Solid run. Push for more speed."
+        );
+    }
 }

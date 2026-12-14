@@ -187,8 +187,7 @@ impl HudMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize)]
 pub struct UserPrefs {
     pub game: String,
     pub in_game_sens: f64,
@@ -207,6 +206,65 @@ pub struct UserPrefs {
     pub ui_scale: UiScaleSetting,
     pub hud_mode: HudMode,
     pub weapon: WeaponKind,
+    /// Usable mousepad width in cm for the sens finder; 0.0 means unknown.
+    pub mousepad_cm: f64,
+}
+
+impl<'de> Deserialize<'de> for UserPrefs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct RawUserPrefs {
+            game: Option<serde_json::Value>,
+            in_game_sens: Option<serde_json::Value>,
+            dpi: Option<serde_json::Value>,
+            r6_multiplier: Option<serde_json::Value>,
+            fov_deg: Option<serde_json::Value>,
+            invert_y: Option<serde_json::Value>,
+            ads: Option<serde_json::Value>,
+            randomizer: Option<serde_json::Value>,
+            duration_secs: Option<serde_json::Value>,
+            countdown_secs: Option<serde_json::Value>,
+            crosshair: Option<serde_json::Value>,
+            cosmetics: Option<serde_json::Value>,
+            render_options: Option<serde_json::Value>,
+            audio: Option<serde_json::Value>,
+            ui_scale: Option<serde_json::Value>,
+            hud_mode: Option<serde_json::Value>,
+            weapon: Option<serde_json::Value>,
+            mousepad_cm: Option<serde_json::Value>,
+        }
+
+        fn field_or<T: serde::de::DeserializeOwned>(
+            val: Option<serde_json::Value>,
+            fallback: T,
+        ) -> T {
+            val.and_then(|v| T::deserialize(v).ok()).unwrap_or(fallback)
+        }
+
+        let raw = RawUserPrefs::deserialize(deserializer)?;
+        let def = Self::default();
+        Ok(Self {
+            game: field_or(raw.game, def.game),
+            in_game_sens: field_or(raw.in_game_sens, def.in_game_sens),
+            dpi: field_or(raw.dpi, def.dpi),
+            r6_multiplier: field_or(raw.r6_multiplier, def.r6_multiplier),
+            fov_deg: field_or(raw.fov_deg, def.fov_deg),
+            invert_y: field_or(raw.invert_y, def.invert_y),
+            ads: field_or(raw.ads, def.ads),
+            randomizer: field_or(raw.randomizer, def.randomizer),
+            duration_secs: field_or(raw.duration_secs, def.duration_secs),
+            countdown_secs: field_or(raw.countdown_secs, def.countdown_secs),
+            crosshair: field_or(raw.crosshair, def.crosshair),
+            cosmetics: field_or(raw.cosmetics, def.cosmetics),
+            render_options: field_or(raw.render_options, def.render_options),
+            audio: field_or(raw.audio, def.audio),
+            ui_scale: field_or(raw.ui_scale, def.ui_scale),
+            hud_mode: field_or(raw.hud_mode, def.hud_mode),
+            weapon: field_or(raw.weapon, def.weapon),
+            mousepad_cm: field_or(raw.mousepad_cm, def.mousepad_cm),
+        })
+    }
 }
 
 impl Default for UserPrefs {
@@ -231,6 +289,7 @@ impl Default for UserPrefs {
             ui_scale: UiScaleSetting::Auto,
             hud_mode: HudMode::Standard,
             weapon: WeaponKind::Classic,
+            mousepad_cm: 0.0,
         }
     }
 }
@@ -254,26 +313,150 @@ pub fn default_user_prefs_path() -> PathBuf {
 }
 
 pub fn save_user_prefs(path: &Path, prefs: &UserPrefs) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create prefs directory '{}': {e}",
-                parent.display()
-            )
-        })?;
-    }
     let json = serde_json::to_string_pretty(prefs)
         .map_err(|e| format!("failed to serialize user prefs: {e}"))?;
-    fs::write(path, json)
+    aim_core::profile::write_atomic(path, json.as_bytes())
         .map_err(|e| format!("failed to write user prefs '{}': {e}", path.display()))
 }
 
-fn load_user_prefs(path: &Path) -> Option<UserPrefs> {
-    let raw = fs::read_to_string(path).ok()?;
+fn sanitize_rgba(color: &mut [f32; 4], fallback: [f32; 4], max_channel: f32) {
+    for (i, ch) in color.iter_mut().enumerate() {
+        *ch = if ch.is_finite() {
+            ch.clamp(0.0, max_channel)
+        } else {
+            fallback[i]
+        };
+    }
+}
+
+fn sanitize_user_prefs(mut prefs: UserPrefs) -> UserPrefs {
+    let def = UserPrefs::default();
+    if !prefs.r6_multiplier.is_finite() || prefs.r6_multiplier <= 0.0 {
+        prefs.r6_multiplier = def.r6_multiplier;
+    }
+    if GameId::parse_cli(&prefs.game, Some(prefs.r6_multiplier)).is_err() {
+        prefs.game = def.game.clone();
+    }
+    if !prefs.in_game_sens.is_finite() || prefs.in_game_sens <= 0.0 {
+        prefs.in_game_sens = def.in_game_sens;
+    }
+    if !prefs.dpi.is_finite() || prefs.dpi <= 0.0 {
+        prefs.dpi = def.dpi;
+    }
+    if !prefs.fov_deg.is_finite() || prefs.fov_deg <= 0.0 || prefs.fov_deg >= 180.0 {
+        prefs.fov_deg = def.fov_deg;
+    }
+    if (SensitivityConfig {
+        ads: prefs.ads,
+        ..SensitivityConfig::default()
+    })
+    .validate()
+    .is_err()
+    {
+        prefs.ads = def.ads;
+    }
+    if (SensitivityConfig {
+        randomizer: prefs.randomizer,
+        ..SensitivityConfig::default()
+    })
+    .validate()
+    .is_err()
+    {
+        prefs.randomizer = def.randomizer;
+    }
+    if !prefs.duration_secs.is_finite() || prefs.duration_secs <= 0.0 {
+        prefs.duration_secs = def.duration_secs;
+    }
+    prefs.countdown_secs = if prefs.countdown_secs.is_finite() {
+        prefs.countdown_secs.clamp(0.0, 10.0)
+    } else {
+        def.countdown_secs
+    };
+    if !(prefs.mousepad_cm == 0.0 || (15.0..=120.0).contains(&prefs.mousepad_cm)) {
+        prefs.mousepad_cm = 0.0;
+    }
+    sanitize_rgba(
+        &mut prefs.cosmetics.target_color,
+        def.cosmetics.target_color,
+        1.0,
+    );
+    sanitize_rgba(
+        &mut prefs.cosmetics.hit_target_color,
+        def.cosmetics.hit_target_color,
+        1.0,
+    );
+    sanitize_rgba(
+        &mut prefs.cosmetics.miss_target_color,
+        def.cosmetics.miss_target_color,
+        1.0,
+    );
+    sanitize_rgba(
+        &mut prefs.cosmetics.floor_tint,
+        def.cosmetics.floor_tint,
+        2.0,
+    );
+    sanitize_rgba(&mut prefs.cosmetics.wall_tint, def.cosmetics.wall_tint, 2.0);
+    sanitize_rgba(&mut prefs.cosmetics.sky_tint, def.cosmetics.sky_tint, 2.0);
+    prefs.cosmetics.target_metallic = if prefs.cosmetics.target_metallic.is_finite() {
+        prefs.cosmetics.target_metallic.clamp(0.0, 1.0)
+    } else {
+        def.cosmetics.target_metallic
+    };
+    prefs.cosmetics.target_smoothness = if prefs.cosmetics.target_smoothness.is_finite() {
+        prefs.cosmetics.target_smoothness.clamp(0.0, 1.0)
+    } else {
+        def.cosmetics.target_smoothness
+    };
+    if !prefs.cosmetics.healthbar_scale.is_finite() || prefs.cosmetics.healthbar_scale < 0.0 {
+        prefs.cosmetics.healthbar_scale = def.cosmetics.healthbar_scale;
+    }
+    prefs.cosmetics.healthbar_opacity = if prefs.cosmetics.healthbar_opacity.is_finite() {
+        prefs.cosmetics.healthbar_opacity.clamp(0.0, 1.0)
+    } else {
+        def.cosmetics.healthbar_opacity
+    };
+    prefs.render_options.max_queued_frames = prefs.render_options.max_queued_frames.clamp(1, 3);
+    if !prefs.audio.hit_sound_cooldown_secs.is_finite() || prefs.audio.hit_sound_cooldown_secs < 0.0
+    {
+        prefs.audio.hit_sound_cooldown_secs = def.audio.hit_sound_cooldown_secs;
+    }
+    prefs
+}
+
+fn load_user_prefs_with_warning(path: &Path) -> (Option<UserPrefs>, Option<String>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(e) => {
+            let msg = format!("failed to read user prefs '{}': {e}", path.display());
+            eprintln!("aimtrainer: {msg}");
+            return (None, Some(msg));
+        }
+    };
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    serde_json::from_str::<UserPrefs>(raw).ok()
+    match serde_json::from_str::<UserPrefs>(raw) {
+        Ok(prefs) => (Some(sanitize_user_prefs(prefs)), None),
+        Err(e) => {
+            let bak = path.with_extension("json.bak");
+            let saved = fs::copy(path, &bak).is_ok();
+            let msg = format!(
+                "corrupt user prefs '{}': {e}; {}",
+                path.display(),
+                if saved {
+                    format!("backed up to {}; using defaults", bak.display())
+                } else {
+                    "backup failed; using defaults".to_string()
+                }
+            );
+            eprintln!("aimtrainer: {msg}");
+            (None, Some(msg))
+        }
+    }
+}
+
+#[cfg(test)]
+fn load_user_prefs(path: &Path) -> Option<UserPrefs> {
+    load_user_prefs_with_warning(path).0
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -448,7 +631,9 @@ pub struct AppConfig {
     pub hud_mode: HudMode,
     pub weapon: WeaponKind,
     pub countdown_secs: f64,
+    pub mousepad_cm: f64,
     pub user_prefs_path: Option<PathBuf>,
+    pub prefs_load_warning: Option<String>,
     pub world_brushes: Vec<BrushMesh>,
     pub export_replay_path: Option<PathBuf>,
     pub export_perf_path: Option<PathBuf>,
@@ -496,7 +681,9 @@ impl Default for AppConfig {
             hud_mode: HudMode::Standard,
             weapon: WeaponKind::Classic,
             countdown_secs: 3.0,
+            mousepad_cm: 0.0,
             user_prefs_path: None,
+            prefs_load_warning: None,
             world_brushes: Vec::new(),
             export_replay_path: None,
             export_perf_path: None,
@@ -795,7 +982,7 @@ pub fn help_text() -> &'static str {
        --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
        --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
        --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
-       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit|spray_control|hand_cannon>\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit|spray_control|hand_cannon|angle_peek|jiggle_peek|crouch_peek|counter_strafe_tap|head_level_angle_hold|far_micro_wall|vertical_arc_flyer|orbit_360_tracking|dash_blink_target|turn_180_flick|wall_rider_arcs|close_spin_tracking|wide_swing_flick>\n\
                                      Training scenario (default: gridshot)\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
@@ -1399,7 +1586,7 @@ fn parse_and_load_with_env(
     )
 }
 
-fn parse_and_load_with_env_and_loader(
+pub(crate) fn parse_and_load_with_env_and_loader(
     args: &[String],
     get_env: impl Fn(&str) -> Option<String>,
     load_cfg: impl FnOnce(&Path) -> Result<FileConfig, ConfigError>,
@@ -1422,7 +1609,10 @@ fn parse_and_load_with_env_and_loader(
         } else {
             None
         };
-    let loaded_prefs = user_prefs_path.as_deref().and_then(load_user_prefs);
+    let (loaded_prefs, prefs_load_warning) = match user_prefs_path.as_deref() {
+        Some(path) => load_user_prefs_with_warning(path),
+        None => (None, None),
+    };
 
     let file = match cli.config_path.as_deref() {
         Some(path) => load_cfg(path)?,
@@ -1916,6 +2106,7 @@ fn parse_and_load_with_env_and_loader(
             kind: scenario_kind,
             duration_secs,
             seed,
+            ..default_scenario
         },
         renderer,
         crosshair,
@@ -1936,7 +2127,9 @@ fn parse_and_load_with_env_and_loader(
         hud_mode,
         weapon,
         countdown_secs,
+        mousepad_cm: loaded_prefs.as_ref().map_or(0.0, |p| p.mousepad_cm),
         user_prefs_path,
+        prefs_load_warning,
         world_brushes,
         export_replay_path: cli.export_replay_path,
         export_perf_path: cli.export_perf_path,
@@ -2217,7 +2410,7 @@ mod tests {
     #[test]
     fn cli_scenario_flag_and_help_cover_all_18_scenarios() {
         let help = help_text();
-        assert_eq!(ScenarioKind::ALL.len(), 40);
+        assert_eq!(ScenarioKind::ALL.len(), 53);
         for kind in ScenarioKind::ALL {
             let slug = kind.as_str();
             assert!(
@@ -2386,5 +2579,130 @@ entity
 
         assert!(parse_and_load(&args(&["--battery-step-ratio", "1.5"])).is_err());
         assert!(parse_and_load(&args(&["--load-map", "does_not_exist.map"])).is_err());
+    }
+
+    #[test]
+    fn lenient_user_prefs_preserves_valid_fields_on_unknown_enums_and_bad_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t1_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let raw = r#"{
+            "dpi": 1600,
+            "in_game_sens": 0.42,
+            "weapon": "Shotgun",
+            "hud_mode": "Unknown",
+            "ui_scale": "Huge",
+            "invert_y": "not_a_bool"
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let loaded = load_user_prefs(&path).expect("partial prefs should still load");
+        assert_eq!(loaded.dpi, 1600.0);
+        assert_eq!(loaded.in_game_sens, 0.42);
+        assert_eq!(loaded.weapon, WeaponKind::Classic);
+        assert_eq!(loaded.hud_mode, HudMode::Standard);
+        assert_eq!(loaded.ui_scale, UiScaleSetting::Auto);
+        assert!(!loaded.invert_y);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_user_prefs_creates_bak_and_does_not_get_overwritten_and_save_is_atomic() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let corrupt = "{corrupt json without closing brace";
+        fs::write(&path, corrupt).unwrap();
+
+        let _cfg = parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            |_| unreachable!(),
+            Some(path.clone()),
+        )
+        .unwrap();
+        let bak = path.with_extension("json.bak");
+        assert!(bak.exists(), "corrupt prefs must be backed up to .bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), corrupt);
+
+        // Attempting to save prefs after a load parse error must not wipe the file.
+        let atomic_path = dir.join("atomic_prefs.json");
+        save_user_prefs(&atomic_path, &UserPrefs::default()).unwrap();
+        assert!(atomic_path.exists());
+        assert!(!atomic_path.with_extension("json.tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_range_persisted_user_prefs_are_non_fatal_at_launch() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_t3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let bad_prefs = r#"{
+            "game": "not_a_real_game",
+            "in_game_sens": -2.0,
+            "dpi": 0.0,
+            "r6_multiplier": 0.0,
+            "fov_deg": 250.0,
+            "duration_secs": -5.0,
+            "crosshair": { "color": [1.5, -0.2, 0.5, 2.0] },
+            "cosmetics": { "target_color": [2.0, -1.0, 0.5, 1.0], "target_metallic": 5.0 },
+            "render_options": { "max_queued_frames": 9 },
+            "audio": { "hit_sound_cooldown_secs": -0.5 },
+            "mousepad_cm": 10.0
+        }"#;
+        fs::write(&path, bad_prefs).unwrap();
+
+        let cfg = parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            |_| unreachable!(),
+            Some(path.clone()),
+        )
+        .expect("out-of-range persisted prefs must not fail launch");
+        let def = UserPrefs::default();
+        assert_eq!(cfg.sensitivity.game.cli_name(), def.game);
+        assert_eq!(cfg.sensitivity.in_game_sens, def.in_game_sens);
+        assert_eq!(cfg.sensitivity.dpi, def.dpi);
+        assert_eq!(cfg.sensitivity.fov_deg, def.fov_deg);
+        assert_eq!(cfg.r6_multiplier, def.r6_multiplier);
+        assert_eq!(cfg.scenario.duration_secs, def.duration_secs);
+        assert_eq!(cfg.crosshair.color, [1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(cfg.cosmetics.target_color, [1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(cfg.cosmetics.target_metallic, 1.0);
+        assert_eq!(cfg.render_options.max_queued_frames, 3);
+        assert_eq!(cfg.mousepad_cm, 0.0);
+        assert_eq!(
+            cfg.audio.hit_sound_cooldown_secs,
+            def.audio.hit_sound_cooldown_secs
+        );
+
+        // Explicit invalid CLI flags must still error as required by e2e boundary tests.
+        assert!(parse_and_load(&args(&["--dpi", "0"])).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

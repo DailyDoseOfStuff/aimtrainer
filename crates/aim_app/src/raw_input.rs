@@ -128,6 +128,25 @@ pub fn qpc_to_ns(ticks: u64, freq: u64) -> u64 {
     ((ticks as u128 * 1_000_000_000) / freq as u128) as u64
 }
 
+/// Current OS monotonic timestamp in nanoseconds on the same clock as `RawMouseEvent::timestamp_ns`.
+#[cfg(windows)]
+pub fn now_qpc_ns() -> u64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let mut freq = 0_i64;
+    let mut qpc = 0_i64;
+    // SAFETY: valid aligned out pointers.
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+        let _ = QueryPerformanceCounter(&mut qpc);
+    }
+    qpc_to_ns(qpc.max(0) as u64, freq.max(1) as u64)
+}
+
+#[cfg(not(windows))]
+pub fn now_qpc_ns() -> u64 {
+    0
+}
+
 /// Aligns pointer offset to the next 8-byte QWORD boundary for `GetRawInputBuffer`.
 #[inline]
 pub fn next_raw_input_block(ptr: usize, dw_size: usize) -> usize {

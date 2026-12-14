@@ -356,16 +356,25 @@ impl RecoilState {
             self.outstanding[axis] -= o.signum() * cancel;
         }
     }
+    /// Remove pitch kick clipped by camera pitch limits so recovery does not over-correct.
+    pub fn clip_outstanding_pitch(&mut self, requested_deg: f64, applied_deg: f64) {
+        if requested_deg.is_finite() && applied_deg.is_finite() {
+            self.outstanding[1] -= requested_deg - applied_deg;
+        }
+    }
 }
 
 /// Rotate the camera by (yaw, pitch) degrees, keeping its pitch limits.
-pub fn apply_view_kick(camera: &mut Camera, yaw_deg: f64, pitch_deg: f64) {
+/// Returns the actual `[yaw_deg, pitch_deg]` applied after clamping.
+pub fn apply_view_kick(camera: &mut Camera, yaw_deg: f64, pitch_deg: f64) -> [f64; 2] {
     if !(yaw_deg.is_finite() && pitch_deg.is_finite()) {
-        return;
+        return [0.0, 0.0];
     }
+    let old_pitch = camera.pitch_rad;
     camera.yaw_rad = (camera.yaw_rad + yaw_deg.to_radians()).rem_euclid(std::f64::consts::TAU);
     camera.pitch_rad = (camera.pitch_rad + pitch_deg.to_radians())
         .clamp(-crate::camera::MAX_PITCH_RAD, crate::camera::MAX_PITCH_RAD);
+    [yaw_deg, (camera.pitch_rad - old_pitch).to_degrees()]
 }
 
 #[cfg(test)]

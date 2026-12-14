@@ -2,6 +2,7 @@ use crate::audio::{AudioConfig, AudioCueKind, AudioFeedback};
 use crate::config::{
     AppConfig, HudMode, UiScaleSetting, UserPrefs, present_mode_str, save_user_prefs,
 };
+use crate::menu::drills::game_idx;
 use crate::menu::{
     AppPhase, ModeRunRecord, RecentSessionEntry, UiAction, UiDrawContext, UiState, draw_ui,
     reset_customizations_to_default,
@@ -15,16 +16,18 @@ use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
 use aim_core::drills::{Drill, DrillInput, DrillKind, look_angles};
 use aim_core::hit::{HitZone, Ray};
+use aim_core::profile::{FinderResult, Game};
 use aim_core::replay::{
     CalibreReplay, CalibreReplayHeader, ChallengeProfileSnapshot, PERF_SCHEMA_VERSION, PerfEvent,
     PerfEventKind, PerfHeader, PerformanceFile, RawMouseDeltaRecord, ReplayEvent, ReplayEventKind,
     StatsCsvRow, export_stats_csv,
 };
 use aim_core::scenario::{
-    BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScorecardMetrics,
-    SessionStats, ShotOutcome,
+    BotArchetype, CategoryGroup, HIT_FLASH_DURATION_SECS, MapTheme, ScenarioConfig, ScenarioEngine,
+    ScenarioPlayerInput, ScorecardMetrics, SessionStats, ShotOutcome,
 };
-use aim_core::sens_finder::{FINDER_MODE_CYCLE, SensFinderSession};
+use aim_core::scenario_history::{Run, ScenarioHistory};
+use aim_core::sens_finder::{SensFinderSession, mode_cycle};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
 use aim_core::weapon::{Kick, RecoilState, WeaponKind, apply_view_kick};
@@ -214,6 +217,7 @@ struct AimApp {
     last_frame_start: Option<Instant>,
     last_frame_end: Option<Instant>,
     run_start_instant: Instant,
+    run_start_qpc_ns: u64,
     telemetry_written: bool,
     exited: bool,
     fatal_error: Option<String>,
@@ -223,6 +227,8 @@ struct AimApp {
     /// User state saved when a drill starts, restored when it ends.
     drill_saved: Option<DrillSaved>,
     drill_keys: DrillKeys,
+    prefs_save_blocked: bool,
+    pending_prefs_save: bool,
 }
 
 /// User sensitivity/camera/ADS/world saved while a drill (with its own profile) runs.
@@ -240,6 +246,7 @@ struct DrillKeys {
     left: bool,
     right: bool,
     jump: bool,
+    crouch: bool,
 }
 
 impl AimApp {
@@ -270,13 +277,24 @@ impl AimApp {
 
         let mut ui_state = UiState::new(scenario_cfg.kind, is_scripted);
         ui_state.weapon = cfg.weapon;
+        ui_state.finder_cfg.mousepad_cm = cfg.mousepad_cm;
         ui_state.drill = crate::menu::drills::DrillUi::load(
             cfg.user_prefs_path
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
         );
+        if let Some(dir) = &ui_state.drill.prefs_dir {
+            let (h, warn) = ScenarioHistory::load(&ScenarioHistory::path(dir));
+            ui_state.scenario_history = h;
+            ui_state.drill.status.extend(warn);
+        }
         ui_state.countdown_secs = cfg.countdown_secs;
+        let prefs_save_blocked = cfg.prefs_load_warning.is_some();
+        if let Some(warn) = &cfg.prefs_load_warning {
+            log::warn!("{warn}");
+            ui_state.export_status = Some(warn.clone());
+        }
         let last_ui_interactive = ui_state.is_ui_interactive(is_scripted);
 
         let mut app = Self {
@@ -285,7 +303,11 @@ impl AimApp {
             ads_active: cfg.ads_active,
             randomizer,
             crosshair_builder: cfg.crosshair,
-            world_brushes: cfg.world_brushes.clone(),
+            world_brushes: if cfg.world_brushes.is_empty() {
+                engine.cover_meshes()
+            } else {
+                cfg.world_brushes.clone()
+            },
             replay_mouse_deltas: Vec::new(),
             replay_events: Vec::new(),
             record_replay: cfg.export_replay_path.is_some() || cfg.export_perf_path.is_some(),
@@ -305,6 +327,8 @@ impl AimApp {
             frame_pacer,
             ui_state,
             last_ui_interactive,
+            prefs_save_blocked,
+            pending_prefs_save: false,
             cfg,
             window: None,
             renderer: None,
@@ -344,6 +368,7 @@ impl AimApp {
             last_frame_start: None,
             last_frame_end: None,
             run_start_instant: Instant::now(),
+            run_start_qpc_ns: crate::raw_input::now_qpc_ns(),
             telemetry_written: false,
             exited: false,
             fatal_error: None,
@@ -369,6 +394,12 @@ impl AimApp {
             self.ui_state.phase = AppPhase::Paused;
             self.left_mouse_held = false;
             self.drill_keys = DrillKeys::default();
+            if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+                self.world_brushes = self.engine.cover_meshes();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_world_brushes(&self.world_brushes);
+                }
+            }
             self.sync_raw_input_capture();
         }
     }
@@ -378,6 +409,12 @@ impl AimApp {
         if !self.focused {
             self.left_mouse_held = false;
             self.drill_keys = DrillKeys::default();
+            if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+                self.world_brushes = self.engine.cover_meshes();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_world_brushes(&self.world_brushes);
+                }
+            }
             if !self.is_scripted && !self.background_mode {
                 self.pause_active();
             }
@@ -418,7 +455,9 @@ impl AimApp {
                 self.ui_state.phase = AppPhase::MainMenu;
                 true
             }
-            AppPhase::SensFinderRoundReview
+            AppPhase::RoundComplete
+            | AppPhase::PlaylistComplete
+            | AppPhase::SensFinderRoundReview
             | AppPhase::SensFinderPhase1Prompt
             | AppPhase::SensFinderSummary => {
                 self.apply_ui_action(UiAction::BackToMainMenu);
@@ -455,7 +494,7 @@ impl AimApp {
         if self.record_replay {
             self.replay_mouse_deltas
                 .extend(self.raw_input_scratch.iter().map(|ev| RawMouseDeltaRecord {
-                    timestamp_ns: ev.timestamp_ns,
+                    timestamp_ns: ev.timestamp_ns.saturating_sub(self.run_start_qpc_ns),
                     dx: ev.dx,
                     dy: ev.dy,
                     button_flags: u32::from(ev.button_flags),
@@ -741,7 +780,9 @@ impl AimApp {
     }
 
     fn apply_kick(&mut self, kick: Kick) {
-        apply_view_kick(&mut self.camera, kick.yaw_deg, kick.pitch_deg);
+        let [_, applied_pitch] = apply_view_kick(&mut self.camera, kick.yaw_deg, kick.pitch_deg);
+        self.recoil
+            .clip_outstanding_pitch(kick.pitch_deg, applied_pitch);
         self.weapon_recoil = self.weapon_recoil.max(kick.visual);
     }
 
@@ -774,12 +815,23 @@ impl AimApp {
         self.engine = ScenarioEngine::new(self.scenario_cfg);
         self.ads_active = self.cfg.ads_active && self.drill.is_none();
         self.randomizer.reset();
-        let cam_pos = self.drill.as_ref().map_or(default_camera_pos(), Drill::eye);
+        let cam_pos = self
+            .drill
+            .as_ref()
+            .map_or_else(|| self.engine.eye(), Drill::eye);
         self.camera = Camera::from_sensitivity_config(cam_pos, &self.sens_cfg);
         self.drill_keys = DrillKeys::default();
+        if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+            self.world_brushes = self.engine.cover_meshes();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_world_brushes(&self.world_brushes);
+            }
+        }
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         self.telemetry.clear();
+        self.replay_mouse_deltas.clear();
+        self.replay_events.clear();
         self.hud_summary = LatencySummary::default();
         self.hitmarker = HitmarkerState::default();
         self.weapon_recoil = 0.0;
@@ -797,6 +849,7 @@ impl AimApp {
         self.last_frame_start = Some(Instant::now());
         self.last_frame_end = None;
         self.run_start_instant = Instant::now();
+        self.run_start_qpc_ns = crate::raw_input::now_qpc_ns();
         if let Some(w) = window {
             self.sync_cursor(w);
         }
@@ -825,6 +878,7 @@ impl AimApp {
         }
         if let Some(kind) = self.ui_state.current_playlist_mode() {
             self.scenario_cfg.kind = kind;
+            self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
         }
         self.randomizer.set_config(self.sens_cfg.randomizer);
         if !self.sens_cfg.ads.enabled {
@@ -832,20 +886,30 @@ impl AimApp {
         }
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+        self.save_user_prefs_if_configured();
     }
 
     fn save_user_prefs_if_configured(&mut self) {
-        if self.is_scripted {
+        if self.is_scripted || self.prefs_save_blocked {
             return;
         }
         let Some(path) = self.cfg.user_prefs_path.as_deref() else {
             return;
         };
-        // Never persist a drill's temporary profile sensitivity: save the user's own.
-        let sens = self
-            .drill_saved
-            .as_ref()
-            .map_or(&self.sens_cfg, |s| &s.sens_cfg);
+        // Never persist a drill's temporary profile or an unapplied finder trial's sens/duration.
+        let sens = if let Some(s) = self.drill_saved.as_ref() {
+            &s.sens_cfg
+        } else if let Some(finder) = self.ui_state.finder_session.as_ref()
+            && !self.ui_state.finder_applied
+        {
+            &finder.base_sens_cfg
+        } else {
+            &self.sens_cfg
+        };
+        let duration_secs = self
+            .ui_state
+            .saved_normal_duration_secs
+            .unwrap_or(self.scenario_cfg.duration_secs);
         let prefs = UserPrefs {
             game: sens.game.cli_name().to_string(),
             in_game_sens: sens.in_game_sens,
@@ -855,7 +919,7 @@ impl AimApp {
             invert_y: sens.invert_y,
             ads: sens.ads,
             randomizer: sens.randomizer,
-            duration_secs: self.scenario_cfg.duration_secs,
+            duration_secs,
             countdown_secs: self.ui_state.countdown_secs,
             crosshair: self.crosshair_builder,
             cosmetics: self.cosmetics,
@@ -864,9 +928,26 @@ impl AimApp {
             ui_scale: self.ui_scale,
             hud_mode: self.hud_mode,
             weapon: self.ui_state.weapon,
+            mousepad_cm: self.ui_state.finder_cfg.mousepad_cm,
         };
-        if save_user_prefs(path, &prefs).is_ok() {
-            self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+        match save_user_prefs(path, &prefs) {
+            Ok(()) => {
+                self.ui_state.saved_toast_until = Some(Instant::now() + Duration::from_secs(2));
+            }
+            Err(e) => {
+                log::warn!("failed to save preferences to {}: {e}", path.display());
+                self.ui_state.export_status = Some(format!("Prefs save failed: {e}"));
+            }
+        }
+    }
+
+    fn process_pref_save(&mut self, pref_changed: bool, dragging: bool) {
+        if pref_changed {
+            self.pending_prefs_save = true;
+        }
+        if self.pending_prefs_save && !dragging {
+            self.pending_prefs_save = false;
+            self.save_user_prefs_if_configured();
         }
     }
 
@@ -906,6 +987,9 @@ impl AimApp {
             self.sens_cfg.ads.zoom_fov_deg = fov;
         }
         self.world_brushes = drill.cover_meshes();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_world_brushes(&self.world_brushes);
+        }
         self.drill = Some(drill);
         self.randomizer.set_config(self.sens_cfg.randomizer);
         self.update_drill_hud();
@@ -916,6 +1000,12 @@ impl AimApp {
     fn end_drill(&mut self) {
         self.drill = None;
         self.drill_keys = DrillKeys::default();
+        if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+            self.world_brushes = self.engine.cover_meshes();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_world_brushes(&self.world_brushes);
+            }
+        }
         self.ui_state.drill.hud = None;
         self.ui_state.drill.result = None;
         if let Some(s) = self.drill_saved.take() {
@@ -925,6 +1015,15 @@ impl AimApp {
             self.world_brushes = s.world_brushes;
             self.randomizer.set_config(self.sens_cfg.randomizer);
         }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_world_brushes(&self.world_brushes);
+        }
+    }
+
+    fn frame_world_brushes(
+        world_brushes: &[aim_core::formats::BrushMesh],
+    ) -> Option<&[aim_core::formats::BrushMesh]> {
+        Some(world_brushes)
     }
 
     fn drill_input(&self) -> DrillInput {
@@ -935,8 +1034,22 @@ impl AimApp {
             left: k.left,
             right: k.right,
             jump: k.jump,
+            crouch: k.crouch,
             fire: self.left_mouse_held,
             aim: self.camera.ray(),
+        }
+    }
+
+    fn scenario_player_input(&self) -> ScenarioPlayerInput {
+        let k = self.drill_keys;
+        ScenarioPlayerInput {
+            forward: k.forward,
+            back: k.back,
+            left: k.left,
+            right: k.right,
+            jump: k.jump,
+            crouch: k.crouch,
+            aim_dir: self.camera.forward(),
         }
     }
 
@@ -993,6 +1106,12 @@ impl AimApp {
         self.was_finished = true;
         self.left_mouse_held = false;
         self.drill_keys = DrillKeys::default();
+        if self.drill.is_none() && self.cfg.world_brushes.is_empty() {
+            self.world_brushes = self.engine.cover_meshes();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_world_brushes(&self.world_brushes);
+            }
+        }
         self.sync_raw_input_capture();
         if self.drill.is_some() {
             self.update_drill_hud();
@@ -1048,6 +1167,20 @@ impl AimApp {
         self.randomizer.set_config(self.sens_cfg.randomizer);
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
+        self.save_user_prefs_if_configured();
+
+        let Some(game) = Game::from_game_id(self.sens_cfg.game) else {
+            return;
+        };
+        let p = &mut self.ui_state.drill.profiles[game_idx(game)];
+        p.finder = Some(FinderResult {
+            cm_per_360: rec.recommended_cm_per_360,
+            confidence_pct: rec.confidence_pct,
+        });
+        // Same cm/360 at the profile's own DPI, so drills feel the same.
+        p.sens = 360.0 * 2.54
+            / (game.game_id().yaw_deg_per_count() * p.dpi * rec.recommended_cm_per_360);
+        self.ui_state.drill.save_profile(game);
     }
 
     fn on_interactive_round_finished(&mut self) {
@@ -1077,6 +1210,24 @@ impl AimApp {
                 accuracy_pct: stats.accuracy_pct,
                 time_per_kill_ms: scorecard.time_per_kill_ms,
             });
+            self.ui_state.best_before_run = self
+                .ui_state
+                .best_for_scenario(self.scenario_cfg.kind)
+                .map(|(_, score)| score);
+            self.ui_state.scenario_history.record(
+                self.scenario_cfg.kind,
+                Run {
+                    score: stats.score,
+                    accuracy_pct: stats.accuracy_pct,
+                    time_per_kill_ms: scorecard.time_per_kill_ms,
+                },
+            );
+            if let Some(dir) = &self.ui_state.drill.prefs_dir {
+                let path = ScenarioHistory::path(dir);
+                if let Err(e) = self.ui_state.scenario_history.save(&path) {
+                    log::warn!("failed to save {}: {e}", path.display());
+                }
+            }
             self.ui_state.playlist_results.push(ModeRunRecord {
                 kind: self.scenario_cfg.kind,
                 stats,
@@ -1117,6 +1268,7 @@ impl AimApp {
                 self.ui_state.playlist_results.clear();
                 if let Some(kind) = self.ui_state.current_playlist_mode() {
                     self.scenario_cfg.kind = kind;
+                    self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
                     self.start_round_with_countdown();
                 }
             }
@@ -1125,6 +1277,19 @@ impl AimApp {
                 if let Some(w) = &self.window {
                     self.sync_cursor(w);
                 }
+            }
+            UiAction::OpenSensSettings => {
+                self.ui_state.drill.clear_playlist();
+                self.ui_state.playlist_index = 0;
+                self.ui_state.playlist_results.clear();
+                self.end_drill();
+                self.restore_finder_baseline_if_needed();
+                self.ui_state.nav_tab = crate::menu::NavTab::Settings;
+                self.ui_state.settings_section =
+                    crate::menu::settings::SettingsSection::Sensitivity;
+                self.ui_state.phase = AppPhase::MainMenu;
+                let win = self.window.clone();
+                self.reset_session(win.as_deref(), false);
             }
             UiAction::BackFromSettings => {
                 let from_pause =
@@ -1201,6 +1366,7 @@ impl AimApp {
                     self.ui_state.playlist_index += 1;
                     if let Some(kind) = self.ui_state.current_playlist_mode() {
                         self.scenario_cfg.kind = kind;
+                        self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
                         self.start_round_with_countdown();
                     }
                 }
@@ -1240,6 +1406,7 @@ impl AimApp {
                 self.sens_cfg = finder.current_sens_config();
                 self.randomizer.set_config(self.sens_cfg.randomizer);
                 self.scenario_cfg.kind = finder.current_scenario_kind();
+                self.scenario_cfg.size_tier = aim_core::scenario::TargetSizeTier::Default;
                 self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
                 self.ui_state.finder_session = Some(finder);
                 self.start_round_with_countdown();
@@ -1249,6 +1416,7 @@ impl AimApp {
                     self.sens_cfg = finder.current_sens_config();
                     self.randomizer.set_config(self.sens_cfg.randomizer);
                     self.scenario_cfg.kind = finder.current_scenario_kind();
+                    self.scenario_cfg.size_tier = aim_core::scenario::TargetSizeTier::Default;
                     self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
                     self.start_round_with_countdown();
                 }
@@ -1259,6 +1427,7 @@ impl AimApp {
                     self.sens_cfg = finder.current_sens_config();
                     self.randomizer.set_config(self.sens_cfg.randomizer);
                     self.scenario_cfg.kind = finder.current_scenario_kind();
+                    self.scenario_cfg.size_tier = aim_core::scenario::TargetSizeTier::Default;
                     self.scenario_cfg.duration_secs = finder.config.round_duration_secs;
                     self.start_round_with_countdown();
                 }
@@ -1282,7 +1451,7 @@ impl AimApp {
                     .finder_session
                     .as_ref()
                     .and_then(|f| f.trials.last().map(|t| t.scenario_kind))
-                    .unwrap_or(FINDER_MODE_CYCLE[0]);
+                    .unwrap_or(mode_cycle(self.sens_cfg.game)[0]);
                 self.ui_state.finder_session = None;
                 if let Some(dur) = self.ui_state.saved_normal_duration_secs.take() {
                     self.scenario_cfg.duration_secs = dur;
@@ -1291,6 +1460,7 @@ impl AimApp {
                 self.ui_state.playlist_index = 0;
                 self.ui_state.playlist_results.clear();
                 self.scenario_cfg.kind = drill_kind;
+                self.scenario_cfg.size_tier = self.ui_state.size_tier_for(drill_kind);
                 self.start_round_with_countdown();
             }
             UiAction::ExportStatsCsv => {
@@ -1556,15 +1726,30 @@ impl AimApp {
     }
 
     fn export_stats_csv_for_current_view(&mut self) {
-        let filename = format!("telemetry_stats_{}.csv", self.scenario_cfg.kind.as_str());
-        let path = self
+        let stem = format!("telemetry_stats_{}", self.scenario_cfg.kind.as_str());
+        let base_dir = self
             .cfg
             .telemetry_json
             .as_deref()
             .and_then(|p| p.parent())
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.join(&filename))
-            .unwrap_or_else(|| PathBuf::from(&filename));
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let path_for = |name: String| {
+            base_dir
+                .map(|dir| dir.join(&name))
+                .unwrap_or_else(|| PathBuf::from(&name))
+        };
+        let mut path = path_for(format!("{stem}.csv"));
+        if path.exists() {
+            let mut idx = 2_u32;
+            loop {
+                let candidate = path_for(format!("{stem}_{idx}.csv"));
+                if !candidate.exists() {
+                    path = candidate;
+                    break;
+                }
+                idx += 1;
+            }
+        }
 
         let rows: Vec<StatsCsvRow> = if self.ui_state.phase == AppPhase::PlaylistComplete
             && self.ui_state.playlist_results.len() > 1
@@ -1637,6 +1822,7 @@ impl AimApp {
                 left: a.input.left,
                 right: a.input.right,
                 jump: a.input.jump,
+                crouch: a.input.crouch,
             };
             self.left_mouse_held = a.input.fire;
             if a.shoot {
@@ -1651,6 +1837,14 @@ impl AimApp {
                 self.ads_active,
                 self.randomizer.current_multiplier(),
             );
+            self.drill_keys = DrillKeys {
+                forward: step.forward,
+                back: step.back,
+                left: step.left,
+                right: step.right,
+                jump: step.jump,
+                crouch: step.crouch,
+            };
             self.on_mouse_motion(step.dx, step.dy);
             if let Some(btn_state) = step.mouse_button {
                 self.on_mouse_input(MouseButton::Left, btn_state);
@@ -1673,6 +1867,7 @@ impl AimApp {
                 self.ui_state.phase = AppPhase::Playing;
                 self.audio.emit_cue(AudioCueKind::CountdownGo, 0);
                 self.run_start_instant = Instant::now();
+                self.run_start_qpc_ns = crate::raw_input::now_qpc_ns();
                 self.last_frame_start = Some(Instant::now());
             } else {
                 self.ui_state.phase = AppPhase::Countdown {
@@ -1700,7 +1895,11 @@ impl AimApp {
         {
             self.randomizer.tick(dt_secs);
             let prev_despawns = self.engine.stats().despawns;
-            self.engine.tick(dt_secs);
+            let player_input = self.scenario_player_input();
+            self.engine.step_with_input(dt_secs, &player_input);
+            if self.engine.active_rules().player_movement {
+                self.camera.position = self.engine.eye();
+            }
             if self.engine.stats().despawns > prev_despawns {
                 self.audio.emit_cue(AudioCueKind::Spawn, 0);
             }
@@ -1882,6 +2081,16 @@ impl AimApp {
             sway: self.weapon_sway,
             ads_blend: self.weapon_ads_blend,
         };
+        let map_theme = match &self.drill {
+            Some(d) => match d.kind().category_group(d.game()) {
+                CategoryGroup::Precision => MapTheme::PEEK,
+                CategoryGroup::Movement => MapTheme::OPEN,
+            },
+            None => self.engine.config().kind.map_theme(),
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_map_theme(map_theme);
+        }
         let effects = FrameEffects {
             dt_secs: dt_secs as f32,
             target_kinds: &self.target_kinds,
@@ -1894,8 +2103,7 @@ impl AimApp {
             cosmetics_override: Some(self.cosmetics),
             post_processing_fx: Some(self.render_options.post_processing_fx),
             arena_bounds: Some((depth.arena_bounds_min, depth.arena_bounds_max)),
-            world_brushes: (!self.world_brushes.is_empty())
-                .then_some(self.world_brushes.as_slice()),
+            world_brushes: Self::frame_world_brushes(&self.world_brushes),
             hitmarker: Some(self.hitmarker),
             shot_vision: None,
             viewmodel: Some(viewmodel),
@@ -1918,6 +2126,7 @@ impl AimApp {
             .unwrap_or("immediate");
 
         let mut ui_res = crate::menu::UiFrameResult::default();
+        let mut ui_dragging = false;
         let ui_state = &mut self.ui_state;
         let sens_cfg = &mut self.sens_cfg;
         let r6_mult = &mut self.r6_multiplier;
@@ -1957,6 +2166,7 @@ impl AimApp {
                     left_mouse_held,
                 };
                 ui_res = draw_ui(ctx, &mut draw_ctx);
+                ui_dragging = ctx.dragged_id().is_some() || ctx.input(|i| i.pointer.any_down());
             })
         };
 
@@ -1981,9 +2191,7 @@ impl AimApp {
                 .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
         }
         self.sync_weapon();
-        if ui_res.any_pref_changed() {
-            self.save_user_prefs_if_configured();
-        }
+        self.process_pref_save(ui_res.any_pref_changed(), ui_dragging);
         if let Some(action) = ui_res.action {
             self.handle_ui_action(action, event_loop);
             if self.exited {
@@ -2274,7 +2482,6 @@ impl ApplicationHandler for AimApp {
                 }
                 if !is_synthetic
                     && !self.is_scripted
-                    && self.drill.is_some()
                     && let PhysicalKey::Code(code) = key_ev.physical_key
                 {
                     let down = key_ev.state == ElementState::Pressed
@@ -2290,6 +2497,9 @@ impl ApplicationHandler for AimApp {
                         KeyCode::KeyA => k.left = down,
                         KeyCode::KeyD => k.right = down,
                         KeyCode::Space => k.jump = down,
+                        KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::KeyC => {
+                            k.crouch = down
+                        }
                         _ => {}
                     }
                 }
@@ -2527,6 +2737,56 @@ mod tests {
         app.on_interactive_round_finished();
         assert_eq!(app.ui_state.phase, AppPhase::PlaylistComplete);
         assert_eq!(app.ui_state.playlist_results.len(), 2);
+    }
+
+    #[test]
+    fn finished_round_is_saved_to_scenario_history() {
+        let dir = std::env::temp_dir().join(format!("aim_app_scen_hist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = AimApp::new(AppConfig::default());
+        app.ui_state.drill.prefs_dir = Some(dir.clone());
+        let kind = app.scenario_cfg.kind;
+        app.ui_state.phase = AppPhase::Playing;
+        simulate_engine_round(&mut app);
+        app.on_interactive_round_finished();
+        let (saved, warn) = ScenarioHistory::load(&ScenarioHistory::path(&dir));
+        assert!(warn.is_none());
+        let r = saved.record_of(kind).expect("round recorded");
+        assert_eq!(r.runs.len(), 1);
+        assert_eq!(r.best_score, app.engine.stats().score);
+        // The results card compares with the best from before the run.
+        assert_eq!(app.ui_state.best_before_run, None);
+        app.ui_state.phase = AppPhase::Playing;
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.best_before_run, Some(r.best_score));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn best_score_survives_restart() {
+        use aim_core::scenario::ScenarioKind;
+        let dir = std::env::temp_dir().join(format!("aim_app_pb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = ScenarioHistory::default();
+        h.record(
+            ScenarioKind::Microshot,
+            Run {
+                score: 900,
+                accuracy_pct: 88.0,
+                time_per_kill_ms: 400.0,
+            },
+        );
+        h.save(&ScenarioHistory::path(&dir)).unwrap();
+        let app = AimApp::new(AppConfig {
+            user_prefs_path: Some(dir.join("user_config.json")),
+            ..AppConfig::default()
+        });
+        assert_eq!(
+            app.ui_state.best_for_scenario(ScenarioKind::Microshot),
+            Some((88.0, 900))
+        );
+        assert_eq!(app.ui_state.best_for_scenario(ScenarioKind::Gridshot), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2846,9 +3106,10 @@ mod tests {
         assert!(!app.sens_cfg.randomizer.enabled);
         assert!(!app.randomizer.config().enabled);
         assert!((app.randomizer.current_multiplier() - 1.0).abs() < 1e-12);
+        // Overwatch round list starts on WideSwingFlick
         assert_eq!(
             app.scenario_cfg.kind,
-            aim_core::scenario::ScenarioKind::OneWallOneTarget
+            aim_core::scenario::ScenarioKind::WideSwingFlick
         );
         assert!((app.scenario_cfg.duration_secs - 10.0).abs() < 1e-9);
 
@@ -2857,7 +3118,7 @@ mod tests {
         assert!(app.ui_state.finder_session.is_some());
         assert!((app.scenario_cfg.duration_secs - 10.0).abs() < 1e-9);
 
-        // Round 1 -> RoundReview -> NextSensFinderTrial (cycles to Microshot)
+        // Round 1 -> RoundReview -> NextSensFinderTrial (cycles to VerticalArcFlyer)
         app.ui_state.phase = AppPhase::Playing;
         simulate_engine_round(&mut app);
         app.on_interactive_round_finished();
@@ -2868,7 +3129,7 @@ mod tests {
         assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
         assert_eq!(
             app.scenario_cfg.kind,
-            aim_core::scenario::ScenarioKind::Microshot
+            aim_core::scenario::ScenarioKind::VerticalArcFlyer
         );
 
         // Cancel via BackToMainMenu without applying -> restores baseline sens, randomizer, duration, and mode
@@ -3276,5 +3537,381 @@ mod tests {
             app.recoil.kind(),
             aim_core::weapon::WeaponKind::TacticalRifle
         );
+    }
+
+    #[test]
+    fn corrupt_prefs_load_blocks_autosave_from_wiping_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let corrupt = "{corrupt json without closing brace";
+        fs::write(&path, corrupt).unwrap();
+
+        let mut cfg = crate::config::parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            |_| unreachable!(),
+            Some(path.clone()),
+        )
+        .unwrap();
+        cfg.background_test = true;
+        let mut app = AimApp::new(cfg);
+        app.save_user_prefs_if_configured();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "autosave after parse error must not wipe user_config.json"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_save_debounces_until_drag_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t2_debounce_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let cfg = AppConfig {
+            user_prefs_path: Some(path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+
+        // Active drag defers disk write.
+        app.sens_cfg.in_game_sens = 0.55;
+        app.process_pref_save(true, true);
+        assert!(!path.exists(), "must not write while slider drag is active");
+        assert!(app.pending_prefs_save);
+
+        // Release on a subsequent frame with no new value change flushes once.
+        app.process_pref_save(false, false);
+        assert!(path.exists(), "must flush on drag release");
+        assert!(!app.pending_prefs_save);
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["in_game_sens"].as_f64(), Some(0.55));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_h3_apply_finder_recommendation_saves_user_prefs() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t6_h3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let mut cfg = AppConfig {
+            user_prefs_path: Some(path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        cfg.sensitivity.in_game_sens = 0.35;
+        let mut app = AimApp::new(cfg);
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        app.ui_state.phase = AppPhase::Playing;
+        simulate_engine_round(&mut app);
+        app.on_interactive_round_finished();
+        let expected_sens = app
+            .ui_state
+            .finder_session
+            .as_ref()
+            .map(|f| {
+                let rec = f.recommend();
+                f.sens_config_for_multiplier(rec.recommended_multiplier)
+                    .in_game_sens
+            })
+            .unwrap();
+
+        app.apply_ui_action(UiAction::ApplyRecommendedSens);
+        assert!(
+            path.exists(),
+            "ApplyRecommendedSens must persist recommended sensitivity to user_config.json"
+        );
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            (saved["in_game_sens"].as_f64().unwrap() - expected_sens).abs() < 1e-9,
+            "saved sens should match finder recommendation {expected_sens}, got {:?}",
+            saved["in_game_sens"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_finder_saves_result_to_game_profile_at_its_own_dpi() {
+        for game in Game::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.sensitivity.game = game.game_id();
+            cfg.sensitivity.dpi = 800.0;
+            cfg.sensitivity.in_game_sens = match game {
+                Game::Valorant => 0.35,
+                Game::Overwatch => 5.0,
+            };
+            let mut app = AimApp::new(cfg);
+            app.ui_state.drill.prefs_dir = None;
+            app.ui_state.drill.profiles[game_idx(game)].dpi = 1600.0;
+
+            app.apply_ui_action(UiAction::StartSensFinder);
+            app.ui_state.phase = AppPhase::Playing;
+            simulate_engine_round(&mut app);
+            app.on_interactive_round_finished();
+            let rec = app.ui_state.finder_session.as_ref().unwrap().recommend();
+
+            app.apply_ui_action(UiAction::ApplyRecommendedSens);
+            let p = &app.ui_state.drill.profiles[game_idx(game)];
+            assert_eq!(p.dpi, 1600.0);
+            assert_eq!(
+                p.finder,
+                Some(FinderResult {
+                    cm_per_360: rec.recommended_cm_per_360,
+                    confidence_pct: rec.confidence_pct,
+                })
+            );
+            let rel =
+                (p.cm_per_360() - rec.recommended_cm_per_360).abs() / rec.recommended_cm_per_360;
+            assert!(
+                rel < 0.005,
+                "{game:?}: profile {} vs rec {}",
+                p.cm_per_360(),
+                rec.recommended_cm_per_360
+            );
+        }
+    }
+
+    #[test]
+    fn t6_h4_save_prefs_during_finder_preserves_base_sens_and_duration() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t6_h4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("user_config.json");
+        let mut cfg = AppConfig {
+            user_prefs_path: Some(path.clone()),
+            background_test: true,
+            ..Default::default()
+        };
+        cfg.sensitivity.in_game_sens = 0.42;
+        cfg.scenario.duration_secs = 45.0;
+        let mut app = AimApp::new(cfg);
+        app.ui_state.finder_cfg.round_duration_secs = 15.0;
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        // Simulate running at a trial sens (!= 0.42) and finder duration (15.0).
+        app.sens_cfg.in_game_sens = 1.25;
+        assert!((app.scenario_cfg.duration_secs - 15.0).abs() < 1e-9);
+
+        app.save_user_prefs_if_configured();
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            (saved["in_game_sens"].as_f64().unwrap() - 0.42).abs() < 1e-9,
+            "saving unrelated prefs during finder must not persist trial sens, got {:?}",
+            saved["in_game_sens"]
+        );
+        assert!(
+            (saved["duration_secs"].as_f64().unwrap() - 45.0).abs() < 1e-9,
+            "saving unrelated prefs during finder must not persist finder round duration, got {:?}",
+            saved["duration_secs"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_h2_end_drill_passes_empty_slice_not_none_for_world_brushes() {
+        let mut app = AimApp::new(AppConfig::default());
+        app.start_drill(aim_core::drills::DrillKind::PreAimWalk);
+        assert!(
+            !app.world_brushes.is_empty(),
+            "PreAimWalk should populate world_brushes"
+        );
+        app.end_drill();
+        assert_eq!(
+            AimApp::frame_world_brushes(&app.world_brushes).map(<[_]>::len),
+            Some(0),
+            "end_drill must pass Some(&[]) so renderer clears stale cover boxes"
+        );
+    }
+
+    #[test]
+    fn t6_h5_open_sens_settings_cleans_up_finder_and_drill() {
+        let mut cfg = AppConfig::default();
+        cfg.sensitivity.in_game_sens = 0.42;
+        cfg.scenario.duration_secs = 45.0;
+        let mut app = AimApp::new(cfg);
+        app.ui_state.finder_cfg.round_duration_secs = 15.0;
+
+        app.apply_ui_action(UiAction::StartSensFinder);
+        app.sens_cfg.in_game_sens = 1.5;
+        app.apply_ui_action(UiAction::OpenSensSettings);
+
+        assert!(app.ui_state.finder_session.is_none());
+        assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        assert_eq!(app.ui_state.nav_tab, crate::menu::NavTab::Settings);
+        assert_eq!(
+            app.ui_state.settings_section,
+            crate::menu::settings::SettingsSection::Sensitivity
+        );
+        assert!((app.sens_cfg.in_game_sens - 0.42).abs() < 1e-9);
+        assert!((app.scenario_cfg.duration_secs - 45.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn t7_8_rifle_spray_at_pitch_cap_does_not_over_recover_below_start() {
+        let mut app = playing_app_with(aim_core::weapon::WeaponKind::TacticalRifle);
+        app.camera.pitch_rad = 88.94_f64.to_radians();
+        let start_deg = app.camera.pitch_rad.to_degrees();
+
+        app.on_mouse_input(MouseButton::Left, ElementState::Pressed);
+        for _ in 0..180 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        app.on_mouse_input(MouseButton::Left, ElementState::Released);
+        for _ in 0..180 {
+            app.tick_weapon(1.0 / 60.0);
+        }
+        let end_deg = app.camera.pitch_rad.to_degrees();
+        assert!(
+            (end_deg - start_deg).abs() < 0.15,
+            "spraying near 89° pitch cap must not over-recover below start ({start_deg:.2}° -> {end_deg:.2}°)"
+        );
+    }
+
+    #[test]
+    fn t8_l1_escape_on_round_or_playlist_complete_returns_to_main_menu() {
+        for phase in [AppPhase::RoundComplete, AppPhase::PlaylistComplete] {
+            let mut app = AimApp::new(AppConfig::default());
+            app.ui_state.phase = phase;
+            assert!(
+                app.handle_escape_key(),
+                "Esc on {phase:?} must be handled and return to MainMenu"
+            );
+            assert_eq!(app.ui_state.phase, AppPhase::MainMenu);
+        }
+    }
+
+    #[test]
+    fn t8_l2_reset_session_clears_replay_buffers() {
+        let mut app = AimApp::new(AppConfig {
+            export_replay_path: Some(PathBuf::from("dummy.calibre_replay")),
+            ..Default::default()
+        });
+        app.replay_mouse_deltas.push(RawMouseDeltaRecord {
+            timestamp_ns: 1234,
+            dx: 5,
+            dy: -3,
+            button_flags: 0,
+        });
+        app.replay_events.push(ReplayEvent {
+            timestamp_ns: 1234,
+            kind: ReplayEventKind::ShotFired {
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                is_hit: false,
+            },
+        });
+        app.reset_session(None, false);
+        assert!(
+            app.replay_mouse_deltas.is_empty(),
+            "reset_session must clear replay_mouse_deltas"
+        );
+        assert!(
+            app.replay_events.is_empty(),
+            "reset_session must clear replay_events"
+        );
+    }
+
+    #[test]
+    fn t8_l4_failed_prefs_save_surfaces_status_message() {
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t8_l4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker_file = dir.join("not_a_dir");
+        fs::write(&blocker_file, b"file").unwrap();
+        let cfg = AppConfig {
+            user_prefs_path: Some(blocker_file.join("user_config.json")),
+            background_test: true,
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+        app.save_user_prefs_if_configured();
+        assert!(
+            app.ui_state.export_status.is_some(),
+            "failed prefs save must surface an error message in export_status"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t8_l10_csv_export_does_not_overwrite_existing_file() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aimtrainer_app_t8_l10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = AppConfig {
+            telemetry_json: Some(tmp_dir.join("run.json")),
+            ..Default::default()
+        };
+        let mut app = AimApp::new(cfg);
+        app.ui_state.phase = AppPhase::PlaylistComplete;
+        simulate_engine_round(&mut app);
+
+        app.apply_ui_action(UiAction::ExportStatsCsv);
+        let first_csv = tmp_dir.join("telemetry_stats_gridshot.csv");
+        assert!(first_csv.exists());
+        let first_bytes = fs::read_to_string(&first_csv).unwrap();
+
+        // Second export after another round must not overwrite the first CSV file.
+        app.reset_session(None, true);
+        app.ui_state.phase = AppPhase::PlaylistComplete;
+        app.apply_ui_action(UiAction::ExportStatsCsv);
+
+        assert_eq!(
+            fs::read_to_string(&first_csv).unwrap(),
+            first_bytes,
+            "second CSV export must not clobber existing telemetry_stats_gridshot.csv"
+        );
+        let csv_count = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("csv"))
+            .count();
+        assert_eq!(csv_count, 2, "expected 2 distinct CSV export files");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

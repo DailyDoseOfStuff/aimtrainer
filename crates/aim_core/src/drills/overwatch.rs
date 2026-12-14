@@ -678,20 +678,35 @@ impl Drill {
             (FireMode::Charge, Some(st)) => std::mem::take(&mut st.charge).max(MIN_CHARGE),
             _ => 1.0,
         };
-        // First shot fired during each live exposure.
-        let mut first = Vec::new();
-        for (k, b) in self.bots.iter_mut().enumerate() {
-            if let Some(o) = &mut b.ow
-                && o.exposed
-                && std::mem::take(&mut o.exp_first)
-            {
-                first.push(k);
+        // First shot fired during each live exposure: consume only for the hit bot (or nearest exposed on miss).
+        let hit = self.raycast(&ray);
+        let first_hit = if let Some((i, _)) = hit {
+            self.bots[i]
+                .ow
+                .as_mut()
+                .is_some_and(|o| o.exposed && std::mem::take(&mut o.exp_first))
+        } else {
+            let eye = self.eye();
+            let mut best: Option<(usize, f64)> = None;
+            for (k, b) in self.bots.iter().enumerate() {
+                if b.ow.as_ref().is_some_and(|o| o.exposed && o.exp_first) {
+                    let ang = ray.dir.angle_between(self.head(b) - eye);
+                    if best.is_none_or(|(_, ba)| ang < ba) {
+                        best = Some((k, ang));
+                    }
+                }
             }
-        }
-        let (i, zone) = self.raycast(&ray)?;
+            if let Some((k, _)) = best
+                && let Some(o) = self.bots[k].ow.as_mut()
+            {
+                o.exp_first = false;
+            }
+            false
+        };
+        let (i, zone) = hit?;
         self.register_hit(i, zone);
         let head = zone == HitZone::Head;
-        if head && first.contains(&i) {
+        if head && first_hit {
             self.stats.first_heads += 1;
         }
         if matches!(
@@ -755,7 +770,8 @@ impl Drill {
             let pos = self.bots[i].shown;
             let (cy, cp) = look_angles(center - eye);
             let ang = DVec2::new(cy, cp);
-            let Some(o) = self.bots[i].ow.as_mut() else {
+            let b = &mut self.bots[i];
+            let Some(o) = b.ow.as_mut() else {
                 continue;
             };
             // Over simulated time: a frame can hold one or two fixed steps.
@@ -818,6 +834,7 @@ impl Drill {
                 o.exp_t = None;
                 self.stats.exposures_hit += u32::from(o.exp_hit);
                 o.exp_hit = false;
+                b.visible_since = None;
                 hid = true;
             }
             if vis
@@ -1184,6 +1201,7 @@ mod tests {
             left: false,
             right: false,
             jump: false,
+            crouch: false,
             fire: false,
             aim: Ray::new(d.eye(), DVec3::NEG_Z),
         }
@@ -1477,5 +1495,82 @@ mod tests {
         let stand = d.hb(&d.bots[i]).head_y;
         d.bots[i].ow.as_mut().unwrap().head_override = Some(1.1);
         assert!(d.hb(&d.bots[i]).head_y < stand);
+    }
+
+    #[test]
+    fn t7_5_two_exposed_ow_bots_only_consume_exp_first_on_hit_bot() {
+        let mut p = GameProfile::default_for(Game::Overwatch);
+        p.weapon = Some("revolver".into());
+        let mut d = Drill::new(DrillKind::CoverDance, p, 1, 7, 30.0);
+        // Step until at least 2 bots exist, then position both exposed in front of the player.
+        for _ in 0..300 {
+            d.tick(1.0 / 60.0, &idle(&d));
+            if d.bots.len() >= 2 {
+                break;
+            }
+        }
+        assert!(d.bots.len() >= 2);
+        d.cover.clear();
+        for (idx, b) in d.bots.iter_mut().take(2).enumerate() {
+            let x = if idx == 0 { -2.0 } else { 2.0 };
+            b.mover.pos = DVec3::new(x, 0.0, -10.0);
+            b.shown = b.mover.pos;
+            let o = b.ow.as_mut().unwrap();
+            o.exposed = true;
+            o.exp_first = true;
+            o.hp = 500.0;
+        }
+        d.last_shot = -10.0;
+        let aim0 = Ray::new(d.eye(), d.head(&d.bots[0]) - d.eye());
+        assert_eq!(d.shoot(aim0), Some(HitZone::Head));
+        assert!(
+            d.bots[1].ow.as_ref().unwrap().exp_first,
+            "shooting bot 0 must not consume bot 1's exp_first"
+        );
+        d.last_shot = -10.0;
+        let aim1 = Ray::new(d.eye(), d.head(&d.bots[1]) - d.eye());
+        assert_eq!(d.shoot(aim1), Some(HitZone::Head));
+        assert_eq!(
+            d.stats.first_heads, 2,
+            "both exposed bots' first-shot headshots must count"
+        );
+    }
+
+    #[test]
+    fn t7_e_ow_hide_clears_visible_since_for_repeek_reaction() {
+        let mut d = drill(DrillKind::ScopedDuel, 1, 7);
+        let mut saw_first = false;
+        let mut hid_after_first = false;
+        let mut repeek_start: Option<f64> = None;
+        let mut instant_shoot_on_repeek = false;
+        for _ in 0..3600 {
+            let mut a = d.autopilot();
+            a.input.fire = false;
+            // Tick without shooting so the bot peeks, hides, and re-peeks.
+            d.tick(1.0 / 120.0, &a.input);
+            let any_vis = d.bots.iter().any(|b| d.visible(b));
+            if !saw_first && any_vis {
+                saw_first = true;
+            } else if saw_first && !hid_after_first && !any_vis {
+                hid_after_first = true;
+            } else if hid_after_first && any_vis {
+                let t0 = *repeek_start.get_or_insert(d.elapsed());
+                if d.elapsed() - t0 < 0.1 && d.autopilot().shoot {
+                    instant_shoot_on_repeek = true;
+                    break;
+                }
+                if d.elapsed() - t0 >= 0.1 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_first && hid_after_first && repeek_start.is_some(),
+            "ScopedDuel bot should peek, hide, and re-peek"
+        );
+        assert!(
+            !instant_shoot_on_repeek,
+            "autopilot must respect reaction gate on re-peek after hiding"
+        );
     }
 }

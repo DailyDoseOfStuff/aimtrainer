@@ -47,6 +47,11 @@ impl Game {
         }
     }
 
+    /// The profile game for a Settings game; `None` for games with no profile.
+    pub fn from_game_id(id: GameId) -> Option<Game> {
+        Game::ALL.into_iter().find(|g| g.game_id() == id)
+    }
+
     fn default_json(self) -> &'static str {
         match self {
             Game::Valorant => include_str!("../profiles/valorant.json"),
@@ -285,6 +290,15 @@ pub struct GameProfile {
     /// Chosen hitscan weapon for Overwatch drills; `None` = each drill's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon: Option<String>,
+    /// Last sensitivity finder result for this game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder: Option<FinderResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FinderResult {
+    pub cm_per_360: f64,
+    pub confidence_pct: f64,
 }
 
 fn pos(name: &str, v: f64) -> Result<(), String> {
@@ -382,8 +396,8 @@ fn validate_ow(o: &OwParams) -> Result<(), String> {
         }
     }
     range_ok("bot_hp", o.bot_hp)?;
-    if o.brawl_bots[0] == 0 || o.brawl_bots[1] < o.brawl_bots[0] {
-        return Err("brawl_bots needs 1 <= min <= max".into());
+    if o.brawl_bots[0] == 0 || o.brawl_bots[1] < o.brawl_bots[0] || o.brawl_bots[1] > 4 {
+        return Err("brawl_bots needs 1 <= min <= max <= 4".into());
     }
     range_ok("close_range", o.close_range)?;
     range_ok("mid_range", o.mid_range)?;
@@ -481,6 +495,12 @@ impl GameProfile {
             if p.styles.is_empty() {
                 return Err("peek.styles is empty".into());
             }
+            if !p.styles.iter().any(|s| !s.bait) {
+                return Err("peek.styles needs at least one non-bait style".into());
+            }
+            if p.bait_share > 0.0 && !p.styles.iter().any(|s| s.bait) {
+                return Err("peek.styles needs at least one bait style when bait_share > 0".into());
+            }
             for st in &p.styles {
                 let ok = |r: [f64; 2]| r[0].is_finite() && r[0] >= 0.0 && r[1] >= r[0];
                 if !(ok(st.exposure) && ok(st.hold) && st.exposure[1] > 0.0) {
@@ -494,9 +514,10 @@ impl GameProfile {
         }
         if let Some(o) = &self.ow {
             validate_ow(o)?;
-            if let Some(w) = &self.weapon
-                && o.weapon(w).is_none()
-            {
+        }
+        if let Some(w) = &self.weapon {
+            let valid = self.ow_params().is_some_and(|o| o.weapon(w).is_some());
+            if !valid {
                 return Err(format!("weapon '{w}' is not in ow.weapons"));
             }
         }
@@ -588,24 +609,45 @@ impl GameProfile {
             });
         match parsed {
             Ok(p) => (p, None),
-            Err(e) => (
-                Self::default_for(game),
-                Some(format!("{}: {e}; using defaults", path.display())),
-            ),
+            Err(e) => {
+                let bak = path.with_extension("json.bak");
+                let saved = std::fs::copy(&path, &bak).is_ok();
+                (
+                    Self::default_for(game),
+                    Some(format!(
+                        "{}: {e}; {}",
+                        path.display(),
+                        if saved {
+                            format!("backed up to {}", bak.display())
+                        } else {
+                            "using defaults".to_string()
+                        }
+                    )),
+                )
+            }
         }
     }
 
-    /// Validates (clamping fov), then writes atomically.
+    /// Validates (clamping fov), omits unmodified built-in blocks, then writes atomically.
     pub fn save(&mut self, prefs_dir: &Path) -> Result<(), String> {
         self.validate()?;
+        let def = Self::default_for(self.game);
+        if self.peek.as_ref() == def.peek.as_ref() {
+            self.peek = None;
+        }
+        if self.ow.as_ref() == def.ow.as_ref() {
+            self.ow = None;
+        }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(&Self::path(prefs_dir, self.game), json.as_bytes()).map_err(|e| e.to_string())
     }
 }
 
 /// Write via temp file + rename so a crash never leaves a half-written file.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
@@ -771,6 +813,113 @@ mod tests {
         assert!(w.is_some());
         assert_eq!(p4, GameProfile::default_for(Game::Valorant));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t4_profile_layering_and_validation_regressions() {
+        let dir = tmp_dir("t4_layering");
+
+        // (a) Saving unmodified peek / ow blocks omits them from JSON so built-in updates flow through.
+        let mut val = GameProfile::default_for(Game::Valorant);
+        val.save(&dir).unwrap();
+        let val_json = std::fs::read_to_string(GameProfile::path(&dir, Game::Valorant)).unwrap();
+        let val_val: serde_json::Value = serde_json::from_str(&val_json).unwrap();
+        assert!(
+            val_val.get("peek").is_none(),
+            "unmodified peek block must not be serialized"
+        );
+
+        let mut ow = GameProfile::default_for(Game::Overwatch);
+        ow.save(&dir).unwrap();
+        let ow_json = std::fs::read_to_string(GameProfile::path(&dir, Game::Overwatch)).unwrap();
+        let ow_val: serde_json::Value = serde_json::from_str(&ow_json).unwrap();
+        assert!(
+            ow_val.get("ow").is_none(),
+            "unmodified ow block must not be serialized"
+        );
+
+        // (b) validate() rejects an invalid weapon even when self.ow is None.
+        let mut ow_no_block = GameProfile::default_for(Game::Overwatch);
+        ow_no_block.ow = None;
+        ow_no_block.weapon = Some("not_a_weapon".into());
+        assert!(
+            ow_no_block.validate().is_err(),
+            "invalid weapon must fail even when ow is None"
+        );
+
+        // (d) validate_ow() rejects brawl_bots[1] > 4.
+        let mut ow_bad_bots = GameProfile::default_for(Game::Overwatch);
+        ow_bad_bots.ow.as_mut().unwrap().brawl_bots = [1, 5];
+        assert!(
+            ow_bad_bots.validate().is_err(),
+            "brawl_bots[1] > 4 must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t6_m7_load_or_default_backs_up_corrupt_profile_to_json_bak() {
+        let dir = tmp_dir("t6_m7_bak");
+        let path = GameProfile::path(&dir, Game::Valorant);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = "{ corrupt profile json";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let (p, warn) = GameProfile::load_or_default(&dir, Game::Valorant);
+        assert!(warn.is_some());
+        assert_eq!(p, GameProfile::default_for(Game::Valorant));
+
+        let bak = path.with_extension("json.bak");
+        assert!(
+            bak.exists(),
+            "corrupt profile must be backed up to .json.bak"
+        );
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), corrupt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t7_11_validate_rejects_peek_without_real_or_required_bait_style() {
+        let mut all_bait = GameProfile::default_for(Game::Valorant);
+        for st in &mut all_bait.peek.as_mut().unwrap().styles {
+            st.bait = true;
+        }
+        assert!(
+            all_bait.validate().is_err(),
+            "peek.styles with no non-bait style must fail validation"
+        );
+
+        let mut no_bait = GameProfile::default_for(Game::Valorant);
+        let peek = no_bait.peek.as_mut().unwrap();
+        peek.bait_share = 0.4;
+        for st in &mut peek.styles {
+            st.bait = false;
+        }
+        assert!(
+            no_bait.validate().is_err(),
+            "peek with bait_share > 0 and no bait style must fail validation"
+        );
+    }
+
+    #[test]
+    fn finder_result_old_json_loads_and_saved_result_survives_reload() {
+        // Embedded defaults are old-format JSON with no `finder` key.
+        for g in Game::ALL {
+            assert!(!g.default_json().contains("\"finder\""));
+            assert_eq!(GameProfile::default_for(g).finder, None);
+        }
+        let dir = tmp_dir("finder_result");
+        let mut p = GameProfile::default_for(Game::Valorant);
+        p.finder = Some(FinderResult {
+            cm_per_360: 52.3,
+            confidence_pct: 91.0,
+        });
+        p.save(&dir).unwrap();
+        let (loaded, warn) = GameProfile::load_or_default(&dir, Game::Valorant);
+        assert_eq!(warn, None);
+        assert_eq!(loaded.finder, p.finder);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

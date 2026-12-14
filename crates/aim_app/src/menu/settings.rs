@@ -1,7 +1,7 @@
 use super::{Breakpoint, UiAction, UiDrawContext, UiFrameResult};
 use crate::audio::AudioConfig;
 use crate::config::{HudMode, UiScaleSetting};
-use crate::theme::{self, calibre_card, primary_pill_button, secondary_pill_button};
+use crate::theme::{self, calibre_card, secondary_pill_button};
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
@@ -68,7 +68,7 @@ impl SettingsSection {
     pub fn blurb(self) -> &'static str {
         match self {
             Self::Sensitivity => "Free-play sens, cm/360, ADS and the sens randomizer.",
-            Self::Profiles => "Valorant and Overwatch drill sens, DPI, FOV and cm/360.",
+            Self::Profiles => "Per-game drill sens, DPI, FOV and cm/360.",
             Self::Video => "Display, frame rate, FOV and arena look.",
             Self::Crosshair => "Shape, colour and size, with a live preview.",
             Self::Hud => "How much the in-run HUD shows.",
@@ -79,11 +79,12 @@ impl SettingsSection {
 }
 
 /// Fixed key reference (no rebinding exists yet).
-pub const CONTROLS: [(&str, &str); 6] = [
+pub const CONTROLS: [(&str, &str); 7] = [
     ("Left mouse", "Fire"),
     ("Right mouse", "Aim down sights (toggle, when ADS is on)"),
-    ("W / A / S / D", "Move (drills)"),
-    ("Space", "Jump (Overwatch drills)"),
+    ("W / A / S / D", "Move (drills & movement scenarios)"),
+    ("Space", "Jump (movement drills and maps)"),
+    ("Ctrl / C", "Crouch (drills & movement scenarios)"),
     ("Esc", "Pause, or back out of a menu"),
     ("Mouse", "Look (raw input)"),
 ];
@@ -93,7 +94,7 @@ fn section_nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Res
         egui::Button::selectable(
             active,
             egui::RichText::new(label)
-                .size(13.5)
+                .size(14.0)
                 .strong()
                 .color(if active {
                     theme::ON_PRIMARY
@@ -101,7 +102,7 @@ fn section_nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Res
                     theme::ON_SURFACE_VARIANT
                 }),
         )
-        .corner_radius(8.0)
+        .corner_radius(10.0)
         .min_size(egui::vec2(0.0, 34.0)),
     )
 }
@@ -114,28 +115,31 @@ pub fn draw_settings_content(
     bp: Breakpoint,
 ) {
     let finder_locked = d.ui_state.finder_session.is_some();
+    let drill_locked = d.ui_state.drill.hud.is_some();
+    let sens_locked = finder_locked || drill_locked;
     ui.label(theme::headline_md(if from_pause {
         "Settings (paused)"
     } else {
         "Settings"
     }));
     ui.add_space(theme::SP_S);
-    if finder_locked {
+    if finder_locked || drill_locked {
+        let notice = if finder_locked {
+            "Sensitivity and Reset All are locked during active AI Sensitivity Finder calibration."
+                .to_string()
+        } else {
+            format!(
+                "Sensitivity and Reset All are locked during an active drill ({} profile).",
+                d.sens_cfg.game.display_name()
+            )
+        };
         egui::Frame::new()
             .fill(theme::SURFACE_VARIANT)
             .stroke(egui::Stroke::new(1.0, theme::PRIMARY))
             .corner_radius(10.0)
             .inner_margin(theme::SP_M)
             .show(ui, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        theme::label_md(
-                            "Sensitivity and Reset All are locked during active AI Sensitivity Finder calibration.",
-                        )
-                        .color(theme::PRIMARY),
-                    )
-                    .wrap(),
-                );
+                ui.add(egui::Label::new(theme::label_md(notice).color(theme::PRIMARY)).wrap());
             });
         ui.add_space(theme::SP_M);
     }
@@ -154,9 +158,9 @@ pub fn draw_settings_content(
             }
         });
         ui.add_space(theme::SP_M);
-        draw_section(ui, d, section, from_pause, finder_locked, res);
+        draw_section(ui, d, section, sens_locked, res);
         ui.add_space(theme::SP_M);
-        draw_footer(ui, d, from_pause, finder_locked, res);
+        draw_footer(ui, d, from_pause, sens_locked, res);
     } else {
         let content_w = (total_w - side_w - gap).clamp(280.0, 860.0);
         ui.horizontal_top(|ui| {
@@ -181,9 +185,9 @@ pub fn draw_settings_content(
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(content_w);
-                    draw_section(ui, d, section, from_pause, finder_locked, res);
+                    draw_section(ui, d, section, sens_locked, res);
                     ui.add_space(theme::SP_M);
-                    draw_footer(ui, d, from_pause, finder_locked, res);
+                    draw_footer(ui, d, from_pause, sens_locked, res);
                 },
             );
         });
@@ -195,8 +199,7 @@ fn draw_section(
     ui: &mut egui::Ui,
     d: &mut UiDrawContext<'_>,
     section: SettingsSection,
-    from_pause: bool,
-    finder_locked: bool,
+    sens_locked: bool,
     res: &mut UiFrameResult,
 ) {
     ui.label(theme::body_sm(section.blurb()).color(theme::ON_SURFACE_VARIANT));
@@ -210,7 +213,7 @@ fn draw_section(
         SettingsSection::Sensitivity => {
             calibre_card(ui, |ui| {
                 ui.set_width(ui.available_width());
-                section_header(ui, "Sensitivity", !finder_locked, || {
+                section_header(ui, "Sensitivity", !sens_locked, || {
                     let def = SensitivityConfig::default();
                     d.sens_cfg.game = def.game;
                     d.sens_cfg.in_game_sens = def.in_game_sens;
@@ -228,13 +231,13 @@ fn draw_section(
                 });
                 draw_sensitivity_section(ui, d, res);
                 divider(ui);
-                section_header(ui, "ADS (Aim Down Sights)", !finder_locked, || {
+                section_header(ui, "ADS (Aim Down Sights)", !sens_locked, || {
                     d.sens_cfg.ads = AdsConfig::default();
                     res.sens_changed = true;
                 });
                 draw_ads_section(ui, d, res);
                 divider(ui);
-                section_header(ui, "Sensitivity Randomizer", !finder_locked, || {
+                section_header(ui, "Sensitivity Randomizer", !sens_locked, || {
                     d.sens_cfg.randomizer = SensitivityRandomizerConfig::default();
                     res.rand_changed = true;
                 });
@@ -262,26 +265,14 @@ fn draw_section(
             });
         }
         SettingsSection::Crosshair => {
-            calibre_card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(theme::headline_sm("Crosshair"));
-                ui.add(
-                    egui::Label::new(theme::body_md(
-                        "The crosshair editor has its own page with a live preview and share codes.",
-                    ))
-                    .wrap(),
-                );
-                ui.add_space(theme::SP_S);
-                if from_pause {
-                    ui.label(
-                        theme::body_sm("Open it from the main menu after this run.")
-                            .color(theme::ON_SURFACE_VARIANT),
-                    );
-                } else if primary_pill_button(ui, "Open crosshair editor").clicked() {
-                    d.ui_state.nav_tab = super::NavTab::Crosshair;
-                    d.ui_state.phase = super::AppPhase::MainMenu;
-                }
-            });
+            // Stacked (Compact) layout: the settings column is narrow and already scrolls.
+            super::crosshair::draw_crosshair_page(
+                ui,
+                d,
+                res,
+                ui.available_height(),
+                Breakpoint::Compact,
+            );
         }
         SettingsSection::Hud => {
             calibre_card(ui, |ui| {
@@ -333,7 +324,7 @@ fn draw_footer(
     ui: &mut egui::Ui,
     d: &mut UiDrawContext<'_>,
     from_pause: bool,
-    finder_locked: bool,
+    sens_locked: bool,
     res: &mut UiFrameResult,
 ) {
     calibre_card(ui, |ui| {
@@ -349,11 +340,10 @@ fn draw_footer(
         );
         ui.add_space(theme::SP_M);
         ui.horizontal_wrapped(|ui| {
-            let back_label = if from_pause { "Back to Pause" } else { "Back" };
-            if secondary_pill_button(ui, back_label).clicked() {
+            if from_pause && secondary_pill_button(ui, "Back to Pause").clicked() {
                 res.action = Some(UiAction::BackFromSettings);
             }
-            ui.add_enabled_ui(!finder_locked, |ui| {
+            ui.add_enabled_ui(!sens_locked, |ui| {
                 if secondary_pill_button(ui, "Reset All Defaults").clicked() {
                     res.action = Some(UiAction::ResetDefaults);
                 }
@@ -378,14 +368,19 @@ fn draw_footer(
 }
 
 fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    ui.add_enabled_ui(d.ui_state.finder_session.is_none(), |ui| {
+    let unlocked = d.ui_state.finder_session.is_none() && d.ui_state.drill.hud.is_none();
+    ui.add_enabled_ui(unlocked, |ui| {
         egui::Grid::new("settings_sens_grid")
             .num_columns(2)
             .spacing([theme::SP_M, theme::SP_S])
             .show(ui, |ui| {
                 ui.label("Game Preset")
                     .on_hover_text("Source game sensitivity scale used to convert to cm/360°.");
-                let current_name = GameId::ALL_PRESETS[*d.selected_game_idx].display_name();
+                let current_name = if d.ui_state.drill.hud.is_some() {
+                    d.sens_cfg.game.display_name()
+                } else {
+                    GameId::ALL_PRESETS[*d.selected_game_idx].display_name()
+                };
                 egui::ComboBox::from_id_salt("settings_game_preset")
                     .selected_text(current_name)
                     .show_ui(ui, |ui| {
@@ -487,7 +482,8 @@ fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &
 }
 
 fn draw_ads_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    ui.add_enabled_ui(d.ui_state.finder_session.is_none(), |ui| {
+    let unlocked = d.ui_state.finder_session.is_none() && d.ui_state.drill.hud.is_none();
+    ui.add_enabled_ui(unlocked, |ui| {
         egui::Grid::new("settings_ads_grid")
             .num_columns(2)
             .spacing([theme::SP_M, theme::SP_S])
@@ -552,7 +548,8 @@ fn draw_ads_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFr
 }
 
 fn draw_randomizer_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
-    ui.add_enabled_ui(d.ui_state.finder_session.is_none(), |ui| {
+    let unlocked = d.ui_state.finder_session.is_none() && d.ui_state.drill.hud.is_none();
+    ui.add_enabled_ui(unlocked, |ui| {
         egui::Grid::new("settings_rand_grid")
             .num_columns(2)
             .spacing([theme::SP_M, theme::SP_S])
@@ -822,8 +819,8 @@ fn draw_settings_visuals_section(
             });
             ui.end_row();
 
-            ui.label("Floor brightness & tint")
-                .on_hover_text("Arena floor grid scale/brightness and RGB color tint.");
+            ui.label("Floor grid size & tint")
+                .on_hover_text("Arena floor grid size and RGB color tint.");
             ui.horizontal(|ui| {
                 if edit_tint_rgb(ui, &mut d.cosmetics.floor_tint) {
                     res.cosmetics_changed = true;
@@ -837,8 +834,8 @@ fn draw_settings_visuals_section(
             });
             ui.end_row();
 
-            ui.label("Wall brightness & tint")
-                .on_hover_text("Arena wall grid scale/brightness and RGB color tint.");
+            ui.label("Wall grid size & tint")
+                .on_hover_text("Arena wall grid size and RGB color tint.");
             ui.horizontal(|ui| {
                 if edit_tint_rgb(ui, &mut d.cosmetics.wall_tint) {
                     res.cosmetics_changed = true;
@@ -979,7 +976,7 @@ fn draw_hud_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFr
         .spacing([theme::SP_M, theme::SP_S])
         .show(ui, |ui| {
             ui.label("HUD Detail")
-                .on_hover_text("Minimal: score/acc/time only. Standard: adds sens & FPS. Debug: adds VRAM/RAM/present mode.");
+                .on_hover_text("Minimal and Standard: timer and score only. Debug: adds accuracy, kills, sens, FPS, VRAM/RAM and present mode.");
             ui.horizontal_wrapped(|ui| {
                 for mode in HudMode::ALL {
                     if ui.selectable_value(d.hud_mode, mode, mode.label()).changed() {

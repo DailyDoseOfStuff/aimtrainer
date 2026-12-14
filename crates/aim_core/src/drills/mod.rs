@@ -27,7 +27,7 @@ use crate::formats::BrushMesh;
 use crate::hit::{Collider, HitZone, Ray, intersect_aabb, intersect_capsule, intersect_sphere};
 use crate::movement::Mover;
 use crate::profile::{Game, GameProfile, Hitbox, PeekParams};
-use crate::scenario::{BotArchetype, TargetState};
+use crate::scenario::{BotArchetype, CategoryGroup, TargetState};
 
 pub const EYE_HEIGHT: f64 = 1.6;
 pub const MAX_LEVEL: u8 = 10;
@@ -509,6 +509,14 @@ impl DrillKind {
         }
     }
 
+    /// Two-category group (`Precision` vs `Movement`). General drills follow `selected_game`.
+    pub fn category_group(self, selected_game: Game) -> CategoryGroup {
+        match self.profile_game(selected_game) {
+            Game::Valorant => CategoryGroup::Precision,
+            Game::Overwatch => CategoryGroup::Movement,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         self.info().name
     }
@@ -577,6 +585,7 @@ pub struct DrillInput {
     pub left: bool,
     pub right: bool,
     pub jump: bool,
+    pub crouch: bool,
     /// Fire button held (tracking drills score time on target only while held).
     pub fire: bool,
     pub aim: Ray,
@@ -1023,7 +1032,8 @@ impl Drill {
     }
     /// Player eye (camera position).
     pub fn eye(&self) -> DVec3 {
-        self.player.pos + DVec3::Y * EYE_HEIGHT
+        let crouch_y = self.hitbox.crouch_head_y.unwrap_or(1.15);
+        self.player.pos + DVec3::Y * self.player.eye_height(EYE_HEIGHT, crouch_y)
     }
     pub fn player_speed(&self) -> f64 {
         self.player.horizontal_speed()
@@ -1256,7 +1266,8 @@ impl Drill {
         let axis = |p: bool, n: bool| f64::from(u8::from(p)) - f64::from(u8::from(n));
         let wish = f * axis(input.forward, input.back) + r * axis(input.right, input.left);
         let jump = input.jump && self.kind.game() == Game::Overwatch;
-        self.player.step(dt, wish, jump, &self.profile.movement);
+        self.player
+            .step_with_crouch(dt, wish, jump, input.crouch, &self.profile.movement);
         let (lo, hi) = self.player_box();
         for (p, v, lo, hi) in [
             (&mut self.player.pos.x, &mut self.player.vel.x, lo.x, hi.x),
@@ -1990,6 +2001,7 @@ impl Drill {
             left: false,
             right: false,
             jump: false,
+            crouch: false,
             fire: target.is_some_and(tracking),
             aim: Ray::new(eye, dir),
         };
@@ -2288,6 +2300,7 @@ mod tests {
             left: false,
             right,
             jump: false,
+            crouch: false,
             fire: false,
             aim,
         }
@@ -2481,5 +2494,55 @@ mod tests {
         }
         assert_eq!(d.shoot(aim), Some(HitZone::Head));
         assert_eq!(d.metrics().overshoot_pct, Some(100.0));
+    }
+
+    #[test]
+    fn t9_every_drill_has_expected_category_group() {
+        for kind in DrillKind::ALL {
+            let val_group = kind.category_group(Game::Valorant);
+            let ow_group = kind.category_group(Game::Overwatch);
+            match kind.tag() {
+                DrillTag::Valorant => {
+                    assert_eq!(val_group, CategoryGroup::Precision, "{kind:?}");
+                    assert_eq!(ow_group, CategoryGroup::Precision, "{kind:?}");
+                }
+                DrillTag::Overwatch => {
+                    assert_eq!(val_group, CategoryGroup::Movement, "{kind:?}");
+                    assert_eq!(ow_group, CategoryGroup::Movement, "{kind:?}");
+                }
+                DrillTag::General => {
+                    assert_eq!(val_group, CategoryGroup::Precision, "{kind:?}");
+                    assert_eq!(ow_group, CategoryGroup::Movement, "{kind:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn t10_crouch_lowers_eye_and_slows_drill_player() {
+        let mut stand = still_drill();
+        let mut crouch = still_drill();
+        let dt = 1.0 / 120.0;
+        for _ in 0..60 {
+            let mut si = input(Ray::new(stand.eye(), DVec3::NEG_Z), true);
+            si.crouch = false;
+            stand.tick(dt, &si);
+
+            let mut ci = input(Ray::new(crouch.eye(), DVec3::NEG_Z), true);
+            ci.crouch = true;
+            crouch.tick(dt, &ci);
+        }
+        assert!(
+            crouch.eye().y < stand.eye().y - 0.3,
+            "crouch eye {} should be noticeably below stand {}",
+            crouch.eye().y,
+            stand.eye().y
+        );
+        assert!(
+            crouch.player_speed() < stand.player_speed() * 0.7,
+            "crouch speed {} should be slower than stand {}",
+            crouch.player_speed(),
+            stand.player_speed()
+        );
     }
 }

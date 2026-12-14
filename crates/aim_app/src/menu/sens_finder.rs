@@ -2,8 +2,9 @@ use super::{Breakpoint, UiAction, UiDrawContext, UiFrameResult, info_pill};
 use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
+use aim_core::profile::Game;
 use aim_core::sens_finder::{
-    FINDER_MODE_CYCLE, PHASE1_CONFIDENCE_THRESHOLD, PHASE2_CONFIDENCE_TARGET_MIN, SensFinderSession,
+    PHASE1_CONFIDENCE_THRESHOLD, PHASE2_CONFIDENCE_TARGET_MIN, SensFinderSession, distinct_modes,
 };
 
 pub fn draw_sens_finder_setup(
@@ -15,7 +16,7 @@ pub fn draw_sens_finder_setup(
         ui.horizontal(|ui| {
             egui::Frame::new()
                 .fill(theme::SURFACE_VARIANT)
-                .corner_radius(12.0)
+                .corner_radius(10.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.label(theme::label_sm("TWO-PHASE AI CALIBRATION"));
@@ -35,7 +36,7 @@ pub fn draw_sens_finder_setup(
         ui.add_space(theme::SP_M);
 
         ui.horizontal_wrapped(|ui| {
-            for kind in FINDER_MODE_CYCLE {
+            for kind in distinct_modes(d.sens_cfg.game) {
                 egui::Frame::new()
                     .fill(theme::SURFACE_CONTAINER_LOW)
                     .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
@@ -63,6 +64,17 @@ pub fn draw_sens_finder_setup(
                 )));
                 ui.end_row();
 
+                let last = Game::from_game_id(d.sens_cfg.game)
+                    .and_then(|g| d.ui_state.drill.profile(g).finder);
+                if let Some(r) = last {
+                    ui.label(theme::label_md("Last result"));
+                    ui.label(theme::mono_md(format!(
+                        "{:.1} cm/360 ({:.0}%)",
+                        r.cm_per_360, r.confidence_pct
+                    )));
+                    ui.end_row();
+                }
+
                 ui.label(theme::label_md("Stopping Target"));
                 ui.label(theme::body_sm(
                     "Phase 1: >= 90% confidence -> Prompt  |  Phase 2: 96–97% convergence",
@@ -75,6 +87,15 @@ pub fn draw_sens_finder_setup(
                         .range(8.0..=30.0)
                         .speed(0.5)
                         .suffix("s"),
+                );
+                ui.end_row();
+
+                ui.label(theme::label_md("Usable mousepad width (cm), 0 = skip"));
+                ui.add(
+                    egui::DragValue::new(&mut d.ui_state.finder_cfg.mousepad_cm)
+                        .range(0.0..=120.0)
+                        .speed(0.5)
+                        .suffix(" cm"),
                 );
                 ui.end_row();
             });
@@ -167,7 +188,7 @@ pub fn draw_sens_finder_phase1_prompt(
         ui.horizontal(|ui| {
             egui::Frame::new()
                 .fill(theme::SURFACE_VARIANT)
-                .corner_radius(12.0)
+                .corner_radius(10.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.label(

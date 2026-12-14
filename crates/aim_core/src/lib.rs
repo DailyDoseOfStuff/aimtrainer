@@ -18,6 +18,7 @@ pub mod physics;
 pub mod profile;
 pub mod replay;
 pub mod scenario;
+pub mod scenario_history;
 pub mod sens_finder;
 pub mod sensitivity;
 pub mod telemetry;

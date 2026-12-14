@@ -19,6 +19,7 @@ use crate::config::{
 };
 use crate::memory::{ProcessMemoryStats, query_process_memory_stats};
 use crate::ui::UiOverlay;
+use aim_core::scenario::MapTheme;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -36,6 +37,10 @@ struct FrameUniforms {
     arena_sky_tint: [f32; 4],
     hit_target_color: [f32; 4],
     target_material: [f32; 4],
+    map_floor: [f32; 4],
+    map_wall: [f32; 4],
+    map_grid: [f32; 4],
+    map_sky: [f32; 4],
 }
 
 #[repr(C)]
@@ -197,7 +202,7 @@ struct SceneCore {
     brush_vb_cap: u64,
     brush_ib_cap: u64,
     brush_index_count: u32,
-    last_world_brushes_sig: Option<(usize, usize)>,
+    last_world_brushes_sig: Option<u64>,
     sphere_vb: wgpu::Buffer,
     sphere_ib: wgpu::Buffer,
     sphere_index_count: u32,
@@ -244,6 +249,7 @@ struct SceneCore {
     post_fx_sampler: wgpu::Sampler,
     post_fx_pipeline: wgpu::RenderPipeline,
     color_format: wgpu::TextureFormat,
+    map_theme: MapTheme,
 }
 
 impl SceneCore {
@@ -1200,6 +1206,7 @@ impl SceneCore {
             post_fx_sampler,
             post_fx_pipeline,
             color_format,
+            map_theme: MapTheme::STILL,
         }
     }
 
@@ -1209,7 +1216,7 @@ impl SceneCore {
         queue: &wgpu::Queue,
         brushes: &[aim_core::formats::BrushMesh],
     ) {
-        let sig = (brushes.as_ptr() as usize, brushes.len());
+        let sig = world_brushes_signature(brushes);
         if self.last_world_brushes_sig != Some(sig) {
             self.set_world_brushes(device, queue, brushes);
         }
@@ -1221,7 +1228,7 @@ impl SceneCore {
         queue: &wgpu::Queue,
         brushes: &[aim_core::formats::BrushMesh],
     ) {
-        self.last_world_brushes_sig = Some((brushes.as_ptr() as usize, brushes.len()));
+        self.last_world_brushes_sig = Some(world_brushes_signature(brushes));
         let mut verts = Vec::new();
         let mut indices = Vec::new();
         for brush in brushes {
@@ -1496,6 +1503,8 @@ impl SceneCore {
                 sanitize_f(v[3], default[3]),
             ]
         };
+        let theme = self.map_theme;
+        let rgb4 = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
         let frame_uniforms = FrameUniforms {
             view_proj: snapshot.view_proj.to_cols_array_2d(),
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
@@ -1510,6 +1519,10 @@ impl SceneCore {
                 sanitize_f(cosmetics.healthbar_scale, 1.0).max(0.0),
                 sanitize_f(cosmetics.healthbar_opacity, 0.9).clamp(0.0, 1.0),
             ],
+            map_floor: rgb4(theme.floor),
+            map_wall: rgb4(theme.wall),
+            map_grid: rgb4(theme.grid),
+            map_sky: rgb4(theme.sky),
         };
         queue.write_buffer(
             &self.frame_uniform_buf,
@@ -2102,6 +2115,10 @@ impl Renderer {
 
     pub fn set_crosshair_builder(&mut self, style: Option<CrosshairBuilderConfig>) {
         self.crosshair_override = style;
+    }
+
+    pub fn set_map_theme(&mut self, theme: MapTheme) {
+        self.core.map_theme = theme;
     }
 
     pub fn set_cosmetics(&mut self, cosmetics: ArenaTargetCosmetics) {
@@ -2871,6 +2888,26 @@ fn create_buffer_init(
     buf
 }
 
+fn world_brushes_signature(brushes: &[aim_core::formats::BrushMesh]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&(brushes.len() as u64).to_le_bytes());
+    for brush in brushes {
+        mix(&(brush.vertices.len() as u64).to_le_bytes());
+        mix(bytemuck::cast_slice(&brush.vertices));
+        mix(&(brush.normals.len() as u64).to_le_bytes());
+        mix(bytemuck::cast_slice(&brush.normals));
+        mix(&(brush.indices.len() as u64).to_le_bytes());
+        mix(bytemuck::cast_slice(&brush.indices));
+    }
+    hash
+}
+
 fn align_to(value: u32, alignment: u32) -> u32 {
     let rem = value % alignment;
     if rem == 0 {
@@ -3259,6 +3296,65 @@ mod tests {
     use aim_core::hit::Collider;
     use aim_core::scenario::{HIT_FLASH_DURATION_SECS, TargetState};
     use glam::DVec3;
+
+    /// CPU-only: every shader that declares `FrameUniforms` parses, validates, and has the
+    /// same fields in the same order and the same byte size as the Rust struct.
+    #[test]
+    fn frame_uniforms_match_every_wgsl_declaration() {
+        use wgpu::naga;
+        const FIELDS: [&str; 12] = [
+            "view_proj",
+            "camera_pos",
+            "light_dir",
+            "arena_floor_tint",
+            "arena_wall_tint",
+            "arena_sky_tint",
+            "hit_target_color",
+            "target_material",
+            "map_floor",
+            "map_wall",
+            "map_grid",
+            "map_sky",
+        ];
+        let shaders = [
+            ("arena", include_str!("shaders/arena.wgsl")),
+            ("healthbar", include_str!("shaders/healthbar.wgsl")),
+            ("particle", include_str!("shaders/particle.wgsl")),
+            ("target", include_str!("shaders/target.wgsl")),
+        ];
+        for (name, src) in shaders {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}.wgsl invalid: {e:?}"));
+            let (members, span) = module
+                .types
+                .iter()
+                .find_map(|(_, ty)| match (&ty.name, &ty.inner) {
+                    (Some(n), naga::TypeInner::Struct { members, span })
+                        if n == "FrameUniforms" =>
+                    {
+                        Some((members.clone(), *span))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}.wgsl has no FrameUniforms"));
+            let names: Vec<_> = members
+                .iter()
+                .map(|m| m.name.as_deref().unwrap_or(""))
+                .collect();
+            assert_eq!(names, FIELDS, "{name}.wgsl field order");
+            assert_eq!(
+                span as usize,
+                std::mem::size_of::<FrameUniforms>(),
+                "{name}.wgsl size"
+            );
+        }
+    }
 
     fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
         let idx = ((y * width + x) * 4) as usize;
@@ -4478,7 +4574,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             for (skin, frame) in WeaponSkin::ALL.iter().zip(&report.frames) {
                 let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-                for px in frame.chunks_exact(4) {
+                for px in frame.as_chunks::<4>().0 {
                     ppm.extend_from_slice(&px[..3]);
                 }
                 std::fs::write(dir.join(format!("{}.ppm", skin.as_str())), ppm).unwrap();
@@ -4571,5 +4667,42 @@ mod tests {
         assert_eq!(uniforms.quads[13].angle_pad[2], dot.radius);
         assert_eq!(uniforms.quads[13].extra[0], dot.outline_thickness);
         assert_eq!(uniforms.quads[13].color, dot.color);
+    }
+
+    #[test]
+    fn t6_h2_world_brushes_cache_detects_in_place_mutation_at_same_ptr_and_len() {
+        let adapter = pollster::block_on(request_headless_adapter(true))
+            .expect("WARP adapter should be available");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("t6_h2_brush_cache_test"),
+            ..Default::default()
+        }))
+        .expect("device should open");
+        let mut core = SceneCore::new(&device, OFFSCREEN_FORMAT);
+
+        let mut brushes = vec![aim_core::formats::BrushMesh {
+            vertices: vec![[0.0, 0.0, -5.0], [1.0, 0.0, -5.0], [0.0, 1.0, -5.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+        }];
+        core.set_world_brushes_if_changed(&device, &queue, &brushes);
+        assert_eq!(core.brush_index_count, 3);
+
+        // Mutate the same Vec buffer (same ptr and len = 1) to hold two triangles (6 indices).
+        brushes[0] = aim_core::formats::BrushMesh {
+            vertices: vec![
+                [-1.0, 0.0, -5.0],
+                [1.0, 0.0, -5.0],
+                [1.0, 2.0, -5.0],
+                [-1.0, 2.0, -5.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        core.set_world_brushes_if_changed(&device, &queue, &brushes);
+        assert_eq!(
+            core.brush_index_count, 6,
+            "same (ptr, len) with modified brush contents must invalidate cache and re-upload"
+        );
     }
 }
