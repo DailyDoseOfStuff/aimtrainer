@@ -1,5 +1,56 @@
 # Handoff — aimtrainer
 
+## Current status (2026-12-13, 23:10)
+
+**Next work: follow [BUILD_SPEC.md](BUILD_SPEC.md).** It has T15-T23 step by step.
+
+| Item | State |
+|---|---|
+| Branch | `work/integration`, not merged to `main` (owner has not tested yet) |
+| Built | T1-T14 (below) |
+| Not built | T15-T23: per-game sensitivity finder, pad width, theme, plain language, per-map visuals, 4-tab navigation, new map select, saved per-map history, quiet HUD/results |
+| Checks at `562ce52` | fmt clean; clippy `-D warnings` clean; 310 unit tests pass (`raw_input_manager_disabled` skipped) |
+| e2e | 138/138 passed, but against a release binary dated 16:02, **before the T14 commit (16:12)**. Run `cargo build --release --workspace` and e2e again. |
+| Hand testing | Nobody has played this build. |
+| Rollback point | tag `pre-agy` (plan committed, no code changes) |
+| Owner's old edit | stashed: `git stash list` → "local nav_tab=Settings tweak (pre-integration)" |
+
+### Built so far
+| Task | Commit | What |
+|---|---|---|
+| T1 | `0b65bc8` | Lenient preference loading |
+| T2 | `d3c7e20` | Atomic preference writes with `.bak` |
+| T3 | `696ba1c` | Bad crosshair colour / values no longer fatal |
+| T4 | `77f0207` | Profile defaults layered; stricter validation |
+| T5 | `b2f14d9` | Clippy lint fixed |
+| T6 | `47da59c` | App high/medium bugs |
+| T7 | `75e01e5` | Core bugs |
+| T8 | `2624d2f` | App low bugs |
+| T9 | `06b62de` | Precision / Movement labels |
+| T10 | `2c192f5` | Player movement and crouch |
+| T11 | `aec348c` | 6 Precision maps |
+| T12 | `f16a213` | 6 Movement maps (52 scenarios) |
+| T13 | `f0c928d` | Target size in degrees, size tiers |
+| T14 | `562ce52` | Finder consistency, step cap, bias fixes |
+
+The per-task detail rows further down were written by the Antigravity agents. They were not reviewed line by line; what was checked independently is the fmt, clippy and test results above.
+
+### Needs your check (not reproducible in tests)
+| Item | How | Pass if |
+|---|---|---|
+| Screen recovery after display loss (A3 H1) | Mid-round: alt-tab, lock the PC, unlock, return | Picture updates, not frozen or black |
+| Audio after device change (A3 M1) | Mid-round: unplug headset, plug back | Hit sounds return without restart |
+| Minimized CPU use (A3 M2) | Minimize the app, watch Task Manager | CPU near idle |
+| Raw input edge cases (A3 L7-L9, L12) | Play, alt-tab while holding fire, close the app | Fire not stuck; app closes cleanly |
+| Telemetry, H hand swap, `--config` (A3 L3, L5, L11) | Press H, restart; return to menu after a run | Expected: hand swap may not be saved; report if it matters |
+
+### Tooling state
+- **Antigravity (`agy`)**: stopped at 17:57 by its five-hour quota after T14. Not resumed: the owner asked for docs only. To resume: `agy -c -p "<continue with BUILD_SPEC.md>" --dangerously-skip-permissions` from the repo folder (this gives it full access to the PC).
+- **Gemini audit**: the owner mentioned one. No PR, unpushed branch, stash, uncommitted change or second copy of the repo was found on AL-TUF-A15. Commit `07f20d8` (Dec 10, "audit fixes") is already in `main` and may be it; authorship unconfirmed.
+- `gh` is not installed on this PC, so pull requests cannot be listed or opened from here.
+
+---
+
 ## Session 2026-12-13: integration, audit, plan, Antigravity build
 
 Branch: `work/integration` (from `origin/main` 621b5b7). Plan: [plan.md](plan.md).

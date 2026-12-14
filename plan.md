@@ -1,5 +1,7 @@
 # Plan: Valorant and Overwatch aim trainer pass
 
+> T1-T14 are built. For T15-T23 follow [BUILD_SPEC.md](BUILD_SPEC.md); it replaces the Phase 5-6 text below.
+
 Date: 2026-12-13. Base: `work/integration` (all feature branches already in `origin/main` at 621b5b7, plus competitor research).
 
 Read first: [docs/research/competitive-aim-trainers.md](docs/research/competitive-aim-trainers.md) and `docs/audit/2026-12-13/` (A1 build, A2 core bugs, A3 app bugs, A4 finder and sizes, A5 UI). Finding IDs below point at those files.
