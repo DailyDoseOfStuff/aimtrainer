@@ -7,6 +7,10 @@ struct FrameUniforms {
     arena_sky_tint: vec4<f32>,
     hit_target_color: vec4<f32>,
     target_material: vec4<f32>,
+    map_floor: vec4<f32>,
+    map_wall: vec4<f32>,
+    map_grid: vec4<f32>,
+    map_sky: vec4<f32>,
 };
 
 @group(0) @binding(0)

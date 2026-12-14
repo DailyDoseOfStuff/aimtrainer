@@ -36,6 +36,10 @@ struct FrameUniforms {
     arena_sky_tint: [f32; 4],
     hit_target_color: [f32; 4],
     target_material: [f32; 4],
+    map_floor: [f32; 4],
+    map_wall: [f32; 4],
+    map_grid: [f32; 4],
+    map_sky: [f32; 4],
 }
 
 #[repr(C)]
@@ -1496,6 +1500,8 @@ impl SceneCore {
                 sanitize_f(v[3], default[3]),
             ]
         };
+        let theme = aim_core::scenario::MapTheme::STILL;
+        let rgb4 = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
         let frame_uniforms = FrameUniforms {
             view_proj: snapshot.view_proj.to_cols_array_2d(),
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
@@ -1510,6 +1516,10 @@ impl SceneCore {
                 sanitize_f(cosmetics.healthbar_scale, 1.0).max(0.0),
                 sanitize_f(cosmetics.healthbar_opacity, 0.9).clamp(0.0, 1.0),
             ],
+            map_floor: rgb4(theme.floor),
+            map_wall: rgb4(theme.wall),
+            map_grid: rgb4(theme.grid),
+            map_sky: rgb4(theme.sky),
         };
         queue.write_buffer(
             &self.frame_uniform_buf,
@@ -3279,6 +3289,65 @@ mod tests {
     use aim_core::hit::Collider;
     use aim_core::scenario::{HIT_FLASH_DURATION_SECS, TargetState};
     use glam::DVec3;
+
+    /// CPU-only: every shader that declares `FrameUniforms` parses, validates, and has the
+    /// same fields in the same order and the same byte size as the Rust struct.
+    #[test]
+    fn frame_uniforms_match_every_wgsl_declaration() {
+        use wgpu::naga;
+        const FIELDS: [&str; 12] = [
+            "view_proj",
+            "camera_pos",
+            "light_dir",
+            "arena_floor_tint",
+            "arena_wall_tint",
+            "arena_sky_tint",
+            "hit_target_color",
+            "target_material",
+            "map_floor",
+            "map_wall",
+            "map_grid",
+            "map_sky",
+        ];
+        let shaders = [
+            ("arena", include_str!("shaders/arena.wgsl")),
+            ("healthbar", include_str!("shaders/healthbar.wgsl")),
+            ("particle", include_str!("shaders/particle.wgsl")),
+            ("target", include_str!("shaders/target.wgsl")),
+        ];
+        for (name, src) in shaders {
+            let module = naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{name}.wgsl: {}", e.emit_to_string(src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}.wgsl invalid: {e:?}"));
+            let (members, span) = module
+                .types
+                .iter()
+                .find_map(|(_, ty)| match (&ty.name, &ty.inner) {
+                    (Some(n), naga::TypeInner::Struct { members, span })
+                        if n == "FrameUniforms" =>
+                    {
+                        Some((members.clone(), *span))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}.wgsl has no FrameUniforms"));
+            let names: Vec<_> = members
+                .iter()
+                .map(|m| m.name.as_deref().unwrap_or(""))
+                .collect();
+            assert_eq!(names, FIELDS, "{name}.wgsl field order");
+            assert_eq!(
+                span as usize,
+                std::mem::size_of::<FrameUniforms>(),
+                "{name}.wgsl size"
+            );
+        }
+    }
 
     fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
         let idx = ((y * width + x) * 4) as usize;
