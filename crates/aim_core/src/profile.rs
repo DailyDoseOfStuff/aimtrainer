@@ -47,6 +47,11 @@ impl Game {
         }
     }
 
+    /// The profile game for a Settings game; `None` for games with no profile.
+    pub fn from_game_id(id: GameId) -> Option<Game> {
+        Game::ALL.into_iter().find(|g| g.game_id() == id)
+    }
+
     fn default_json(self) -> &'static str {
         match self {
             Game::Valorant => include_str!("../profiles/valorant.json"),
@@ -285,6 +290,15 @@ pub struct GameProfile {
     /// Chosen hitscan weapon for Overwatch drills; `None` = each drill's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon: Option<String>,
+    /// Last sensitivity finder result for this game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder: Option<FinderResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FinderResult {
+    pub cm_per_360: f64,
+    pub confidence_pct: f64,
 }
 
 fn pos(name: &str, v: f64) -> Result<(), String> {
@@ -887,5 +901,25 @@ mod tests {
             no_bait.validate().is_err(),
             "peek with bait_share > 0 and no bait style must fail validation"
         );
+    }
+
+    #[test]
+    fn finder_result_old_json_loads_and_saved_result_survives_reload() {
+        // Embedded defaults are old-format JSON with no `finder` key.
+        for g in Game::ALL {
+            assert!(!g.default_json().contains("\"finder\""));
+            assert_eq!(GameProfile::default_for(g).finder, None);
+        }
+        let dir = tmp_dir("finder_result");
+        let mut p = GameProfile::default_for(Game::Valorant);
+        p.finder = Some(FinderResult {
+            cm_per_360: 52.3,
+            confidence_pct: 91.0,
+        });
+        p.save(&dir).unwrap();
+        let (loaded, warn) = GameProfile::load_or_default(&dir, Game::Valorant);
+        assert_eq!(warn, None);
+        assert_eq!(loaded.finder, p.finder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

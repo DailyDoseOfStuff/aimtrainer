@@ -2,6 +2,7 @@ use crate::audio::{AudioConfig, AudioCueKind, AudioFeedback};
 use crate::config::{
     AppConfig, HudMode, UiScaleSetting, UserPrefs, present_mode_str, save_user_prefs,
 };
+use crate::menu::drills::game_idx;
 use crate::menu::{
     AppPhase, ModeRunRecord, RecentSessionEntry, UiAction, UiDrawContext, UiState, draw_ui,
     reset_customizations_to_default,
@@ -15,6 +16,7 @@ use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
 use aim_core::drills::{Drill, DrillInput, DrillKind, look_angles};
 use aim_core::hit::{HitZone, Ray};
+use aim_core::profile::{FinderResult, Game};
 use aim_core::replay::{
     CalibreReplay, CalibreReplayHeader, ChallengeProfileSnapshot, PERF_SCHEMA_VERSION, PerfEvent,
     PerfEventKind, PerfHeader, PerformanceFile, RawMouseDeltaRecord, ReplayEvent, ReplayEventKind,
@@ -1158,6 +1160,19 @@ impl AimApp {
         self.camera
             .sync_from_sensitivity_config(&self.sens_cfg, self.ads_active);
         self.save_user_prefs_if_configured();
+
+        let Some(game) = Game::from_game_id(self.sens_cfg.game) else {
+            return;
+        };
+        let p = &mut self.ui_state.drill.profiles[game_idx(game)];
+        p.finder = Some(FinderResult {
+            cm_per_360: rec.recommended_cm_per_360,
+            confidence_pct: rec.confidence_pct,
+        });
+        // Same cm/360 at the profile's own DPI, so drills feel the same.
+        p.sens = 360.0 * 2.54
+            / (game.game_id().yaw_deg_per_count() * p.dpi * rec.recommended_cm_per_360);
+        self.ui_state.drill.save_profile(game);
     }
 
     fn on_interactive_round_finished(&mut self) {
@@ -3555,6 +3570,47 @@ mod tests {
             saved["in_game_sens"]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_finder_saves_result_to_game_profile_at_its_own_dpi() {
+        for game in Game::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.sensitivity.game = game.game_id();
+            cfg.sensitivity.dpi = 800.0;
+            cfg.sensitivity.in_game_sens = match game {
+                Game::Valorant => 0.35,
+                Game::Overwatch => 5.0,
+            };
+            let mut app = AimApp::new(cfg);
+            app.ui_state.drill.prefs_dir = None;
+            app.ui_state.drill.profiles[game_idx(game)].dpi = 1600.0;
+
+            app.apply_ui_action(UiAction::StartSensFinder);
+            app.ui_state.phase = AppPhase::Playing;
+            simulate_engine_round(&mut app);
+            app.on_interactive_round_finished();
+            let rec = app.ui_state.finder_session.as_ref().unwrap().recommend();
+
+            app.apply_ui_action(UiAction::ApplyRecommendedSens);
+            let p = &app.ui_state.drill.profiles[game_idx(game)];
+            assert_eq!(p.dpi, 1600.0);
+            assert_eq!(
+                p.finder,
+                Some(FinderResult {
+                    cm_per_360: rec.recommended_cm_per_360,
+                    confidence_pct: rec.confidence_pct,
+                })
+            );
+            let rel =
+                (p.cm_per_360() - rec.recommended_cm_per_360).abs() / rec.recommended_cm_per_360;
+            assert!(
+                rel < 0.005,
+                "{game:?}: profile {} vs rec {}",
+                p.cm_per_360(),
+                rec.recommended_cm_per_360
+            );
+        }
     }
 
     #[test]

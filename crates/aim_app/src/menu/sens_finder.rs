@@ -2,6 +2,7 @@ use super::{Breakpoint, UiAction, UiDrawContext, UiFrameResult, info_pill};
 use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
+use aim_core::profile::Game;
 use aim_core::sens_finder::{
     PHASE1_CONFIDENCE_THRESHOLD, PHASE2_CONFIDENCE_TARGET_MIN, SensFinderSession, distinct_modes,
 };
@@ -62,6 +63,17 @@ pub fn draw_sens_finder_setup(
                     d.sens_cfg.cm_per_360(),
                 )));
                 ui.end_row();
+
+                let last = Game::from_game_id(d.sens_cfg.game)
+                    .and_then(|g| d.ui_state.drill.profile(g).finder);
+                if let Some(r) = last {
+                    ui.label(theme::label_md("Last result"));
+                    ui.label(theme::mono_md(format!(
+                        "{:.1} cm/360 ({:.0}%)",
+                        r.cm_per_360, r.confidence_pct
+                    )));
+                    ui.end_row();
+                }
 
                 ui.label(theme::label_md("Stopping Target"));
                 ui.label(theme::body_sm(
