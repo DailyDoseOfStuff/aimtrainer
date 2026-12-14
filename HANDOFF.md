@@ -34,6 +34,7 @@
 | T14 | `562ce52` | Finder consistency, step cap, bias fixes |
 | T15 (steps 1, 2, 4, 5) | `bf69cc8` | Wide Swing Flick map (53 scenarios), per-game finder round lists, turn-round scoring, finder result saved per game profile. **Step 3 not built, see below.** |
 | T16 | `d0927f7` | Finder compares each round with its own map's mean; usable mousepad width (prefs + setup card) penalises sens slower than the pad allows. |
+| T21 | `c7c4ea1` | Best score and last 20 runs per map saved to `scenario_history.json` in the prefs folder; PBs now survive restart. |
 
 The per-task detail rows further down were written by the Antigravity agents. They were not reviewed line by line; what was checked independently is the fmt, clippy and test results above.
 
