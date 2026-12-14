@@ -19,6 +19,7 @@ use crate::config::{
 };
 use crate::memory::{ProcessMemoryStats, query_process_memory_stats};
 use crate::ui::UiOverlay;
+use aim_core::scenario::MapTheme;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -248,6 +249,7 @@ struct SceneCore {
     post_fx_sampler: wgpu::Sampler,
     post_fx_pipeline: wgpu::RenderPipeline,
     color_format: wgpu::TextureFormat,
+    map_theme: MapTheme,
 }
 
 impl SceneCore {
@@ -1204,6 +1206,7 @@ impl SceneCore {
             post_fx_sampler,
             post_fx_pipeline,
             color_format,
+            map_theme: MapTheme::STILL,
         }
     }
 
@@ -1500,7 +1503,7 @@ impl SceneCore {
                 sanitize_f(v[3], default[3]),
             ]
         };
-        let theme = aim_core::scenario::MapTheme::STILL;
+        let theme = self.map_theme;
         let rgb4 = |c: [f32; 3]| [c[0], c[1], c[2], 0.0];
         let frame_uniforms = FrameUniforms {
             view_proj: snapshot.view_proj.to_cols_array_2d(),
@@ -2112,6 +2115,10 @@ impl Renderer {
 
     pub fn set_crosshair_builder(&mut self, style: Option<CrosshairBuilderConfig>) {
         self.crosshair_override = style;
+    }
+
+    pub fn set_map_theme(&mut self, theme: MapTheme) {
+        self.core.map_theme = theme;
     }
 
     pub fn set_cosmetics(&mut self, cosmetics: ArenaTargetCosmetics) {
