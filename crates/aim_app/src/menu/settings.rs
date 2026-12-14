@@ -832,8 +832,8 @@ fn draw_settings_visuals_section(
             });
             ui.end_row();
 
-            ui.label("Floor brightness & tint")
-                .on_hover_text("Arena floor grid scale/brightness and RGB color tint.");
+            ui.label("Floor grid size & tint")
+                .on_hover_text("Arena floor grid size and RGB color tint.");
             ui.horizontal(|ui| {
                 if edit_tint_rgb(ui, &mut d.cosmetics.floor_tint) {
                     res.cosmetics_changed = true;
@@ -847,8 +847,8 @@ fn draw_settings_visuals_section(
             });
             ui.end_row();
 
-            ui.label("Wall brightness & tint")
-                .on_hover_text("Arena wall grid scale/brightness and RGB color tint.");
+            ui.label("Wall grid size & tint")
+                .on_hover_text("Arena wall grid size and RGB color tint.");
             ui.horizontal(|ui| {
                 if edit_tint_rgb(ui, &mut d.cosmetics.wall_tint) {
                     res.cosmetics_changed = true;
