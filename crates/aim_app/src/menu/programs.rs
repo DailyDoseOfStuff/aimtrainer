@@ -2,7 +2,7 @@ use super::{Breakpoint, ProgramFilter, UiAction, UiDrawContext, UiFrameResult, i
 use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
-use aim_core::drills::{DrillCategory, DrillKind};
+use aim_core::drills::{DrillCategory, DrillKind, DrillTag};
 use aim_core::profile::Game;
 use aim_core::scenario::{
     CategoryGroup, MapTheme, MotionProfile, ScenarioCategory, ScenarioKind, TargetSizeTier,
@@ -230,7 +230,7 @@ fn draw_card(
     }
 }
 
-fn draw_header(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
+fn draw_header(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
     ui.horizontal_wrapped(|ui| {
         for (game, label) in [
             (Game::Valorant, "Precision (Valorant style)"),
@@ -280,6 +280,22 @@ fn draw_header(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
             }
         }
     });
+    ui.add_space(theme::SP_S);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::label_md("DRILL PLAYLISTS").color(theme::ON_SURFACE_VARIANT));
+        for t in DrillTag::ALL {
+            let n = t.playlist().len();
+            if secondary_pill_button(ui, &format!("{} ({n})", t.name()))
+                .on_hover_text(format!(
+                    "Play all {n} {} drills in order, one round each",
+                    t.name()
+                ))
+                .clicked()
+            {
+                res.action = Some(UiAction::StartDrillPlaylist(t));
+            }
+        }
+    });
     ui.add_space(theme::SP_M);
 }
 
@@ -290,7 +306,7 @@ pub fn draw_programs_page(
     panel_h: f32,
     bp: Breakpoint,
 ) {
-    draw_header(ui, d);
+    draw_header(ui, d, res);
     let panel_h = (panel_h - ui.min_rect().height()).max(240.0);
     let total_w = ui.available_width().max(260.0);
     let gap = theme::SP_L;
