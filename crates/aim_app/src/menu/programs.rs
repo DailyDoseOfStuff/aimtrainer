@@ -5,7 +5,7 @@ use crate::theme::{
 use aim_core::drills::{DrillCategory, DrillKind};
 use aim_core::profile::Game;
 use aim_core::scenario::{
-    CategoryGroup, MotionProfile, ScenarioCategory, ScenarioKind, TargetSizeTier,
+    CategoryGroup, MapTheme, MotionProfile, ScenarioCategory, ScenarioKind, TargetSizeTier,
 };
 
 /// The Play page's two tabs are the game split; General drills run with that game's profile.
@@ -56,6 +56,86 @@ impl PlayCard {
             Self::Map(k) => k.category_group(),
             Self::Drill(k) => k.category_group(game),
         }
+    }
+}
+
+impl PlayCard {
+    /// Arena look, whether it has cover, and how many targets to draw (1..=3).
+    /// Drills use the look the app gives them in a run.
+    fn preview(self, game: Game) -> (MapTheme, bool, usize) {
+        match self {
+            Self::Map(k) => {
+                let rules = k.rules();
+                (
+                    k.map_theme(),
+                    !rules.cover_boxes.is_empty(),
+                    rules.target_count.clamp(1, 3),
+                )
+            }
+            Self::Drill(k) => match k.category_group(game) {
+                CategoryGroup::Precision => (MapTheme::PEEK, true, 1),
+                CategoryGroup::Movement => (MapTheme::OPEN, false, 1),
+            },
+        }
+    }
+}
+
+/// Linear colour to sRGB `Color32`.
+fn srgb(c: [f32; 3]) -> egui::Color32 {
+    let ch = |x: f32| (x.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8;
+    egui::Color32::from_rgb(ch(c[0]), ch(c[1]), ch(c[2]))
+}
+
+/// Small arena sketch: walls, floor in the lower third, grid lines, cover, targets.
+fn draw_preview(ui: &egui::Ui, rect: egui::Rect, look: MapTheme, cover: bool, targets: usize) {
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6.0, srgb(look.wall));
+    let floor_top = rect.bottom() - rect.height() / 3.0;
+    p.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(rect.left(), floor_top), rect.max),
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 6,
+            se: 6,
+        },
+        srgb(look.floor),
+    );
+    let grid = egui::Stroke::new(1.0, srgb(look.grid));
+    for i in 1..=4 {
+        let x = rect.left() + rect.width() * i as f32 / 5.0;
+        p.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            grid,
+        );
+    }
+    for i in 1..=2 {
+        let y = rect.top() + rect.height() * i as f32 / 3.0;
+        p.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            grid,
+        );
+    }
+    if cover {
+        let dark = srgb(look.wall.map(|x| x * 0.5));
+        for (x, w) in [(0.18, 0.16), (0.66, 0.2)] {
+            let left = rect.left() + rect.width() * x;
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(left, floor_top - rect.height() * 0.3),
+                    egui::pos2(left + rect.width() * w, floor_top + rect.height() * 0.12),
+                ),
+                2.0,
+                dark,
+            );
+        }
+    }
+    for &(x, y) in [(0.5, 0.42), (0.3, 0.3), (0.74, 0.36)].iter().take(targets) {
+        let c = egui::pos2(
+            rect.left() + rect.width() * x,
+            rect.top() + rect.height() * y,
+        );
+        p.circle_filled(c, 6.0, theme::PRIMARY);
     }
 }
 
@@ -111,7 +191,8 @@ fn draw_card(
                     egui::vec2(ui.available_width(), 120.0),
                     egui::Sense::hover(),
                 );
-                ui.painter().rect_filled(rect, 6.0, theme::SURFACE_DIM);
+                let (look, cover, targets) = card.preview(d.ui_state.drill.game);
+                draw_preview(ui, rect, look, cover, targets);
                 ui.add_space(theme::SP_S);
                 ui.label(theme::headline_sm(card.name()));
                 ui.add(
@@ -671,5 +752,15 @@ mod tests {
         let first = play_cards(Game::Valorant, ProgramFilter::All, "")[0];
         assert!(play_cards(Game::Valorant, ProgramFilter::All, first.name()).contains(&first));
         assert!(play_cards(Game::Valorant, ProgramFilter::All, "zzzz no such map").is_empty());
+    }
+
+    #[test]
+    fn preview_colours_are_gamma_encoded() {
+        assert_eq!(srgb([0.0, 1.0, 0.5]), egui::Color32::from_rgb(0, 255, 186));
+        for game in Game::ALL {
+            for c in play_cards(game, ProgramFilter::All, "") {
+                assert!((1..=3).contains(&c.preview(game).2), "{c:?}");
+            }
+        }
     }
 }
