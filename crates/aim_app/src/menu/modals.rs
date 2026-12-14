@@ -281,6 +281,12 @@ fn draw_results_card(
         let scores: Vec<i64> = r.runs.iter().map(|run| run.score).collect();
         draw_score_line(ui, &scores);
     }
+    ui.add_space(theme::SP_XS);
+    ui.label(theme::body_md(results_sentence(
+        kind.is_tracking(),
+        stats.accuracy_pct,
+        &sc,
+    )));
     ui.add_space(theme::SP_S);
     ui.horizontal_wrapped(|ui| {
         if let Some(next) = next {
@@ -331,6 +337,29 @@ fn draw_results_card(
                 ui.label(theme::body_sm(status).color(theme::SECONDARY));
             }
         });
+}
+
+/// One sentence of advice for the results card; the first rule that matches wins. `over` and
+/// `under` are the share of flick samples that over- or undershot (0 with no samples).
+fn results_sentence(tracking: bool, accuracy_pct: f64, sc: &ScorecardMetrics) -> &'static str {
+    let f = &sc.flick_error;
+    let (over, under) = if f.sample_count == 0 {
+        (0.0, 0.0)
+    } else {
+        let n = f.sample_count as f64;
+        (f.overshoots as f64 / n, f.undershoots as f64 / n)
+    };
+    if tracking && sc.tracking.otr * 100.0 < 50.0 {
+        "Follow the target smoothly instead of flicking to it."
+    } else if over - under > 0.10 {
+        "You are overshooting. Stop on the target before you click."
+    } else if under - over > 0.10 {
+        "You are stopping short. Commit to the full flick."
+    } else if accuracy_pct < 70.0 {
+        "Slow down slightly and aim for accuracy."
+    } else {
+        "Solid run. Push for more speed."
+    }
 }
 
 /// Small line chart of a map's stored scores, oldest first. Needs two runs to draw a line.
@@ -530,4 +559,74 @@ pub fn draw_playlist_complete(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aim_core::scenario::{FlickErrorSummary, TrackingMetrics};
+
+    fn sc(samples: u64, over: u64, under: u64, otr: f64) -> ScorecardMetrics {
+        ScorecardMetrics {
+            flick_error: FlickErrorSummary {
+                sample_count: samples,
+                overshoots: over,
+                undershoots: under,
+                ..FlickErrorSummary::default()
+            },
+            tracking: TrackingMetrics {
+                otr,
+                ..TrackingMetrics::default()
+            },
+            ..ScorecardMetrics::default()
+        }
+    }
+
+    #[test]
+    fn results_sentence_low_time_on_target_on_tracking() {
+        assert_eq!(
+            results_sentence(true, 90.0, &sc(10, 5, 0, 0.4)),
+            "Follow the target smoothly instead of flicking to it."
+        );
+    }
+
+    #[test]
+    fn results_sentence_overshooting() {
+        assert_eq!(
+            results_sentence(false, 90.0, &sc(10, 4, 2, 0.0)),
+            "You are overshooting. Stop on the target before you click."
+        );
+    }
+
+    #[test]
+    fn results_sentence_stopping_short() {
+        assert_eq!(
+            results_sentence(true, 90.0, &sc(10, 1, 3, 0.8)),
+            "You are stopping short. Commit to the full flick."
+        );
+    }
+
+    #[test]
+    fn results_sentence_low_accuracy() {
+        assert_eq!(
+            results_sentence(false, 65.0, &sc(10, 2, 2, 0.0)),
+            "Slow down slightly and aim for accuracy."
+        );
+    }
+
+    #[test]
+    fn results_sentence_solid_run() {
+        assert_eq!(
+            results_sentence(false, 85.0, &sc(10, 2, 1, 0.0)),
+            "Solid run. Push for more speed."
+        );
+    }
+
+    #[test]
+    fn results_sentence_no_flick_samples_does_not_divide_by_zero() {
+        assert_eq!(
+            results_sentence(false, 85.0, &sc(0, 3, 0, 0.0)),
+            "Solid run. Push for more speed."
+        );
+    }
 }
