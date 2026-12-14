@@ -225,14 +225,6 @@ pub fn draw_programs_page(
                 category_badge(ui, kind.category());
                 info_pill(ui, &format!("Dist {:.1}m", depth.nominal_distance_m));
                 info_pill(ui, &format!("Size {effective_deg:.2}°"));
-                info_pill(ui, &format!("Radius {effective_radius:.3}m"));
-                info_pill(
-                    ui,
-                    &format!(
-                        "Depth [{:.1}, {:.1}]m",
-                        depth.depth_range_m[0], depth.depth_range_m[1]
-                    ),
-                );
                 info_pill(ui, motion_label);
                 info_pill(ui, &format!("{} HP", rules.max_hp));
             });
