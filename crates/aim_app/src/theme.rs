@@ -1,26 +1,26 @@
 use aim_core::scenario::ScenarioCategory;
 use egui::{Color32, CornerRadius, FontFamily, RichText, Stroke};
 
-pub const PRIMARY: Color32 = Color32::from_rgb(0xFF, 0xB6, 0x8E);
-pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x53, 0x22, 0x00);
-pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0xDF, 0x73, 0x2D);
-pub const SECONDARY: Color32 = Color32::from_rgb(0xB7, 0xC4, 0xFF);
-pub const TERTIARY: Color32 = Color32::from_rgb(0x9F, 0xCA, 0xFF);
+pub const PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
+pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x1A, 0x12, 0x00);
+pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0xC8, 0x92, 0x2B);
+pub const SECONDARY: Color32 = Color32::from_rgb(0xA3, 0xA8, 0xB0);
+pub const TERTIARY: Color32 = Color32::from_rgb(0xA3, 0xA8, 0xB0);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
-pub const ERROR: Color32 = Color32::from_rgb(0xFF, 0xB4, 0xAB);
+pub const ERROR: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 
-pub const SURFACE: Color32 = Color32::from_rgb(0x13, 0x14, 0x12);
-pub const SURFACE_DIM: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x0D);
-pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x1A, 0x1B, 0x19);
-pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x21, 0x22, 0x20);
-pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x26, 0x27, 0x25);
-pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x2E, 0x2F, 0x2D);
-pub const SURFACE_VARIANT: Color32 = Color32::from_rgb(0x3E, 0x2D, 0x23);
+pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x0F, 0x11);
+pub const SURFACE_DIM: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x0C);
+pub const SURFACE_CONTAINER_LOWEST: Color32 = Color32::from_rgb(0x16, 0x18, 0x1B);
+pub const SURFACE_CONTAINER_LOW: Color32 = Color32::from_rgb(0x16, 0x18, 0x1B);
+pub const SURFACE_CONTAINER: Color32 = Color32::from_rgb(0x1F, 0x22, 0x26);
+pub const SURFACE_CONTAINER_HIGH: Color32 = Color32::from_rgb(0x1F, 0x22, 0x26);
+pub const SURFACE_VARIANT: Color32 = Color32::from_rgb(0x1F, 0x22, 0x26);
 
-pub const ON_SURFACE: Color32 = Color32::from_rgb(0xE4, 0xE2, 0xDF);
-pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xDD, 0xC1, 0xB3);
-pub const OUTLINE: Color32 = Color32::from_rgb(0xA4, 0x8C, 0x7F);
-pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x3D, 0x39, 0x35);
+pub const ON_SURFACE: Color32 = Color32::from_rgb(0xEC, 0xED, 0xEF);
+pub const ON_SURFACE_VARIANT: Color32 = Color32::from_rgb(0xA3, 0xA8, 0xB0);
+pub const OUTLINE: Color32 = Color32::from_rgb(0x6B, 0x71, 0x7A);
+pub const OUTLINE_VARIANT: Color32 = Color32::from_rgb(0x2A, 0x2E, 0x33);
 
 pub const SP_XS: f32 = 4.0;
 pub const SP_S: f32 = 8.0;
