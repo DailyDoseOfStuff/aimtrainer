@@ -93,3 +93,9 @@ Base commit: `168a550 feat: add Aimlabs parity modes, two-phase AI sens finder, 
 - Manual human mouse/audio playtest (physical mouse movement and audible speaker output) was not checked in headless automation.
 - `aim_core::formats` file loaders (`.sce`, `.map` -> `world_brushes`, `Palette.ini`, `Themes/*.json`), `CalibreReplay`/`.perf` binary export, and `CalibrationBattery` remain core/unit-tested APIs without file-picker UI/CLI flags yet.
 - Working tree remains uncommitted (`git status` contains all current feature-wave edits).
+
+### agy run log (Claude)
+- 15:01 agy /teamwork started on plan.md.
+- 17:57 agy stopped: individual quota reached (HTTP 429, five-hour limit). T1-T14 committed, tree clean.
+- 18:05 Claude verified T1-T14: fmt, clippy -D warnings clean; workspace tests 310 pass (raw_input test skipped); e2e 138/138.
+- Resume planned after quota reset (~19:32) with `agy -c`.
