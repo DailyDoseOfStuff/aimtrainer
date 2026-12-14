@@ -206,6 +206,8 @@ pub struct UserPrefs {
     pub ui_scale: UiScaleSetting,
     pub hud_mode: HudMode,
     pub weapon: WeaponKind,
+    /// Usable mousepad width in cm for the sens finder; 0.0 means unknown.
+    pub mousepad_cm: f64,
 }
 
 impl<'de> Deserialize<'de> for UserPrefs {
@@ -230,6 +232,7 @@ impl<'de> Deserialize<'de> for UserPrefs {
             ui_scale: Option<serde_json::Value>,
             hud_mode: Option<serde_json::Value>,
             weapon: Option<serde_json::Value>,
+            mousepad_cm: Option<serde_json::Value>,
         }
 
         fn field_or<T: serde::de::DeserializeOwned>(
@@ -259,6 +262,7 @@ impl<'de> Deserialize<'de> for UserPrefs {
             ui_scale: field_or(raw.ui_scale, def.ui_scale),
             hud_mode: field_or(raw.hud_mode, def.hud_mode),
             weapon: field_or(raw.weapon, def.weapon),
+            mousepad_cm: field_or(raw.mousepad_cm, def.mousepad_cm),
         })
     }
 }
@@ -285,6 +289,7 @@ impl Default for UserPrefs {
             ui_scale: UiScaleSetting::Auto,
             hud_mode: HudMode::Standard,
             weapon: WeaponKind::Classic,
+            mousepad_cm: 0.0,
         }
     }
 }
@@ -367,6 +372,9 @@ fn sanitize_user_prefs(mut prefs: UserPrefs) -> UserPrefs {
     } else {
         def.countdown_secs
     };
+    if !(prefs.mousepad_cm == 0.0 || (15.0..=120.0).contains(&prefs.mousepad_cm)) {
+        prefs.mousepad_cm = 0.0;
+    }
     sanitize_rgba(
         &mut prefs.cosmetics.target_color,
         def.cosmetics.target_color,
@@ -623,6 +631,7 @@ pub struct AppConfig {
     pub hud_mode: HudMode,
     pub weapon: WeaponKind,
     pub countdown_secs: f64,
+    pub mousepad_cm: f64,
     pub user_prefs_path: Option<PathBuf>,
     pub prefs_load_warning: Option<String>,
     pub world_brushes: Vec<BrushMesh>,
@@ -672,6 +681,7 @@ impl Default for AppConfig {
             hud_mode: HudMode::Standard,
             weapon: WeaponKind::Classic,
             countdown_secs: 3.0,
+            mousepad_cm: 0.0,
             user_prefs_path: None,
             prefs_load_warning: None,
             world_brushes: Vec::new(),
@@ -2117,6 +2127,7 @@ pub(crate) fn parse_and_load_with_env_and_loader(
         hud_mode,
         weapon,
         countdown_secs,
+        mousepad_cm: loaded_prefs.as_ref().map_or(0.0, |p| p.mousepad_cm),
         user_prefs_path,
         prefs_load_warning,
         world_brushes,
@@ -2660,7 +2671,8 @@ entity
             "crosshair": { "color": [1.5, -0.2, 0.5, 2.0] },
             "cosmetics": { "target_color": [2.0, -1.0, 0.5, 1.0], "target_metallic": 5.0 },
             "render_options": { "max_queued_frames": 9 },
-            "audio": { "hit_sound_cooldown_secs": -0.5 }
+            "audio": { "hit_sound_cooldown_secs": -0.5 },
+            "mousepad_cm": 10.0
         }"#;
         fs::write(&path, bad_prefs).unwrap();
 
@@ -2682,6 +2694,7 @@ entity
         assert_eq!(cfg.cosmetics.target_color, [1.0, 0.0, 0.5, 1.0]);
         assert_eq!(cfg.cosmetics.target_metallic, 1.0);
         assert_eq!(cfg.render_options.max_queued_frames, 3);
+        assert_eq!(cfg.mousepad_cm, 0.0);
         assert_eq!(
             cfg.audio.hit_sound_cooldown_secs,
             def.audio.hit_sound_cooldown_secs

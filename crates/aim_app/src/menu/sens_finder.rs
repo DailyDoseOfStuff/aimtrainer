@@ -89,6 +89,15 @@ pub fn draw_sens_finder_setup(
                         .suffix("s"),
                 );
                 ui.end_row();
+
+                ui.label(theme::label_md("Usable mousepad width (cm), 0 = skip"));
+                ui.add(
+                    egui::DragValue::new(&mut d.ui_state.finder_cfg.mousepad_cm)
+                        .range(0.0..=120.0)
+                        .speed(0.5)
+                        .suffix(" cm"),
+                );
+                ui.end_row();
             });
 
         ui.add_space(theme::SP_L);

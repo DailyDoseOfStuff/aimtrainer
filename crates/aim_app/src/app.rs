@@ -276,6 +276,7 @@ impl AimApp {
 
         let mut ui_state = UiState::new(scenario_cfg.kind, is_scripted);
         ui_state.weapon = cfg.weapon;
+        ui_state.finder_cfg.mousepad_cm = cfg.mousepad_cm;
         ui_state.drill = crate::menu::drills::DrillUi::load(
             cfg.user_prefs_path
                 .as_deref()
@@ -921,6 +922,7 @@ impl AimApp {
             ui_scale: self.ui_scale,
             hud_mode: self.hud_mode,
             weapon: self.ui_state.weapon,
+            mousepad_cm: self.ui_state.finder_cfg.mousepad_cm,
         };
         match save_user_prefs(path, &prefs) {
             Ok(()) => {

@@ -88,12 +88,16 @@ impl SensFinderPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SensFinderConfig {
     pub round_duration_secs: f64,
+    /// Usable mousepad width in cm; 0.0 means unknown.
+    #[serde(default)]
+    pub mousepad_cm: f64,
 }
 
 impl Default for SensFinderConfig {
     fn default() -> Self {
         Self {
             round_duration_secs: 12.0,
+            mousepad_cm: 0.0,
         }
     }
 }
@@ -487,7 +491,17 @@ impl SensFinderSession {
             sigma_g_grid[k] = sig_g;
 
             let d_kf = (u - u_kf) / sigma_kf;
-            let lp = -0.5 * d_kf * d_kf + (0.75 * mu_u - 1.85 * mu_g * mu_g) / temp;
+            let mut lp = -0.5 * d_kf * d_kf + (0.75 * mu_u - 1.85 * mu_g * mu_g) / temp;
+            if self.config.mousepad_cm > 0.0 {
+                let k = if self.base_sens_cfg.game == GameId::Overwatch {
+                    0.8
+                } else {
+                    1.0
+                };
+                let cm180 = u.exp() / 2.0;
+                let room = self.config.mousepad_cm * k;
+                lp -= 8.0 * (cm180 / room - 1.0).max(0.0).powi(2);
+            }
             log_p[k] = lp;
             if lp > max_log_p {
                 max_log_p = lp;
@@ -1275,6 +1289,7 @@ mod tests {
         let too_short = SensFinderSession::new(
             SensFinderConfig {
                 round_duration_secs: 2.0,
+                ..SensFinderConfig::default()
             },
             base,
         );
@@ -1283,6 +1298,7 @@ mod tests {
         let too_long = SensFinderSession::new(
             SensFinderConfig {
                 round_duration_secs: 90.0,
+                ..SensFinderConfig::default()
             },
             base,
         );
@@ -2029,6 +2045,33 @@ mod tests {
         assert!(
             (hard / plain - 1.0).abs() < 0.001,
             "{plain:.3} vs {hard:.3}"
+        );
+    }
+
+    #[test]
+    fn small_pad_raises_sensitivity() {
+        // Valorant 0.272 at 800 DPI is ~60 cm/360; the rounds peak at that sens.
+        let base =
+            SensitivityConfig::try_new(GameId::Valorant, 0.272, 800.0, 103.0, false).unwrap();
+        let rec_cm = |pad: f64| {
+            let cfg = SensFinderConfig {
+                mousepad_cm: pad,
+                ..SensFinderConfig::default()
+            };
+            let mut f = SensFinderSession::new(cfg, base);
+            let kinds = [ScenarioKind::Microshot, ScenarioKind::WideWall];
+            for (i, m) in [0.85_f64, 1.0, 1.15, 0.9, 1.1, 1.0].into_iter().enumerate() {
+                let score = 85.0 - 60.0 * m.ln().powi(2);
+                let bias = (m.ln() * 1.5).clamp(-1.0, 1.0);
+                f.trials.push(fixed_trial(kinds[i % 2], m, score, bias));
+            }
+            f.recommend().recommended_cm_per_360
+        };
+        let (raw, small) = (rec_cm(0.0), rec_cm(20.0));
+        assert!((raw - 60.0).abs() < 6.0, "raw result {raw:.1} cm/360");
+        assert!(
+            small <= raw * 0.95,
+            "20 cm pad: {small:.1} vs {raw:.1} cm/360"
         );
     }
 }
