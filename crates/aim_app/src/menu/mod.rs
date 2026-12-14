@@ -343,13 +343,9 @@ impl UiState {
     }
 
     pub fn best_for_scenario(&self, kind: ScenarioKind) -> Option<(f64, i64)> {
-        let mut best_acc: Option<f64> = None;
-        let mut best_score: Option<i64> = None;
-        for entry in self.recent_sessions.iter().filter(|e| e.kind == kind) {
-            best_acc = Some(best_acc.map_or(entry.accuracy_pct, |b| b.max(entry.accuracy_pct)));
-            best_score = Some(best_score.map_or(entry.score, |b| b.max(entry.score)));
-        }
-        best_acc.zip(best_score)
+        self.scenario_history
+            .record_of(kind)
+            .map(|r| (r.best_accuracy, r.best_score))
     }
 
     pub fn playlist_totals(&self) -> (i64, u64, u64, f64) {

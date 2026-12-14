@@ -2744,6 +2744,33 @@ mod tests {
     }
 
     #[test]
+    fn best_score_survives_restart() {
+        use aim_core::scenario::ScenarioKind;
+        let dir = std::env::temp_dir().join(format!("aim_app_pb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = ScenarioHistory::default();
+        h.record(
+            ScenarioKind::Microshot,
+            Run {
+                score: 900,
+                accuracy_pct: 88.0,
+                time_per_kill_ms: 400.0,
+            },
+        );
+        h.save(&ScenarioHistory::path(&dir)).unwrap();
+        let app = AimApp::new(AppConfig {
+            user_prefs_path: Some(dir.join("user_config.json")),
+            ..AppConfig::default()
+        });
+        assert_eq!(
+            app.ui_state.best_for_scenario(ScenarioKind::Microshot),
+            Some((88.0, 900))
+        );
+        assert_eq!(app.ui_state.best_for_scenario(ScenarioKind::Gridshot), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn drill_playlist_runs_in_order_and_general_drills_use_the_selected_profile() {
         use aim_core::drills::DrillTag;
         use aim_core::profile::Game;
