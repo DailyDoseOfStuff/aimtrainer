@@ -2,7 +2,7 @@
 //! rotation, flick/tracking kinematics, and a Bayesian log-multiplier grid posterior.
 
 use crate::scenario::{ScenarioKind, ScorecardMetrics, SessionStats};
-use crate::sensitivity::SensitivityConfig;
+use crate::sensitivity::{GameId, SensitivityConfig};
 use crate::telemetry::KinematicInsights;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,42 @@ pub const FINDER_MODE_CYCLE: [ScenarioKind; 4] = [
     ScenarioKind::Spheretrack,
     ScenarioKind::Switchtrack,
 ];
+
+const VALORANT_MODE_CYCLE: [ScenarioKind; 20] = {
+    use ScenarioKind::{
+        Controlstrafes as C, FarMicroWall as F, Microshot as M, OneWallOneTarget as O,
+        Turn180Flick as T, WideWall as W,
+    };
+    [M, W, C, F, O, T, M, C, F, W, M, C, F, O, M, W, C, F, M, T]
+};
+
+const OVERWATCH_MODE_CYCLE: [ScenarioKind; 20] = {
+    use ScenarioKind::{
+        CloseSpinTracking as K, DashBlinkTarget as D, Microshot as m, Turn180Flick as T,
+        VerticalArcFlyer as V, WideSwingFlick as s,
+    };
+    [s, V, T, m, D, K, s, T, V, s, D, m, T, s, V, D, K, s, m, T]
+};
+
+/// Round list the finder plays for `game`.
+pub fn mode_cycle(game: GameId) -> &'static [ScenarioKind] {
+    match game {
+        GameId::Valorant => &VALORANT_MODE_CYCLE,
+        GameId::Overwatch => &OVERWATCH_MODE_CYCLE,
+        _ => &FINDER_MODE_CYCLE,
+    }
+}
+
+/// Each different map in `game`'s round list once, in first-seen order.
+pub fn distinct_modes(game: GameId) -> Vec<ScenarioKind> {
+    let mut out = Vec::new();
+    for &kind in mode_cycle(game) {
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
+}
 
 pub const PHASE1_CONFIDENCE_THRESHOLD: f64 = 90.0;
 pub const PHASE2_CONFIDENCE_TARGET_MIN: f64 = 96.0;
@@ -129,7 +165,7 @@ impl SensFinderSession {
             12.0
         };
         let initial_mult = clamp_multiplier(&base_sens_cfg, 1.0);
-        let first_kind = FINDER_MODE_CYCLE[0];
+        let first_kind = mode_cycle(base_sens_cfg.game)[0];
         Self {
             config,
             base_sens_cfg,
@@ -180,7 +216,17 @@ impl SensFinderSession {
     }
 
     pub fn current_scenario_kind(&self) -> ScenarioKind {
-        FINDER_MODE_CYCLE[self.current_round % FINDER_MODE_CYCLE.len()]
+        let cycle = self.mode_cycle();
+        cycle[self.current_round % cycle.len()]
+    }
+
+    pub fn mode_cycle(&self) -> &'static [ScenarioKind] {
+        mode_cycle(self.base_sens_cfg.game)
+    }
+
+    /// Number of different maps in this session's round list.
+    pub fn mode_count(&self) -> usize {
+        distinct_modes(self.base_sens_cfg.game).len()
     }
 
     pub fn current_sens_config(&self) -> SensitivityConfig {
@@ -211,15 +257,10 @@ impl SensFinderSession {
     }
 
     pub fn distinct_modes_tested(&self) -> usize {
-        let mut seen = [false; FINDER_MODE_CYCLE.len()];
-        for t in &self.trials {
-            for (idx, &kind) in FINDER_MODE_CYCLE.iter().enumerate() {
-                if t.scenario_kind == kind {
-                    seen[idx] = true;
-                }
-            }
-        }
-        seen.into_iter().filter(|&b| b).count()
+        distinct_modes(self.base_sens_cfg.game)
+            .into_iter()
+            .filter(|&kind| self.trials.iter().any(|t| t.scenario_kind == kind))
+            .count()
     }
 
     pub fn confidence_pct(&self) -> f64 {
@@ -279,7 +320,7 @@ impl SensFinderSession {
         match self.phase {
             SensFinderPhase::Phase1Discovery => {
                 if self.trials.len() >= PHASE1_MIN_ROUNDS
-                    && posterior.distinct_modes >= FINDER_MODE_CYCLE.len()
+                    && posterior.distinct_modes >= self.mode_count()
                     && ((posterior.consistent
                         && posterior.confidence_pct >= PHASE1_CONFIDENCE_THRESHOLD)
                         || self.trials.len() >= PHASE1_SAFETY_MAX_ROUNDS)
@@ -328,8 +369,7 @@ impl SensFinderSession {
         }
 
         if (hi - lo).abs() <= 1e-12 {
-            let diversity =
-                (distinct_modes as f64 / FINDER_MODE_CYCLE.len() as f64).clamp(0.25, 1.0);
+            let diversity = (distinct_modes as f64 / self.mode_count() as f64).clamp(0.25, 1.0);
             let sample_evidence = 1.0 - (-0.48 * self.trials.len() as f64).exp();
             let confidence_pct = (100.0 * diversity * (0.68 + 0.32 * sample_evidence))
                 .clamp(15.0, PHASE2_CONFIDENCE_TARGET_MAX);
@@ -343,7 +383,7 @@ impl SensFinderSession {
         }
 
         let eval = self.eval_h4_model(lo, hi);
-        let diversity = (distinct_modes as f64 / FINDER_MODE_CYCLE.len() as f64).clamp(0.25, 1.0);
+        let diversity = (distinct_modes as f64 / self.mode_count() as f64).clamp(0.25, 1.0);
         let concentration = (1.0 - (eval.sigma_post / 0.36).powi(2)).clamp(0.0, 1.0);
         let sample_evidence = 1.0 - (-0.48 * self.trials.len() as f64).exp();
         let raw_conf = 0.68 * concentration + 0.32 * sample_evidence;
@@ -1205,7 +1245,7 @@ mod tests {
 
     #[test]
     fn config_clamps_round_duration_and_cycles_all_four_modes() {
-        let base = SensitivityConfig::default();
+        let base = SensitivityConfig::try_new(GameId::Cs2, 1.27, 800.0, 103.0, false).unwrap();
         let too_short = SensFinderSession::new(
             SensFinderConfig {
                 round_duration_secs: 2.0,
@@ -1240,9 +1280,59 @@ mod tests {
         );
     }
 
+    fn cycle_counts(game: GameId) -> std::collections::HashMap<ScenarioKind, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for &k in mode_cycle(game) {
+            *counts.entry(k).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn valorant_cycle_counts() {
+        use ScenarioKind::*;
+        let c = cycle_counts(GameId::Valorant);
+        assert_eq!(mode_cycle(GameId::Valorant).len(), 20);
+        assert_eq!(c[&Microshot] + c[&FarMicroWall], 9);
+        assert_eq!(c[&WideWall] + c[&OneWallOneTarget], 5);
+        assert_eq!(c[&Controlstrafes], 4);
+        assert_eq!(c[&Turn180Flick], 2);
+        assert_eq!(distinct_modes(GameId::Valorant).len(), 6);
+    }
+
+    #[test]
+    fn overwatch_cycle_counts() {
+        use ScenarioKind::*;
+        let c = cycle_counts(GameId::Overwatch);
+        assert_eq!(mode_cycle(GameId::Overwatch).len(), 20);
+        assert_eq!(c[&Microshot], 3);
+        assert_eq!(c[&WideSwingFlick], 5);
+        assert_eq!(c[&VerticalArcFlyer] + c[&DashBlinkTarget], 6);
+        assert_eq!(c[&Turn180Flick], 4);
+        assert_eq!(c[&CloseSpinTracking], 2);
+        assert_eq!(distinct_modes(GameId::Overwatch).len(), 6);
+    }
+
+    #[test]
+    fn other_games_keep_four_modes() {
+        for game in [
+            GameId::Cs2,
+            GameId::ApexLegends,
+            GameId::Raw,
+            GameId::AimLab,
+        ] {
+            assert_eq!(mode_cycle(game), &FINDER_MODE_CYCLE[..]);
+            assert_eq!(distinct_modes(game).len(), 4);
+        }
+        let base = SensitivityConfig::try_new(GameId::Valorant, 0.40, 800.0, 103.0, false).unwrap();
+        let finder = SensFinderSession::new(SensFinderConfig::default(), base);
+        assert_eq!(finder.mode_count(), 6);
+        assert_eq!(finder.current_scenario_kind(), ScenarioKind::Microshot);
+    }
+
     #[test]
     fn phase1_never_stops_before_all_4_modes_and_gates_at_90_pct_then_prompts() {
-        let base = SensitivityConfig::try_new(GameId::Valorant, 0.40, 800.0, 103.0, false).unwrap();
+        let base = SensitivityConfig::try_new(GameId::Cs2, 1.27, 800.0, 103.0, false).unwrap();
         let mut finder = SensFinderSession::new(SensFinderConfig::default(), base);
 
         // First 3 rounds cannot stop Phase 1 even with perfect scores (diversity <= 0.75 -> conf <= 75%)

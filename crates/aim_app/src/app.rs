@@ -24,7 +24,7 @@ use aim_core::scenario::{
     BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScenarioPlayerInput,
     ScorecardMetrics, SessionStats, ShotOutcome,
 };
-use aim_core::sens_finder::{FINDER_MODE_CYCLE, SensFinderSession};
+use aim_core::sens_finder::{SensFinderSession, mode_cycle};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
 use aim_core::weapon::{Kick, RecoilState, WeaponKind, apply_view_kick};
@@ -1410,7 +1410,7 @@ impl AimApp {
                     .finder_session
                     .as_ref()
                     .and_then(|f| f.trials.last().map(|t| t.scenario_kind))
-                    .unwrap_or(FINDER_MODE_CYCLE[0]);
+                    .unwrap_or(mode_cycle(self.sens_cfg.game)[0]);
                 self.ui_state.finder_session = None;
                 if let Some(dur) = self.ui_state.saved_normal_duration_secs.take() {
                     self.scenario_cfg.duration_secs = dur;
@@ -3005,9 +3005,10 @@ mod tests {
         assert!(!app.sens_cfg.randomizer.enabled);
         assert!(!app.randomizer.config().enabled);
         assert!((app.randomizer.current_multiplier() - 1.0).abs() < 1e-12);
+        // Overwatch round list starts on WideSwingFlick
         assert_eq!(
             app.scenario_cfg.kind,
-            aim_core::scenario::ScenarioKind::OneWallOneTarget
+            aim_core::scenario::ScenarioKind::WideSwingFlick
         );
         assert!((app.scenario_cfg.duration_secs - 10.0).abs() < 1e-9);
 
@@ -3016,7 +3017,7 @@ mod tests {
         assert!(app.ui_state.finder_session.is_some());
         assert!((app.scenario_cfg.duration_secs - 10.0).abs() < 1e-9);
 
-        // Round 1 -> RoundReview -> NextSensFinderTrial (cycles to Microshot)
+        // Round 1 -> RoundReview -> NextSensFinderTrial (cycles to VerticalArcFlyer)
         app.ui_state.phase = AppPhase::Playing;
         simulate_engine_round(&mut app);
         app.on_interactive_round_finished();
@@ -3027,7 +3028,7 @@ mod tests {
         assert!(matches!(app.ui_state.phase, AppPhase::Countdown { .. }));
         assert_eq!(
             app.scenario_cfg.kind,
-            aim_core::scenario::ScenarioKind::Microshot
+            aim_core::scenario::ScenarioKind::VerticalArcFlyer
         );
 
         // Cancel via BackToMainMenu without applying -> restores baseline sens, randomizer, duration, and mode

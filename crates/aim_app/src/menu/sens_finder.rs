@@ -3,7 +3,7 @@ use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
 use aim_core::sens_finder::{
-    FINDER_MODE_CYCLE, PHASE1_CONFIDENCE_THRESHOLD, PHASE2_CONFIDENCE_TARGET_MIN, SensFinderSession,
+    PHASE1_CONFIDENCE_THRESHOLD, PHASE2_CONFIDENCE_TARGET_MIN, SensFinderSession, distinct_modes,
 };
 
 pub fn draw_sens_finder_setup(
@@ -35,7 +35,7 @@ pub fn draw_sens_finder_setup(
         ui.add_space(theme::SP_M);
 
         ui.horizontal_wrapped(|ui| {
-            for kind in FINDER_MODE_CYCLE {
+            for kind in distinct_modes(d.sens_cfg.game) {
                 egui::Frame::new()
                     .fill(theme::SURFACE_CONTAINER_LOW)
                     .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
