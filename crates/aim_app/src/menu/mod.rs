@@ -638,7 +638,7 @@ fn draw_top_command_bar(
                                     _ => false,
                                 };
                                 let btn = egui::Button::new(
-                                    egui::RichText::new(label).size(13.0).strong().color(
+                                    egui::RichText::new(label).size(14.0).strong().color(
                                         if active {
                                             theme::ON_PRIMARY
                                         } else {

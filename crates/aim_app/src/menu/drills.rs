@@ -210,7 +210,7 @@ fn chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
         egui::Button::selectable(
             active,
             egui::RichText::new(label)
-                .size(13.0)
+                .size(14.0)
                 .strong()
                 .color(if active {
                     theme::ON_PRIMARY

@@ -94,7 +94,7 @@ fn section_nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Res
         egui::Button::selectable(
             active,
             egui::RichText::new(label)
-                .size(13.5)
+                .size(14.0)
                 .strong()
                 .color(if active {
                     theme::ON_PRIMARY

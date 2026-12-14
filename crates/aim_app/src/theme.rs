@@ -31,7 +31,7 @@ pub const SP_XL: f32 = 24.0;
 pub fn display_lg(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .family(FontFamily::Proportional)
-        .size(36.0)
+        .size(28.0)
         .strong()
         .color(ON_SURFACE)
 }
@@ -47,7 +47,7 @@ pub fn headline_lg(text: impl Into<String>) -> RichText {
 pub fn headline_md(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .family(FontFamily::Proportional)
-        .size(22.0)
+        .size(18.0)
         .strong()
         .color(ON_SURFACE)
 }
@@ -63,21 +63,21 @@ pub fn headline_sm(text: impl Into<String>) -> RichText {
 pub fn body_md(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .family(FontFamily::Proportional)
-        .size(14.5)
+        .size(14.0)
         .color(ON_SURFACE)
 }
 
 pub fn body_sm(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .family(FontFamily::Proportional)
-        .size(13.0)
+        .size(14.0)
         .color(ON_SURFACE_VARIANT)
 }
 
 pub fn label_md(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .family(FontFamily::Proportional)
-        .size(13.0)
+        .size(14.0)
         .strong()
         .color(ON_SURFACE)
 }
@@ -108,7 +108,7 @@ pub fn mono_md(text: impl Into<String>) -> RichText {
 pub fn mono_sm(text: impl Into<String>) -> RichText {
     RichText::new(text)
         .family(FontFamily::Monospace)
-        .size(13.0)
+        .size(14.0)
         .color(ON_SURFACE)
 }
 
@@ -192,7 +192,7 @@ pub fn apply_calibre_visuals(ctx: &egui::Context) {
         );
         style.text_styles.insert(
             egui::TextStyle::Button,
-            egui::FontId::new(13.5, FontFamily::Proportional),
+            egui::FontId::new(14.0, FontFamily::Proportional),
         );
         style.text_styles.insert(
             egui::TextStyle::Heading,
@@ -220,7 +220,7 @@ pub fn primary_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         egui::Button::new(
             RichText::new(label)
                 .family(FontFamily::Proportional)
-                .size(13.5)
+                .size(14.0)
                 .strong()
                 .color(ON_PRIMARY),
         )
@@ -236,7 +236,7 @@ pub fn secondary_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         egui::Button::new(
             RichText::new(label)
                 .family(FontFamily::Proportional)
-                .size(13.5)
+                .size(14.0)
                 .strong()
                 .color(ON_SURFACE),
         )

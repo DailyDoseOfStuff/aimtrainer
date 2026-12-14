@@ -31,7 +31,7 @@ pub fn draw_active_hud(
     let bar_w = (screen.width() * 0.34).clamp(200.0, 390.0);
     let scoreboard_max_w = (screen.width() - theme::SP_XL).max(220.0);
     let stat_font = if bp == Breakpoint::Compact {
-        14.5
+        14.0
     } else {
         17.0
     };
