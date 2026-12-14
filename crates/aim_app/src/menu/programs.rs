@@ -226,7 +226,7 @@ fn draw_card(
     if let PlayCard::Map(kind) = card
         && resp.clicked()
     {
-        d.ui_state.inspected_scenario = kind;
+        d.ui_state.inspected_scenario = Some(kind);
     }
 }
 
@@ -300,7 +300,8 @@ pub fn draw_programs_page(
     } else {
         ((total_w - gap) * 0.34).clamp(300.0, 420.0)
     };
-    let left_w = if stacked {
+    let details = d.ui_state.inspected_scenario.is_some();
+    let left_w = if stacked || !details {
         total_w
     } else {
         (total_w - gap - right_w).max(260.0)
@@ -334,7 +335,9 @@ pub fn draw_programs_page(
     let draw_detail_and_queue = |ui: &mut egui::Ui,
                                  d: &mut UiDrawContext<'_>,
                                  res: &mut UiFrameResult| {
-        let kind = d.ui_state.inspected_scenario;
+        let Some(kind) = d.ui_state.inspected_scenario else {
+            return;
+        };
         let depth = kind.arena_depth();
         let rules = kind.rules();
         let active_tier = d.ui_state.size_tier_for(kind);
@@ -357,6 +360,9 @@ pub fn draw_programs_page(
 
         calibre_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Close").clicked() {
+                    d.ui_state.inspected_scenario = None;
+                }
                 category_badge(ui, kind.category());
                 info_pill(ui, &format!("Dist {:.1}m", depth.nominal_distance_m));
                 info_pill(ui, &format!("Size {effective_deg:.2}°"));
@@ -454,7 +460,7 @@ pub fn draw_programs_page(
             }
             ui.add_space(theme::SP_M);
             ui.horizontal_wrapped(|ui| {
-                if primary_pill_button(ui, "Play Now").clicked() {
+                if primary_pill_button(ui, "Play").clicked() {
                     play(d, res, PlayCard::Map(kind));
                 }
                 let in_queue = d.ui_state.selected_modes.contains(&kind);
@@ -608,9 +614,11 @@ pub fn draw_programs_page(
     };
 
     if stacked {
+        if details {
+            draw_detail_and_queue(ui, d, res);
+            ui.add_space(theme::SP_L);
+        }
         draw_grid(ui, d, res);
-        ui.add_space(theme::SP_L);
-        draw_detail_and_queue(ui, d, res);
     } else {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -623,6 +631,9 @@ pub fn draw_programs_page(
                         .show(ui, |ui| draw_grid(ui, d, res));
                 },
             );
+            if !details {
+                return;
+            }
             ui.add_space(gap);
             ui.allocate_ui_with_layout(
                 egui::vec2(right_w, panel_h),

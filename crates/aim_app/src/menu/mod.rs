@@ -185,7 +185,8 @@ pub struct UiState {
     pub nav_tab: NavTab,
     pub program_filter: ProgramFilter,
     pub program_search: String,
-    pub inspected_scenario: ScenarioKind,
+    /// Map whose details panel is open on the Play page.
+    pub inspected_scenario: Option<ScenarioKind>,
     pub scenario_size_tiers: std::collections::HashMap<ScenarioKind, TargetSizeTier>,
     pub countdown_secs: f64,
     pub selected_modes: Vec<ScenarioKind>,
@@ -223,7 +224,7 @@ impl UiState {
             nav_tab: NavTab::Drills,
             program_filter: ProgramFilter::All,
             program_search: String::new(),
-            inspected_scenario: default_kind,
+            inspected_scenario: None,
             scenario_size_tiers: std::collections::HashMap::new(),
             countdown_secs: if is_scripted { 0.0 } else { 3.0 },
             selected_modes: vec![default_kind],
@@ -1181,6 +1182,11 @@ mod tests {
                 }
             }
             ui_state.program_filter = ProgramFilter::All;
+            ui_state.inspected_scenario = Some(ScenarioKind::Microshot);
+            run_frame(&mut ui_state);
+            ui_state.inspected_scenario = Some(ScenarioKind::Strafetrack);
+            run_frame(&mut ui_state);
+            ui_state.inspected_scenario = None;
             ui_state.nav_tab = NavTab::Drills;
             let tags = aim_core::drills::DrillTag::ALL.map(Some);
             for t in [None].into_iter().chain(tags) {
