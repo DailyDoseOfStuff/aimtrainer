@@ -291,7 +291,7 @@ impl SensFinderSession {
         let actual_mult = clamp_multiplier(&self.base_sens_cfg, self.current_multiplier);
         let trial_cfg = self.sens_config_for_multiplier(actual_mult);
         let (fitness_score, bias, overshoot_ratio, undershoot_ratio, weight) =
-            evaluate_trial_with_insights(stats, scorecard, insights, scenario_kind.is_tracking());
+            evaluate_trial_with_insights(stats, scorecard, insights, scenario_kind);
 
         let trial = SensTrialResult {
             round_index: self.current_round + 1,
@@ -992,10 +992,10 @@ fn evaluate_trial_with_insights(
     stats: &SessionStats,
     scorecard: &ScorecardMetrics,
     insights: Option<&KinematicInsights>,
-    is_tracking: bool,
+    kind: ScenarioKind,
 ) -> (f64, f64, f64, f64, f64) {
     let (fitness, base_bias, overshoot_ratio, undershoot_ratio, weight) =
-        evaluate_trial(stats, scorecard, is_tracking);
+        evaluate_trial(stats, scorecard, kind);
 
     let Some(ki) = insights else {
         return (
@@ -1057,9 +1057,9 @@ fn evaluate_trial_with_insights(
 fn evaluate_trial(
     stats: &SessionStats,
     scorecard: &ScorecardMetrics,
-    is_tracking: bool,
+    kind: ScenarioKind,
 ) -> (f64, f64, f64, f64, f64) {
-    if is_tracking {
+    if kind.is_tracking() {
         if stats.shots == 0 {
             return (0.0, 0.0, 0.0, 0.0, 0.05);
         }
@@ -1094,9 +1094,22 @@ fn evaluate_trial(
     let undershoot_ratio = scorecard.flick_error.undershoots as f64 / sample_total;
 
     let acc_pts = acc * 0.42;
-    let speed_pts = 30.0 * (1.0 - (-kps / 2.2).exp());
-    let precision_pts = 28.0 * (-mean_abs_err / 3.5).exp();
-    let fitness = (acc_pts + speed_pts + precision_pts).clamp(0.0, 100.0);
+    let fitness = if matches!(
+        kind,
+        ScenarioKind::Turn180Flick | ScenarioKind::WideSwingFlick
+    ) {
+        // Turn rounds: reward a fast, clean turn instead of kills per second.
+        let tpk_ms = sanitize(stats.time_per_kill_ms);
+        if tpk_ms <= 0.0 {
+            0.0
+        } else {
+            (acc_pts + 58.0 * (-(tpk_ms / 1000.0) / 2.0).exp()).clamp(0.0, 100.0)
+        }
+    } else {
+        let speed_pts = 30.0 * (1.0 - (-kps / 2.2).exp());
+        let precision_pts = 28.0 * (-mean_abs_err / 3.5).exp();
+        (acc_pts + speed_pts + precision_pts).clamp(0.0, 100.0)
+    };
 
     let miss_bias = overshoot_ratio - undershoot_ratio;
     let angle_bias = (mean_err / 2.5).clamp(-1.0, 1.0);
@@ -1513,12 +1526,14 @@ mod tests {
     #[test]
     fn tracking_scoring_rewards_high_otr_and_smoothness() {
         let (s_good, sc_good) = make_track_result(0.85, 0.90);
-        let (fitness_good, bias_good, _, _, _) = evaluate_trial(&s_good, &sc_good, true);
+        let (fitness_good, bias_good, _, _, _) =
+            evaluate_trial(&s_good, &sc_good, ScenarioKind::Spheretrack);
         assert!(fitness_good > 80.0);
         assert!(bias_good.abs() < 0.2);
 
         let (s_jitter, sc_jitter) = make_track_result(0.55, 0.35);
-        let (fitness_jitter, bias_jitter, _, _, _) = evaluate_trial(&s_jitter, &sc_jitter, true);
+        let (fitness_jitter, bias_jitter, _, _, _) =
+            evaluate_trial(&s_jitter, &sc_jitter, ScenarioKind::Spheretrack);
         assert!(fitness_jitter < fitness_good);
         assert!(
             bias_jitter > 0.15,
@@ -1526,7 +1541,7 @@ mod tests {
         );
 
         let (s_lag, sc_lag) = make_track_result(0.30, 0.85);
-        let (_, bias_lag, _, _, _) = evaluate_trial(&s_lag, &sc_lag, true);
+        let (_, bias_lag, _, _, _) = evaluate_trial(&s_lag, &sc_lag, ScenarioKind::Spheretrack);
         assert!(
             bias_lag < -0.15,
             "lagging smooth tracking should have negative bias"
@@ -1815,6 +1830,23 @@ mod tests {
     }
 
     #[test]
+    fn turn_rounds_score_faster_kills_higher() {
+        for kind in [ScenarioKind::Turn180Flick, ScenarioKind::WideSwingFlick] {
+            let (mut fast, sc) = make_click_result(70.0, 1.0, 4, 4, 0.0, 1.0);
+            let mut slow = fast;
+            fast.time_per_kill_ms = 600.0;
+            slow.time_per_kill_ms = 1500.0;
+            let (f_fast, ..) = evaluate_trial(&fast, &sc, kind);
+            let (f_slow, ..) = evaluate_trial(&slow, &sc, kind);
+            assert!(f_fast > f_slow, "{kind:?}: {f_fast} <= {f_slow}");
+            let expected = 70.0 * 0.42 + 58.0 * (-0.3_f64).exp();
+            assert!((f_fast - expected).abs() < 1e-9);
+            fast.time_per_kill_ms = 0.0;
+            assert_eq!(evaluate_trial(&fast, &sc, kind).0, 0.0);
+        }
+    }
+
+    #[test]
     fn random_sign_player_stays_below_phase1_threshold() {
         let base = SensitivityConfig::try_new(GameId::Valorant, 0.40, 800.0, 103.0, false).unwrap();
         let mut finder = SensFinderSession::new(SensFinderConfig::default(), base);
@@ -1893,7 +1925,7 @@ mod tests {
     #[test]
     fn perfect_tracking_produces_zero_bias() {
         let (s, sc) = make_track_result(0.95, 1.0);
-        let (fitness, bias, _, _, _) = evaluate_trial(&s, &sc, true);
+        let (fitness, bias, _, _, _) = evaluate_trial(&s, &sc, ScenarioKind::Spheretrack);
         assert!(fitness > 90.0);
         assert!(
             bias.abs() < 0.02,
