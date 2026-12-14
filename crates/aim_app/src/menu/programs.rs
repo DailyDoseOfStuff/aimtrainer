@@ -354,11 +354,9 @@ pub fn draw_programs_page(
         let Some(kind) = d.ui_state.inspected_scenario else {
             return;
         };
-        let depth = kind.arena_depth();
         let rules = kind.rules();
         let active_tier = d.ui_state.size_tier_for(kind);
         let effective_deg = kind.effective_angular_diameter_deg(active_tier);
-        let effective_radius = kind.effective_radius(active_tier);
         let motion_label = match rules.motion {
             MotionProfile::Static => "Still",
             MotionProfile::Strafer { .. } => "Side to side",
@@ -380,7 +378,6 @@ pub fn draw_programs_page(
                     d.ui_state.inspected_scenario = None;
                 }
                 category_badge(ui, kind.category());
-                info_pill(ui, &format!("Dist {:.1}m", depth.nominal_distance_m));
                 info_pill(ui, &format!("Size {effective_deg:.2}°"));
                 info_pill(ui, motion_label);
                 info_pill(ui, &format!("{} HP", rules.max_hp));
@@ -396,12 +393,6 @@ pub fn draw_programs_page(
             ui.add(egui::Label::new(theme::body_md(format!("Purpose: {purpose}"))).wrap());
             ui.add(egui::Label::new(theme::body_md(format!("Goal: {goal}"))).wrap());
             ui.add_space(theme::SP_M);
-            draw_depth_schematic(
-                ui,
-                kind,
-                effective_radius,
-                (panel_h * 0.24).clamp(145.0, 240.0),
-            );
             if kind.supports_size_tier() {
                 ui.add_space(theme::SP_S);
                 ui.horizontal_wrapped(|ui| {
@@ -663,76 +654,6 @@ pub fn draw_programs_page(
             );
         });
     }
-}
-
-fn draw_depth_schematic(ui: &mut egui::Ui, kind: ScenarioKind, effective_radius: f64, height: f32) {
-    let depth = kind.arena_depth();
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
-    let p = ui.painter_at(rect);
-    p.rect_filled(rect, 10.0, theme::SURFACE_DIM);
-    p.rect_stroke(
-        rect,
-        10.0,
-        egui::Stroke::new(1.0, theme::OUTLINE_VARIANT),
-        egui::StrokeKind::Inside,
-    );
-
-    let inner = rect.shrink2(egui::vec2(20.0, 18.0));
-    let z_min = depth.arena_bounds_min[2].min(-36.0);
-    let z_max = depth.arena_bounds_max[2].max(6.0);
-    let x_half = depth.arena_bounds_max[0].abs().max(14.0);
-    let map_pt = |wx: f32, wz: f32| {
-        let tx = ((z_max - wz) / (z_max - z_min).max(1.0)).clamp(0.0, 1.0);
-        let ty = 0.5 + (wx / (2.0 * x_half)).clamp(-0.48, 0.48);
-        egui::pos2(
-            inner.left() + tx * inner.width(),
-            inner.top() + ty * inner.height(),
-        )
-    };
-
-    let a0 = map_pt(depth.arena_bounds_min[0], depth.arena_bounds_max[2]);
-    let a1 = map_pt(depth.arena_bounds_max[0], depth.arena_bounds_min[2]);
-    let arena_rect = egui::Rect::from_two_pos(a0, a1);
-    p.rect_stroke(
-        arena_rect,
-        4.0,
-        egui::Stroke::new(1.2, theme::OUTLINE_VARIANT),
-        egui::StrokeKind::Inside,
-    );
-
-    let d_far = depth.depth_range_m[0] as f32;
-    let d_near = depth.depth_range_m[1] as f32;
-    let band_l = map_pt(depth.arena_bounds_min[0] * 0.6, d_near).x;
-    let band_r = map_pt(depth.arena_bounds_max[0] * 0.6, d_far).x;
-    let band_rect = egui::Rect::from_min_max(
-        egui::pos2(band_l.min(band_r), arena_rect.top() + 8.0),
-        egui::pos2(
-            (band_l.max(band_r)).max(band_l.min(band_r) + 4.0),
-            arena_rect.bottom() - 8.0,
-        ),
-    );
-    p.rect_filled(band_rect, 3.0, theme::SURFACE_VARIANT);
-
-    let eye = map_pt(0.0, 0.0);
-    let nom = map_pt(0.0, -(depth.nominal_distance_m as f32));
-    p.line_segment([eye, nom], egui::Stroke::new(1.2, theme::SECONDARY));
-    p.circle_filled(eye, 5.0, theme::SECONDARY);
-    p.circle_filled(
-        nom,
-        (effective_radius as f32 * 16.0).clamp(3.0, 12.0),
-        theme::category_color(kind.category()),
-    );
-
-    p.text(
-        egui::pos2(rect.right() - theme::SP_M, rect.bottom() - theme::SP_S),
-        egui::Align2::RIGHT_BOTTOM,
-        format!("Nominal {:.1}m", depth.nominal_distance_m),
-        egui::FontId::monospace(12.0),
-        theme::PRIMARY,
-    );
 }
 
 #[cfg(test)]
