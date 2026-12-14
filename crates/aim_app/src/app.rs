@@ -26,7 +26,7 @@ use aim_core::scenario::{
     BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScenarioPlayerInput,
     ScorecardMetrics, SessionStats, ShotOutcome,
 };
-use aim_core::scenario_history::ScenarioHistory;
+use aim_core::scenario_history::{Run, ScenarioHistory};
 use aim_core::sens_finder::{SensFinderSession, mode_cycle};
 use aim_core::sensitivity::{GameId, SensitivityConfig, SensitivityRandomizer};
 use aim_core::telemetry::{LatencySummary, TELEMETRY_CAPACITY, TelemetryRing};
@@ -1210,6 +1210,20 @@ impl AimApp {
                 accuracy_pct: stats.accuracy_pct,
                 time_per_kill_ms: scorecard.time_per_kill_ms,
             });
+            self.ui_state.scenario_history.record(
+                self.scenario_cfg.kind,
+                Run {
+                    score: stats.score,
+                    accuracy_pct: stats.accuracy_pct,
+                    time_per_kill_ms: scorecard.time_per_kill_ms,
+                },
+            );
+            if let Some(dir) = &self.ui_state.drill.prefs_dir {
+                let path = ScenarioHistory::path(dir);
+                if let Err(e) = self.ui_state.scenario_history.save(&path) {
+                    log::warn!("failed to save {}: {e}", path.display());
+                }
+            }
             self.ui_state.playlist_results.push(ModeRunRecord {
                 kind: self.scenario_cfg.kind,
                 stats,
@@ -2709,6 +2723,24 @@ mod tests {
         app.on_interactive_round_finished();
         assert_eq!(app.ui_state.phase, AppPhase::PlaylistComplete);
         assert_eq!(app.ui_state.playlist_results.len(), 2);
+    }
+
+    #[test]
+    fn finished_round_is_saved_to_scenario_history() {
+        let dir = std::env::temp_dir().join(format!("aim_app_scen_hist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = AimApp::new(AppConfig::default());
+        app.ui_state.drill.prefs_dir = Some(dir.clone());
+        let kind = app.scenario_cfg.kind;
+        app.ui_state.phase = AppPhase::Playing;
+        simulate_engine_round(&mut app);
+        app.on_interactive_round_finished();
+        let (saved, warn) = ScenarioHistory::load(&ScenarioHistory::path(&dir));
+        assert!(warn.is_none());
+        let r = saved.record_of(kind).expect("round recorded");
+        assert_eq!(r.runs.len(), 1);
+        assert_eq!(r.best_score, app.engine.stats().score);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
