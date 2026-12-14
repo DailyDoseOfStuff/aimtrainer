@@ -49,9 +49,6 @@ impl Breakpoint {
 pub enum NavTab {
     #[default]
     Play,
-    Programs,
-    Crosshair,
-    Drills,
     Progress,
     SensFinder,
     Settings,
@@ -221,7 +218,7 @@ impl UiState {
                 AppPhase::MainMenu
             },
             pre_pause_phase: None,
-            nav_tab: NavTab::Drills,
+            nav_tab: NavTab::Play,
             program_filter: ProgramFilter::All,
             program_search: String::new(),
             inspected_scenario: None,
@@ -427,10 +424,7 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                     .show(ui, |ui| {
                         let avail = ui.available_size();
                         let is_split_page = matches!(d.ui_state.phase, AppPhase::MainMenu)
-                            && matches!(
-                                d.ui_state.nav_tab,
-                                NavTab::Play | NavTab::Programs | NavTab::Crosshair
-                            )
+                            && d.ui_state.nav_tab == NavTab::Play
                             && bp != Breakpoint::Compact;
                         if is_split_page {
                             let max_w = avail.x.min(1560.0);
@@ -438,17 +432,7 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(max_w, avail.y),
                                     egui::Layout::top_down(egui::Align::Min),
-                                    |ui| match d.ui_state.nav_tab {
-                                        NavTab::Play | NavTab::Programs => {
-                                            programs::draw_programs_page(
-                                                ui, d, &mut res, avail.y, bp,
-                                            )
-                                        }
-                                        NavTab::Crosshair => crosshair::draw_crosshair_page(
-                                            ui, d, &mut res, avail.y, bp,
-                                        ),
-                                        _ => {}
-                                    },
+                                    |ui| programs::draw_programs_page(ui, d, &mut res, avail.y, bp),
                                 );
                             });
                         } else {
@@ -463,19 +447,9 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| match d.ui_state.phase {
                                                 AppPhase::MainMenu => match d.ui_state.nav_tab {
-                                                    NavTab::Play | NavTab::Programs => {
-                                                        programs::draw_programs_page(
-                                                            ui, d, &mut res, avail.y, bp,
-                                                        )
-                                                    }
-                                                    NavTab::Crosshair => {
-                                                        crosshair::draw_crosshair_page(
-                                                            ui, d, &mut res, avail.y, bp,
-                                                        )
-                                                    }
-                                                    NavTab::Drills => {
-                                                        drills::draw_drills_page(ui, d, &mut res)
-                                                    }
+                                                    NavTab::Play => programs::draw_programs_page(
+                                                        ui, d, &mut res, avail.y, bp,
+                                                    ),
                                                     NavTab::Progress => {
                                                         progress::draw_progress_page(ui, d)
                                                     }
@@ -560,115 +534,94 @@ fn draw_top_command_bar(
                 )),
         )
         .show(ui, |ui| {
-            let draw_nav = |ui: &mut egui::Ui,
-                            d: &mut UiDrawContext<'_>,
-                            res: &mut UiFrameResult| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                let p = ui.painter_at(icon_rect);
-                p.rect_filled(icon_rect, 6.0, theme::PRIMARY);
-                let c = icon_rect.center();
-                p.circle_stroke(c, 7.5, egui::Stroke::new(1.8, theme::ON_PRIMARY));
-                p.circle_filled(c, 2.0, theme::ON_PRIMARY);
-                ui.add_space(theme::SP_XS);
-                ui.label(theme::headline_sm("CALIBRE"));
-                ui.add_space(theme::SP_S);
+            let draw_nav =
+                |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    let p = ui.painter_at(icon_rect);
+                    p.rect_filled(icon_rect, 6.0, theme::PRIMARY);
+                    let c = icon_rect.center();
+                    p.circle_stroke(c, 7.5, egui::Stroke::new(1.8, theme::ON_PRIMARY));
+                    p.circle_filled(c, 2.0, theme::ON_PRIMARY);
+                    ui.add_space(theme::SP_XS);
+                    ui.label(theme::headline_sm("CALIBRE"));
+                    ui.add_space(theme::SP_S);
 
-                let can_switch_tabs = matches!(
-                    d.ui_state.phase,
-                    AppPhase::MainMenu
-                        | AppPhase::SensFinderSetup
-                        | AppPhase::Settings { from_pause: false }
-                );
-                egui::Frame::new()
-                    .fill(theme::SURFACE_CONTAINER_LOW)
-                    .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(4, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let tabs = [
-                                (
-                                    NavTab::Drills,
-                                    "Drills",
-                                    "Valorant, Overwatch and General drills, playlists",
-                                ),
-                                (NavTab::Play, "Free play", "Quick start and recent sessions"),
-                                (
-                                    NavTab::Programs,
-                                    "Programs",
-                                    "Scenario library and playlists",
-                                ),
-                                (
-                                    NavTab::Crosshair,
-                                    "Crosshair",
-                                    "Crosshair editor with preview",
-                                ),
-                                (
-                                    NavTab::SensFinder,
-                                    "Sens Finder",
-                                    "Find your sensitivity for a game",
-                                ),
-                                (
-                                    NavTab::Progress,
-                                    "Progress",
-                                    "Recent runs and best score per map",
-                                ),
-                                (
-                                    NavTab::Settings,
-                                    "Settings",
-                                    "Sens, profiles, video, HUD, audio, controls",
-                                ),
-                            ];
-                            for (i, (tab, label, tip)) in tabs.into_iter().enumerate() {
-                                if i == 1 {
-                                    ui.add(
-                                        egui::Separator::default().vertical().spacing(theme::SP_S),
-                                    );
-                                }
-                                let on_tab = d.ui_state.nav_tab == tab;
-                                let active = match d.ui_state.phase {
-                                    AppPhase::MainMenu => on_tab,
-                                    AppPhase::Settings { .. } => tab == NavTab::Settings,
-                                    AppPhase::SensFinderSetup
-                                    | AppPhase::SensFinderRoundReview
-                                    | AppPhase::SensFinderPhase1Prompt
-                                    | AppPhase::SensFinderSummary => tab == NavTab::SensFinder,
-                                    _ => false,
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(label).size(14.0).strong().color(
-                                        if active {
-                                            theme::ON_PRIMARY
-                                        } else {
-                                            theme::ON_SURFACE_VARIANT
-                                        },
+                    let can_switch_tabs = matches!(
+                        d.ui_state.phase,
+                        AppPhase::MainMenu
+                            | AppPhase::SensFinderSetup
+                            | AppPhase::Settings { from_pause: false }
+                    );
+                    egui::Frame::new()
+                        .fill(theme::SURFACE_CONTAINER_LOW)
+                        .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(4, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let tabs = [
+                                    (NavTab::Play, "Play", "Pick a map or drill and play it"),
+                                    (
+                                        NavTab::SensFinder,
+                                        "Sens Finder",
+                                        "Find your sensitivity for a game",
                                     ),
-                                )
-                                .fill(if active {
-                                    theme::PRIMARY
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                })
-                                .stroke(egui::Stroke::NONE)
-                                .corner_radius(10.0);
-                                if ui
-                                    .add_enabled(can_switch_tabs, btn)
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    if tab == NavTab::SensFinder {
-                                        // The finder is a flow of phases, not a page; keep the tab we came from.
-                                        res.action = Some(UiAction::OpenSensFinderSetup);
+                                    (
+                                        NavTab::Progress,
+                                        "Progress",
+                                        "Recent runs and best score per map",
+                                    ),
+                                    (
+                                        NavTab::Settings,
+                                        "Settings",
+                                        "Sens, profiles, video, HUD, audio, controls",
+                                    ),
+                                ];
+                                for (tab, label, tip) in tabs {
+                                    let on_tab = d.ui_state.nav_tab == tab;
+                                    let active = match d.ui_state.phase {
+                                        AppPhase::MainMenu => on_tab,
+                                        AppPhase::Settings { .. } => tab == NavTab::Settings,
+                                        AppPhase::SensFinderSetup
+                                        | AppPhase::SensFinderRoundReview
+                                        | AppPhase::SensFinderPhase1Prompt
+                                        | AppPhase::SensFinderSummary => tab == NavTab::SensFinder,
+                                        _ => false,
+                                    };
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(label).size(14.0).strong().color(
+                                            if active {
+                                                theme::ON_PRIMARY
+                                            } else {
+                                                theme::ON_SURFACE_VARIANT
+                                            },
+                                        ),
+                                    )
+                                    .fill(if active {
+                                        theme::PRIMARY
                                     } else {
-                                        d.ui_state.nav_tab = tab;
-                                        d.ui_state.phase = AppPhase::MainMenu;
+                                        egui::Color32::TRANSPARENT
+                                    })
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(10.0);
+                                    if ui
+                                        .add_enabled(can_switch_tabs, btn)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        if tab == NavTab::SensFinder {
+                                            // The finder is a flow of phases, not a page; keep the tab we came from.
+                                            res.action = Some(UiAction::OpenSensFinderSetup);
+                                        } else {
+                                            d.ui_state.nav_tab = tab;
+                                            d.ui_state.phase = AppPhase::MainMenu;
+                                        }
                                     }
                                 }
-                            }
+                            });
                         });
-                    });
-            };
+                };
 
             let draw_right_controls =
                 |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
@@ -1145,9 +1098,6 @@ mod tests {
 
         for tab in [
             NavTab::Play,
-            NavTab::Programs,
-            NavTab::Crosshair,
-            NavTab::Drills,
             NavTab::Progress,
             NavTab::SensFinder,
             NavTab::Settings,
@@ -1156,12 +1106,7 @@ mod tests {
             ui_state.nav_tab = tab;
             run_frame(&mut ui_state);
         }
-        // Drills page with the Overwatch profile selected for General drills.
-        ui_state.drill.game = aim_core::profile::Game::Overwatch;
-        ui_state.nav_tab = NavTab::Drills;
-        run_frame(&mut ui_state);
-
-        // Redesigned menu: every settings section and drill category, narrow to wide.
+        // Redesigned menu: every settings section and the Play page, narrow to wide.
         for size in [
             egui::vec2(600.0, 640.0),
             egui::vec2(960.0, 720.0),
@@ -1187,24 +1132,7 @@ mod tests {
             ui_state.inspected_scenario = Some(ScenarioKind::Strafetrack);
             run_frame(&mut ui_state);
             ui_state.inspected_scenario = None;
-            ui_state.nav_tab = NavTab::Drills;
-            let tags = aim_core::drills::DrillTag::ALL.map(Some);
-            for t in [None].into_iter().chain(tags) {
-                ui_state.drill.tag = t;
-                ui_state.drill.category = None;
-                run_frame(&mut ui_state);
-                for c in drills::categories_for(t) {
-                    ui_state.drill.category = Some(c);
-                    run_frame(&mut ui_state);
-                }
-            }
         }
-        // A category with no drills under the chosen tag is cleared, not left as an empty page.
-        ui_state.drill.tag = Some(aim_core::drills::DrillTag::Valorant);
-        ui_state.drill.category = Some(aim_core::drills::DrillCategory::Tracking);
-        run_frame(&mut ui_state);
-        assert_eq!(ui_state.drill.category, None);
-        ui_state.drill.tag = None;
         screen.set(egui::vec2(1280.0, 720.0));
 
         // Drill HUD (countdown, playing, paused) and the drill results panel.
@@ -1383,8 +1311,6 @@ mod tests {
 
         for (phase, tab) in [
             (AppPhase::MainMenu, NavTab::Play),
-            (AppPhase::MainMenu, NavTab::Programs),
-            (AppPhase::MainMenu, NavTab::Crosshair),
             (AppPhase::MainMenu, NavTab::Progress),
             (AppPhase::MainMenu, NavTab::SensFinder),
             (AppPhase::MainMenu, NavTab::Settings),
