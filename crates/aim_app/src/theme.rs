@@ -3,7 +3,6 @@ use egui::{Color32, CornerRadius, FontFamily, RichText, Stroke};
 
 pub const PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xB9, 0x42);
 pub const ON_PRIMARY: Color32 = Color32::from_rgb(0x1A, 0x12, 0x00);
-pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(0xC8, 0x92, 0x2B);
 pub const SECONDARY: Color32 = Color32::from_rgb(0xA3, 0xA8, 0xB0);
 pub const TERTIARY: Color32 = Color32::from_rgb(0xA3, 0xA8, 0xB0);
 pub const SUCCESS: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
@@ -27,14 +26,6 @@ pub const SP_S: f32 = 8.0;
 pub const SP_M: f32 = 12.0;
 pub const SP_L: f32 = 16.0;
 pub const SP_XL: f32 = 24.0;
-
-pub fn display_lg(text: impl Into<String>) -> RichText {
-    RichText::new(text)
-        .family(FontFamily::Proportional)
-        .size(28.0)
-        .strong()
-        .color(ON_SURFACE)
-}
 
 pub fn headline_lg(text: impl Into<String>) -> RichText {
     RichText::new(text)
@@ -88,14 +79,6 @@ pub fn label_sm(text: impl Into<String>) -> RichText {
         .size(12.0)
         .strong()
         .color(ON_SURFACE_VARIANT)
-}
-
-pub fn mono_lg(text: impl Into<String>) -> RichText {
-    RichText::new(text)
-        .family(FontFamily::Monospace)
-        .size(24.0)
-        .strong()
-        .color(ON_SURFACE)
 }
 
 pub fn mono_md(text: impl Into<String>) -> RichText {

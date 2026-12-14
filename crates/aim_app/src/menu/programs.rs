@@ -1,10 +1,70 @@
-use super::{
-    Breakpoint, ProgramFilter, ProgramSort, UiAction, UiDrawContext, UiFrameResult, info_pill,
-};
+use super::{Breakpoint, ProgramFilter, UiAction, UiDrawContext, UiFrameResult, info_pill};
 use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
-use aim_core::scenario::{MotionProfile, ScenarioKind, TargetSizeTier};
+use aim_core::profile::Game;
+use aim_core::scenario::{CategoryGroup, MotionProfile, ScenarioKind, TargetSizeTier};
+
+/// The Play page's two tabs are the game split; General drills run with that game's profile.
+pub fn group_of(game: Game) -> CategoryGroup {
+    match game {
+        Game::Valorant => CategoryGroup::Precision,
+        Game::Overwatch => CategoryGroup::Movement,
+    }
+}
+
+fn draw_header(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
+    ui.horizontal_wrapped(|ui| {
+        for (game, label) in [
+            (Game::Valorant, "Precision (Valorant style)"),
+            (Game::Overwatch, "Movement (Overwatch style)"),
+        ] {
+            let active = d.ui_state.drill.game == game;
+            let btn = egui::Button::new(theme::headline_sm(label).color(if active {
+                theme::ON_PRIMARY
+            } else {
+                theme::ON_SURFACE_VARIANT
+            }))
+            .fill(if active {
+                theme::PRIMARY
+            } else {
+                theme::SURFACE_CONTAINER_LOW
+            })
+            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+            .corner_radius(10.0)
+            .min_size(egui::vec2(0.0, 44.0));
+            if ui.add(btn).clicked() {
+                d.ui_state.drill.game = game;
+            }
+        }
+    });
+    ui.add_space(theme::SP_S);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized(
+            [ui.available_width().min(320.0), 28.0],
+            egui::TextEdit::singleline(&mut d.ui_state.program_search).hint_text("Search maps..."),
+        );
+        for filter in ProgramFilter::ALL {
+            let active = d.ui_state.program_filter == filter;
+            let btn = egui::Button::new(theme::label_md(filter.label()).color(if active {
+                theme::ON_PRIMARY
+            } else {
+                theme::ON_SURFACE_VARIANT
+            }))
+            .fill(if active {
+                theme::PRIMARY
+            } else {
+                theme::SURFACE_CONTAINER_LOW
+            })
+            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+            .corner_radius(10.0);
+            if ui.add(btn).clicked() {
+                d.ui_state.program_filter = filter;
+            }
+        }
+    });
+    ui.add_space(theme::SP_M);
+}
 
 pub fn draw_programs_page(
     ui: &mut egui::Ui,
@@ -13,6 +73,8 @@ pub fn draw_programs_page(
     panel_h: f32,
     bp: Breakpoint,
 ) {
+    draw_header(ui, d);
+    let panel_h = (panel_h - ui.min_rect().height()).max(240.0);
     let total_w = ui.available_width().max(260.0);
     let gap = theme::SP_L;
     let stacked = bp == Breakpoint::Compact;
@@ -34,51 +96,11 @@ pub fn draw_programs_page(
             if !stacked {
                 ui.set_min_height((panel_h - theme::SP_XL * 1.5).max(240.0));
             }
-            ui.label(theme::headline_md("Programs & Maps"));
-            ui.add_space(theme::SP_XS);
-            ui.horizontal(|ui| {
-                let search_w = (ui.available_width() - 110.0).max(120.0);
-                ui.add_sized(
-                    [search_w, 28.0],
-                    egui::TextEdit::singleline(&mut d.ui_state.program_search)
-                        .hint_text("Search scenarios..."),
-                );
-                egui::ComboBox::from_id_salt("programs_sort_combo")
-                    .width(96.0)
-                    .selected_text(d.ui_state.program_sort.label())
-                    .show_ui(ui, |ui| {
-                        for sort in ProgramSort::ALL {
-                            ui.selectable_value(&mut d.ui_state.program_sort, sort, sort.label());
-                        }
-                    });
-            });
-            ui.add_space(theme::SP_XS);
-            ui.horizontal_wrapped(|ui| {
-                for filter in ProgramFilter::ALL {
-                    let active = d.ui_state.program_filter == filter;
-                    let btn = egui::Button::new(theme::label_md(filter.label()).color(if active {
-                        theme::ON_PRIMARY
-                    } else {
-                        theme::ON_SURFACE_VARIANT
-                    }))
-                    .fill(if active {
-                        theme::PRIMARY
-                    } else {
-                        theme::SURFACE_CONTAINER_LOW
-                    })
-                    .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(10.0);
-                    if ui.add(btn).clicked() {
-                        d.ui_state.program_filter = filter;
-                    }
-                }
-            });
-            ui.add_space(theme::SP_S);
-
             let query = d.ui_state.program_search.trim().to_ascii_lowercase();
-            let mut filtered: Vec<ScenarioKind> = ScenarioKind::ALL
+            let filtered: Vec<ScenarioKind> = ScenarioKind::ALL
                 .iter()
                 .copied()
+                .filter(|k| k.category_group() == group_of(d.ui_state.drill.game))
                 .filter(|k| d.ui_state.program_filter.matches(k.category()))
                 .filter(|k| {
                     query.is_empty()
@@ -87,36 +109,6 @@ pub fn draw_programs_page(
                         || k.summary().to_ascii_lowercase().contains(&query)
                 })
                 .collect();
-            match d.ui_state.program_sort {
-                ProgramSort::Default => {}
-                ProgramSort::Name => {
-                    filtered.sort_by_key(|k| k.display_name());
-                }
-                ProgramSort::Pb => {
-                    filtered.sort_by(|a, b| {
-                        let pa = d
-                            .ui_state
-                            .best_for_scenario(*a)
-                            .map(|(acc, _)| acc)
-                            .unwrap_or(-1.0);
-                        let pb = d
-                            .ui_state
-                            .best_for_scenario(*b)
-                            .map(|(acc, _)| acc)
-                            .unwrap_or(-1.0);
-                        pb.total_cmp(&pa)
-                            .then_with(|| a.display_name().cmp(b.display_name()))
-                    });
-                }
-                ProgramSort::Category => {
-                    filtered.sort_by(|a, b| {
-                        let ca = format!("{:?}", a.category());
-                        let cb = format!("{:?}", b.category());
-                        ca.cmp(&cb)
-                            .then_with(|| a.display_name().cmp(b.display_name()))
-                    });
-                }
-            }
 
             let list_scroll = egui::ScrollArea::vertical()
                 .id_salt("programs_scenario_list")

@@ -26,13 +26,6 @@ use std::time::Instant;
 
 pub const MAX_RECENT_SESSIONS: usize = 20;
 
-pub const WARMUP_PACK: [ScenarioKind; 4] = [
-    ScenarioKind::Microshot,
-    ScenarioKind::Strafetrack,
-    ScenarioKind::Spidershot,
-    ScenarioKind::Switchtrack,
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Breakpoint {
     Compact,
@@ -79,7 +72,7 @@ impl ProgramFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Flick => "Flick",
+            Self::Flick => "Click",
             Self::Track => "Track",
             Self::Switch => "Switch",
         }
@@ -91,28 +84,6 @@ impl ProgramFilter {
             Self::Flick => cat == ScenarioCategory::Flick,
             Self::Track => cat == ScenarioCategory::Track,
             Self::Switch => cat == ScenarioCategory::Switch,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProgramSort {
-    #[default]
-    Default,
-    Name,
-    Pb,
-    Category,
-}
-
-impl ProgramSort {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Name, Self::Pb, Self::Category];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Default => "Default",
-            Self::Name => "Name",
-            Self::Pb => "Best PB",
-            Self::Category => "Category",
         }
     }
 }
@@ -213,7 +184,6 @@ pub struct UiState {
     pub pre_pause_phase: Option<AppPhase>,
     pub nav_tab: NavTab,
     pub program_filter: ProgramFilter,
-    pub program_sort: ProgramSort,
     pub program_search: String,
     pub inspected_scenario: ScenarioKind,
     pub scenario_size_tiers: std::collections::HashMap<ScenarioKind, TargetSizeTier>,
@@ -252,7 +222,6 @@ impl UiState {
             pre_pause_phase: None,
             nav_tab: NavTab::Drills,
             program_filter: ProgramFilter::All,
-            program_sort: ProgramSort::Default,
             program_search: String::new(),
             inspected_scenario: default_kind,
             scenario_size_tiers: std::collections::HashMap::new(),
@@ -457,7 +426,10 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                     .show(ui, |ui| {
                         let avail = ui.available_size();
                         let is_split_page = matches!(d.ui_state.phase, AppPhase::MainMenu)
-                            && matches!(d.ui_state.nav_tab, NavTab::Programs | NavTab::Crosshair)
+                            && matches!(
+                                d.ui_state.nav_tab,
+                                NavTab::Play | NavTab::Programs | NavTab::Crosshair
+                            )
                             && bp != Breakpoint::Compact;
                         if is_split_page {
                             let max_w = avail.x.min(1560.0);
@@ -466,9 +438,11 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                     egui::vec2(max_w, avail.y),
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| match d.ui_state.nav_tab {
-                                        NavTab::Programs => programs::draw_programs_page(
-                                            ui, d, &mut res, avail.y, bp,
-                                        ),
+                                        NavTab::Play | NavTab::Programs => {
+                                            programs::draw_programs_page(
+                                                ui, d, &mut res, avail.y, bp,
+                                            )
+                                        }
                                         NavTab::Crosshair => crosshair::draw_crosshair_page(
                                             ui, d, &mut res, avail.y, bp,
                                         ),
@@ -488,10 +462,7 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| match d.ui_state.phase {
                                                 AppPhase::MainMenu => match d.ui_state.nav_tab {
-                                                    NavTab::Play => {
-                                                        hub::draw_hub_page(ui, d, &mut res, bp)
-                                                    }
-                                                    NavTab::Programs => {
+                                                    NavTab::Play | NavTab::Programs => {
                                                         programs::draw_programs_page(
                                                             ui, d, &mut res, avail.y, bp,
                                                         )
@@ -1201,6 +1172,15 @@ mod tests {
                 ui_state.settings_section = s;
                 run_frame(&mut ui_state);
             }
+            ui_state.nav_tab = NavTab::Play;
+            for game in aim_core::profile::Game::ALL {
+                ui_state.drill.game = game;
+                for f in ProgramFilter::ALL {
+                    ui_state.program_filter = f;
+                    run_frame(&mut ui_state);
+                }
+            }
+            ui_state.program_filter = ProgramFilter::All;
             ui_state.nav_tab = NavTab::Drills;
             let tags = aim_core::drills::DrillTag::ALL.map(Some);
             for t in [None].into_iter().chain(tags) {
