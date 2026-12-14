@@ -207,6 +207,46 @@ impl ScenarioCategory {
     }
 }
 
+/// Linear RGB colours for one map family's arena (floor, walls, grid lines, ceiling and fog).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapTheme {
+    pub floor: [f32; 3],
+    pub wall: [f32; 3],
+    pub grid: [f32; 3],
+    pub sky: [f32; 3],
+}
+
+impl MapTheme {
+    /// Slate: maps with no movement, cover or air.
+    pub const STILL: Self = Self {
+        floor: [0.040, 0.050, 0.066],
+        wall: [0.034, 0.040, 0.056],
+        grid: [0.130, 0.180, 0.260],
+        sky: [0.022, 0.028, 0.040],
+    };
+    /// Dark sand: cover and peek maps.
+    pub const PEEK: Self = Self {
+        floor: [0.065, 0.052, 0.038],
+        wall: [0.045, 0.040, 0.034],
+        grid: [0.230, 0.180, 0.110],
+        sky: [0.034, 0.028, 0.022],
+    };
+    /// Deep teal: Movement maps.
+    pub const OPEN: Self = Self {
+        floor: [0.024, 0.062, 0.058],
+        wall: [0.022, 0.046, 0.046],
+        grid: [0.080, 0.260, 0.230],
+        sky: [0.016, 0.038, 0.040],
+    };
+    /// Indigo: airborne targets.
+    pub const AIR: Self = Self {
+        floor: [0.048, 0.036, 0.078],
+        wall: [0.036, 0.030, 0.062],
+        grid: [0.200, 0.140, 0.340],
+        sky: [0.028, 0.022, 0.052],
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArenaDepthConfig {
     pub arena_bounds_min: [f32; 3],
@@ -536,6 +576,22 @@ impl ScenarioKind {
             | Self::CounterStrafeTap
             | Self::HeadLevelAngleHold
             | Self::FarMicroWall => CategoryGroup::Precision,
+        }
+    }
+
+    /// Arena colours for this map's family. First match wins: Air, Peek, Open, Still.
+    pub fn map_theme(self) -> MapTheme {
+        match self {
+            Self::VerticalArcFlyer
+            | Self::WallRiderArcs
+            | Self::Skyglider
+            | Self::AirAether
+            | Self::Popcorn
+            | Self::Bounce180 => MapTheme::AIR,
+            Self::ValorantHeadPeek | Self::Cs2AngleHold => MapTheme::PEEK,
+            _ if !self.rules().cover_boxes.is_empty() => MapTheme::PEEK,
+            _ if self.category_group() == CategoryGroup::Movement => MapTheme::OPEN,
+            _ => MapTheme::STILL,
         }
     }
 
@@ -6996,6 +7052,28 @@ fn sector_from_displacement(from_dir: DVec3, to_dir: DVec3) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_scenario_has_a_map_theme_and_the_four_themes_differ() {
+        let themes = [
+            MapTheme::STILL,
+            MapTheme::PEEK,
+            MapTheme::OPEN,
+            MapTheme::AIR,
+        ];
+        for kind in ScenarioKind::ALL {
+            assert!(themes.contains(&kind.map_theme()), "{kind:?}");
+        }
+        for (i, a) in themes.iter().enumerate() {
+            for b in &themes[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_eq!(ScenarioKind::Skyglider.map_theme(), MapTheme::AIR);
+        assert_eq!(ScenarioKind::Cs2AngleHold.map_theme(), MapTheme::PEEK);
+        assert_eq!(ScenarioKind::Turn180Flick.map_theme(), MapTheme::OPEN);
+        assert_eq!(ScenarioKind::Gridshot.map_theme(), MapTheme::STILL);
+    }
 
     fn sphere_center_and_radius(c: Collider) -> (DVec3, f64) {
         match c {
