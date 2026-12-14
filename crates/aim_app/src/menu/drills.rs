@@ -376,7 +376,9 @@ fn hud_key_hint(game: Game) -> &'static str {
     }
 }
 
-pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>, minimal: bool) {
+/// Timer and score only; HUD mode Debug adds the drill details. The key hint shows during the
+/// countdown (and in Debug).
+pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>, debug: bool) {
     egui::Area::new(egui::Id::unique("drill_hud"))
         .interactable(false)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, theme::SP_M))
@@ -386,23 +388,31 @@ pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>,
                 .corner_radius(10.0)
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    let line = format!(
-                        "{} L{}  ·  Time {:>4.1}s / {:.0}s  ·  Score {:.1} ({})  ·  Hits {}/{}  ·  Speed {:.1} m/s{}",
-                        h.kind.name(),
-                        h.level,
-                        countdown.unwrap_or(h.time_left).max(0.0),
-                        h.duration,
-                        h.score,
-                        h.kind.score_label(),
-                        h.hits,
-                        h.shots,
-                        h.speed,
-                        if h.kind == DrillKind::MultiTap {
-                            format!("  ·  Recoil {:.1}°", h.recoil_deg)
-                        } else {
-                            weapon_hud(h)
-                        },
-                    );
+                    let time = countdown.unwrap_or(h.time_left).max(0.0);
+                    let line = if debug {
+                        format!(
+                            "{} L{}  ·  Time {:>4.1}s / {:.0}s  ·  Score {:.1} ({})  ·  Hits {}/{}  ·  Speed {:.1} m/s{}",
+                            h.kind.name(),
+                            h.level,
+                            time,
+                            h.duration,
+                            h.score,
+                            h.kind.score_label(),
+                            h.hits,
+                            h.shots,
+                            h.speed,
+                            if h.kind == DrillKind::MultiTap {
+                                format!("  ·  Recoil {:.1}°", h.recoil_deg)
+                            } else {
+                                weapon_hud(h)
+                            },
+                        )
+                    } else {
+                        format!(
+                            "Time {:>4.1}s / {:.0}s  ·  Score {:.1}",
+                            time, h.duration, h.score
+                        )
+                    };
                     ui.label(
                         egui::RichText::new(line)
                             .family(egui::FontFamily::Monospace)
@@ -410,14 +420,13 @@ pub fn draw_drill_hud(ctx: &egui::Context, h: &DrillHud, countdown: Option<f64>,
                             .color(theme::ON_SURFACE)
                             .strong(),
                     );
-                    if minimal {
-                        return; // HUD mode Minimal: one line, no key hints
+                    if countdown.is_some() || debug {
+                        ui.label(
+                            egui::RichText::new(hud_key_hint(h.game))
+                                .size(12.0)
+                                .color(theme::ON_SURFACE_VARIANT),
+                        );
                     }
-                    ui.label(
-                        egui::RichText::new(hud_key_hint(h.game))
-                            .size(12.0)
-                            .color(theme::ON_SURFACE_VARIANT),
-                    );
                 });
         });
 }

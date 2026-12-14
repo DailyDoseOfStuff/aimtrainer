@@ -9,10 +9,12 @@ pub fn draw_active_hud(
     bp: Breakpoint,
 ) {
     if let Some(h) = &d.ui_state.drill.hud {
-        super::drills::draw_drill_hud(ctx, h, countdown, *d.hud_mode == HudMode::Minimal);
+        super::drills::draw_drill_hud(ctx, h, countdown, *d.hud_mode == HudMode::Debug);
         return;
     }
     let stats = d.stats;
+    // During a run only timer and score show; HUD mode Debug keeps every other line.
+    let debug = *d.hud_mode == HudMode::Debug;
     let screen = ctx.content_rect();
     let remaining = (stats.duration_secs - stats.elapsed_secs).max(0.0);
     let time_ratio = if stats.duration_secs > 0.0 {
@@ -36,7 +38,7 @@ pub fn draw_active_hud(
         17.0
     };
 
-    // Top-center live Score, Accuracy, Time Limit & Progress bar (non-interactable)
+    // Top-center live Score, Time Limit & Progress bar (non-interactable)
     let scoreboard_resp = egui::Area::new(egui::Id::unique("aim_active_hud_scoreboard"))
         .interactable(false)
         .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, theme::SP_M))
@@ -63,22 +65,24 @@ pub fn draw_active_hud(
                                 .size(stat_font)
                                 .strong(),
                         );
-                        ui.separator();
-                        let accuracy_text = if d.scenario_cfg.kind.is_tracking() {
-                            format!("Acc: {:>5.1}%", stats.accuracy_pct)
-                        } else {
-                            format!(
-                                "Acc: {:>5.1}% ({}/{})",
-                                stats.accuracy_pct, stats.hits, stats.shots
-                            )
-                        };
-                        ui.label(
-                            egui::RichText::new(accuracy_text)
-                                .family(egui::FontFamily::Monospace)
-                                .color(theme::PRIMARY)
-                                .size(stat_font)
-                                .strong(),
-                        );
+                        if debug {
+                            ui.separator();
+                            let accuracy_text = if d.scenario_cfg.kind.is_tracking() {
+                                format!("Acc: {:>5.1}%", stats.accuracy_pct)
+                            } else {
+                                format!(
+                                    "Acc: {:>5.1}% ({}/{})",
+                                    stats.accuracy_pct, stats.hits, stats.shots
+                                )
+                            };
+                            ui.label(
+                                egui::RichText::new(accuracy_text)
+                                    .family(egui::FontFamily::Monospace)
+                                    .color(theme::PRIMARY)
+                                    .size(stat_font)
+                                    .strong(),
+                            );
+                        }
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!(
@@ -97,6 +101,9 @@ pub fn draw_active_hud(
                             .desired_height(5.0)
                             .fill(theme::PRIMARY),
                     );
+                    if !debug {
+                        return;
+                    }
                     ui.horizontal_wrapped(|ui| {
                         let detail = if d.scenario_cfg.kind.is_tracking() {
                             format!(
@@ -131,7 +138,7 @@ pub fn draw_active_hud(
                 });
         });
 
-    if *d.hud_mode == HudMode::Minimal {
+    if !debug {
         return;
     }
 
@@ -235,22 +242,20 @@ pub fn draw_active_hud(
                         );
                         ui.end_row();
 
-                        if *d.hud_mode == HudMode::Debug {
-                            ui.label(theme::label_sm("ENGINE"));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · Conv x{:.3} · VRAM {:>5.1} MB · RAM {:>5.1} MB",
-                                    d.present_label,
-                                    d.sens_cfg.conversion_factor(),
-                                    vram_mb,
-                                    ram_mb,
-                                ))
-                                .family(egui::FontFamily::Monospace)
-                                .size(12.0)
-                                .color(theme::ON_SURFACE_VARIANT),
-                            );
-                            ui.end_row();
-                        }
+                        ui.label(theme::label_sm("ENGINE"));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · Conv x{:.3} · VRAM {:>5.1} MB · RAM {:>5.1} MB",
+                                d.present_label,
+                                d.sens_cfg.conversion_factor(),
+                                vram_mb,
+                                ram_mb,
+                            ))
+                            .family(egui::FontFamily::Monospace)
+                            .size(12.0)
+                            .color(theme::ON_SURFACE_VARIANT),
+                        );
+                        ui.end_row();
                     });
             });
     });

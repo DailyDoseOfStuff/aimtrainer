@@ -976,7 +976,7 @@ fn draw_hud_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFr
         .spacing([theme::SP_M, theme::SP_S])
         .show(ui, |ui| {
             ui.label("HUD Detail")
-                .on_hover_text("Minimal: score/acc/time only. Standard: adds sens & FPS. Debug: adds VRAM/RAM/present mode.");
+                .on_hover_text("Minimal and Standard: timer and score only. Debug: adds accuracy, kills, sens, FPS, VRAM/RAM and present mode.");
             ui.horizontal_wrapped(|ui| {
                 for mode in HudMode::ALL {
                     if ui.selectable_value(d.hud_mode, mode, mode.label()).changed() {
