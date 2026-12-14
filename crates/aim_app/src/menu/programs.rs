@@ -232,10 +232,7 @@ fn draw_card(
 
 fn draw_header(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {
     ui.horizontal_wrapped(|ui| {
-        for (game, label) in [
-            (Game::Valorant, "Precision (Valorant style)"),
-            (Game::Overwatch, "Movement (Overwatch style)"),
-        ] {
+        for (game, label) in [(Game::Valorant, "Precision"), (Game::Overwatch, "Movement")] {
             let active = d.ui_state.drill.game == game;
             let btn = egui::Button::new(theme::headline_sm(label).color(if active {
                 theme::ON_PRIMARY

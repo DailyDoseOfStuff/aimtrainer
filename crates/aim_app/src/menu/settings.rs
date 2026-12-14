@@ -68,7 +68,7 @@ impl SettingsSection {
     pub fn blurb(self) -> &'static str {
         match self {
             Self::Sensitivity => "Free-play sens, cm/360, ADS and the sens randomizer.",
-            Self::Profiles => "Valorant and Overwatch drill sens, DPI, FOV and cm/360.",
+            Self::Profiles => "Per-game drill sens, DPI, FOV and cm/360.",
             Self::Video => "Display, frame rate, FOV and arena look.",
             Self::Crosshair => "Shape, colour and size, with a live preview.",
             Self::Hud => "How much the in-run HUD shows.",
@@ -83,7 +83,7 @@ pub const CONTROLS: [(&str, &str); 7] = [
     ("Left mouse", "Fire"),
     ("Right mouse", "Aim down sights (toggle, when ADS is on)"),
     ("W / A / S / D", "Move (drills & movement scenarios)"),
-    ("Space", "Jump (Overwatch drills & movement scenarios)"),
+    ("Space", "Jump (movement drills and maps)"),
     ("Ctrl / C", "Crouch (drills & movement scenarios)"),
     ("Esc", "Pause, or back out of a menu"),
     ("Mouse", "Look (raw input)"),

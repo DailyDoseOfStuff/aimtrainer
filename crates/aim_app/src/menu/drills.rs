@@ -286,7 +286,7 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
                                 })
                                 .response
                                 .on_hover_text(
-                                    "Used by the Overwatch hitscan drills; Drill default picks one per drill",
+                                    "Used by the hitscan drills; Drill default picks one per drill",
                                 );
                             ui.end_row();
                             if pick != p.weapon {

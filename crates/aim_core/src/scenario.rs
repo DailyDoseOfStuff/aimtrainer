@@ -626,8 +626,8 @@ impl ScenarioKind {
             Self::Pokeball => "Pokeball",
             Self::VoxTargetSwitch => "Vox Target Switch",
             Self::KinTS => "KinTS",
-            Self::ValorantHeadPeek => "Valorant Head Peek",
-            Self::Cs2AngleHold => "CS2 Angle Hold",
+            Self::ValorantHeadPeek => "Head Peek",
+            Self::Cs2AngleHold => "Angle Hold",
             Self::ReflexFlick => "Reflex Flick",
             Self::Decisionshot => "Decisionshot",
             Self::Audiospatial => "Audiospatial",
@@ -685,7 +685,7 @@ impl ScenarioKind {
             Self::VoxTargetSwitch => "Multi-target strafing pills for rapid target switching",
             Self::KinTS => "Evasive 3D target switching with health regeneration",
             Self::ValorantHeadPeek => "5.4 m/s tactical head-peek 1-taps (r=0.11m head)",
-            Self::Cs2AngleHold => "CS2 sv_accelerate=5.5 angle-hold 1-taps (r=0.105m head)",
+            Self::Cs2AngleHold => "Angle-hold 1-taps (r=0.105m head)",
             Self::ReflexFlick => "Single short-TTL (350-600ms) timed-decay reflex flick",
             Self::Decisionshot => {
                 "Cue color followed by 2 choice orbs; match kills, wrong penalizes"
@@ -839,11 +839,11 @@ impl ScenarioKind {
                 "Finish kills before regen kicks in",
             ),
             Self::ValorantHeadPeek => (
-                "Valorant 5.4 m/s counter-strafe timing & 0.11m head-height 1-taps",
+                "5.4 m/s counter-strafe timing & 0.11m head-height 1-taps",
                 "First-shot headshot precision",
             ),
             Self::Cs2AngleHold => (
-                "CS2 sv_accelerate=5.5 angle-hold reaction & 0.105m head placement",
+                "Angle-hold reaction & 0.105m head placement",
                 "Micro-react on peek · 1-tap HS",
             ),
             Self::ReflexFlick => (
