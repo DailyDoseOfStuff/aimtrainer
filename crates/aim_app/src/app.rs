@@ -23,8 +23,8 @@ use aim_core::replay::{
     StatsCsvRow, export_stats_csv,
 };
 use aim_core::scenario::{
-    BotArchetype, HIT_FLASH_DURATION_SECS, ScenarioConfig, ScenarioEngine, ScenarioPlayerInput,
-    ScorecardMetrics, SessionStats, ShotOutcome,
+    BotArchetype, CategoryGroup, HIT_FLASH_DURATION_SECS, MapTheme, ScenarioConfig, ScenarioEngine,
+    ScenarioPlayerInput, ScorecardMetrics, SessionStats, ShotOutcome,
 };
 use aim_core::scenario_history::{Run, ScenarioHistory};
 use aim_core::sens_finder::{SensFinderSession, mode_cycle};
@@ -2077,6 +2077,16 @@ impl AimApp {
             sway: self.weapon_sway,
             ads_blend: self.weapon_ads_blend,
         };
+        let map_theme = match &self.drill {
+            Some(d) => match d.kind().category_group(d.game()) {
+                CategoryGroup::Precision => MapTheme::PEEK,
+                CategoryGroup::Movement => MapTheme::OPEN,
+            },
+            None => self.engine.config().kind.map_theme(),
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_map_theme(map_theme);
+        }
         let effects = FrameEffects {
             dt_secs: dt_secs as f32,
             target_kinds: &self.target_kinds,
