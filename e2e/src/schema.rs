@@ -441,7 +441,7 @@ pub fn normalize_game_name(raw: &str) -> String {
     }
 }
 
-pub const ALL_SCENARIO_SLUGS: [&str; 52] = [
+pub const ALL_SCENARIO_SLUGS: [&str; 53] = [
     "gridshot",
     "flick",
     "microshot",
@@ -494,6 +494,7 @@ pub const ALL_SCENARIO_SLUGS: [&str; 52] = [
     "turn_180_flick",
     "wall_rider_arcs",
     "close_spin_tracking",
+    "wide_swing_flick",
 ];
 
 pub fn normalize_scenario_name(raw: &str) -> String {
@@ -552,6 +553,7 @@ pub fn normalize_scenario_name(raw: &str) -> String {
         "turn180flick" => "turn_180_flick".to_string(),
         "wallriderarcs" => "wall_rider_arcs".to_string(),
         "closespintracking" => "close_spin_tracking".to_string(),
+        "wideswingflick" => "wide_swing_flick".to_string(),
         other => other.to_string(),
     }
 }

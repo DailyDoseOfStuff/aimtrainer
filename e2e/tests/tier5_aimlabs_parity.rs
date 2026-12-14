@@ -13,7 +13,7 @@ const GPU_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[test]
 fn t5_01_cli_discovery_and_34_scenario_normalization() {
-    assert_eq!(ALL_SCENARIO_SLUGS.len(), 52);
+    assert_eq!(ALL_SCENARIO_SLUGS.len(), 53);
     let help = run_cli(["--help"], CLI_TIMEOUT);
     assert!(help.success, "--help failed: {}", help.stderr);
     for slug in ALL_SCENARIO_SLUGS {

@@ -270,6 +270,7 @@ pub enum ScenarioKind {
     Turn180Flick,
     WallRiderArcs,
     CloseSpinTracking,
+    WideSwingFlick,
 }
 
 impl ScenarioKind {
@@ -297,7 +298,7 @@ impl ScenarioKind {
         Self::Blinkshot,
     ];
 
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -350,6 +351,7 @@ impl ScenarioKind {
         Self::Turn180Flick,
         Self::WallRiderArcs,
         Self::CloseSpinTracking,
+        Self::WideSwingFlick,
     ];
 
     /// Recoil practice: each one plays with a fixed recoil profile.
@@ -417,6 +419,7 @@ impl ScenarioKind {
             Self::Turn180Flick => "turn_180_flick",
             Self::WallRiderArcs => "wall_rider_arcs",
             Self::CloseSpinTracking => "close_spin_tracking",
+            Self::WideSwingFlick => "wide_swing_flick",
         }
     }
 
@@ -449,7 +452,8 @@ impl ScenarioKind {
             | Self::CounterStrafeTap
             | Self::HeadLevelAngleHold
             | Self::FarMicroWall
-            | Self::Turn180Flick => ScenarioCategory::Flick,
+            | Self::Turn180Flick
+            | Self::WideSwingFlick => ScenarioCategory::Flick,
             Self::Tracking
             | Self::Controlstrafes
             | Self::SmoothPill
@@ -493,6 +497,7 @@ impl ScenarioKind {
             | Self::Orbit360Tracking
             | Self::DashBlinkTarget
             | Self::Turn180Flick
+            | Self::WideSwingFlick
             | Self::WallRiderArcs
             | Self::CloseSpinTracking => CategoryGroup::Movement,
             Self::Gridshot
@@ -588,6 +593,7 @@ impl ScenarioKind {
             Self::Turn180Flick => "180 Turn-Around Flick",
             Self::WallRiderArcs => "Wall-Rider Arcs",
             Self::CloseSpinTracking => "Close-Range Spin Tracking",
+            Self::WideSwingFlick => "Wide Swing Flick",
         }
     }
 
@@ -651,6 +657,9 @@ impl ScenarioKind {
             Self::Turn180Flick => "Targets spawn 180 degrees behind you to train rapid turn flicks",
             Self::WallRiderArcs => "Wide arena with curved high-speed wall-skimming arcs",
             Self::CloseSpinTracking => "Close-range 4m high-angular-velocity 360 spin tracking",
+            Self::WideSwingFlick => {
+                "Targets spawn 40 to 120 degrees to either side to train wide swing flicks"
+            }
         }
     }
 
@@ -865,6 +874,10 @@ impl ScenarioKind {
                 "High angular-velocity close-quarters tracking around your position",
                 "Keep up at 4m 360 spin speeds",
             ),
+            Self::WideSwingFlick => (
+                "Wide sideways swings and a clean stop on the target",
+                "Clean stop · Low under-rotation",
+            ),
         }
     }
 
@@ -1039,7 +1052,7 @@ impl ScenarioKind {
                 nominal_distance_m: 11.0,
                 depth_range_m: [-12.0, -10.0],
             },
-            Self::Audiospatial | Self::Turn180Flick => ArenaDepthConfig {
+            Self::Audiospatial | Self::Turn180Flick | Self::WideSwingFlick => ArenaDepthConfig {
                 arena_bounds_min: [-18.0, 0.0, -18.0],
                 arena_bounds_max: [18.0, 12.0, 18.0],
                 nominal_distance_m: 12.0,
@@ -2741,7 +2754,7 @@ impl ScenarioKind {
                 cover_boxes: &[],
                 angular_diameter_deg: None,
             },
-            Self::Turn180Flick => ScenarioRules {
+            Self::Turn180Flick | Self::WideSwingFlick => ScenarioRules {
                 archetype: BotArchetype::Sphere,
                 spawner: SpawnerKind::Ring360 {
                     center: DEFAULT_EYE_ORIGIN,
@@ -2941,6 +2954,7 @@ impl FromStr for ScenarioKind {
             "close_spin_tracking" | "close-spin-tracking" | "closespintracking" => {
                 Ok(Self::CloseSpinTracking)
             }
+            "wide_swing_flick" | "wide-swing-flick" | "wideswingflick" => Ok(Self::WideSwingFlick),
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -5796,10 +5810,21 @@ impl ScenarioEngine {
                         + self.rng.random_range(
                             -std::f64::consts::FRAC_PI_4..=std::f64::consts::FRAC_PI_4,
                         )
+                } else if self.config.kind == ScenarioKind::WideSwingFlick {
+                    let cur_yaw = self.prev_aim_dir.x.atan2(-self.prev_aim_dir.z);
+                    let sign = if self.rng.random_bool(0.5) { 1.0 } else { -1.0 };
+                    cur_yaw
+                        + sign
+                            * self
+                                .rng
+                                .random_range(40f64.to_radians()..=120f64.to_radians())
                 } else {
                     self.rng.random_range(0.0..TAU)
                 };
-                let c = if self.config.kind == ScenarioKind::Turn180Flick {
+                let c = if matches!(
+                    self.config.kind,
+                    ScenarioKind::Turn180Flick | ScenarioKind::WideSwingFlick
+                ) {
                     let eye = self.eye();
                     DVec3::new(eye.x, center.y, eye.z)
                 } else {
@@ -7832,7 +7857,7 @@ mod tests {
     #[test]
     fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
         assert_eq!(ScenarioKind::PARITY_18.len(), 18);
-        assert_eq!(ScenarioKind::ALL.len(), 52);
+        assert_eq!(ScenarioKind::ALL.len(), 53);
 
         struct ParityRow {
             kind: ScenarioKind,
@@ -8824,7 +8849,7 @@ mod tests {
 
     #[test]
     fn arena_depth_bounds_valid_for_all_40_scenarios() {
-        assert_eq!(ScenarioKind::ALL.len(), 52);
+        assert_eq!(ScenarioKind::ALL.len(), 53);
         for kind in ScenarioKind::ALL {
             let depth = kind.arena_depth();
             for axis in 0..3 {
@@ -8898,6 +8923,7 @@ mod tests {
             ScenarioKind::Turn180Flick,
             ScenarioKind::WallRiderArcs,
             ScenarioKind::CloseSpinTracking,
+            ScenarioKind::WideSwingFlick,
         ];
         for kind in ScenarioKind::ALL {
             let group = kind.category_group();
@@ -8917,6 +8943,32 @@ mod tests {
             ScenarioKind::Cs2AngleHold.category_group(),
             CategoryGroup::Precision
         );
+    }
+
+    #[test]
+    fn wide_swing_spawns_40_to_120_degrees_from_aim() {
+        let mut eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::WideSwingFlick,
+            duration_secs: 600.0,
+            seed: 11,
+            ..ScenarioConfig::default()
+        });
+        for i in 0..200_u64 {
+            let eye = eng.eye();
+            let tgt = eng.targets()[0].center();
+            let to_tgt = DVec3::new(tgt.x - eye.x, 0.0, tgt.z - eye.z).normalize();
+            let fwd = DVec3::new(eng.prev_aim_dir.x, 0.0, eng.prev_aim_dir.z).normalize();
+            let ang = to_tgt.dot(fwd).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(
+                (40.0 - 1e-6..=120.0 + 1e-6).contains(&ang),
+                "WideSwingFlick spawn {i} at {ang:.2} deg from aim"
+            );
+            let ray = Ray::new(eye, (tgt - eye).normalize());
+            assert!(matches!(
+                eng.handle_shot(&ray, (i + 1) * 100_000_000),
+                ShotOutcome::Hit { .. }
+            ));
+        }
     }
 
     #[test]
