@@ -60,6 +60,7 @@ pub enum NavTab {
     Crosshair,
     Drills,
     Progress,
+    SensFinder,
     Settings,
 }
 
@@ -506,6 +507,11 @@ pub fn draw_ui(ctx: &egui::Context, d: &mut UiDrawContext<'_>) -> UiFrameResult 
                                                     NavTab::Progress => {
                                                         progress::draw_progress_page(ui, d)
                                                     }
+                                                    NavTab::SensFinder => {
+                                                        sens_finder::draw_sens_finder_setup(
+                                                            ui, d, &mut res,
+                                                        )
+                                                    }
                                                     NavTab::Settings => {
                                                         settings::draw_settings_content(
                                                             ui, d, false, &mut res, bp,
@@ -582,7 +588,9 @@ fn draw_top_command_bar(
                 )),
         )
         .show(ui, |ui| {
-            let draw_nav = |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>| {
+            let draw_nav = |ui: &mut egui::Ui,
+                            d: &mut UiDrawContext<'_>,
+                            res: &mut UiFrameResult| {
                 let (icon_rect, _) =
                     ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
                 let p = ui.painter_at(icon_rect);
@@ -625,6 +633,11 @@ fn draw_top_command_bar(
                                     "Crosshair editor with preview",
                                 ),
                                 (
+                                    NavTab::SensFinder,
+                                    "Sens Finder",
+                                    "Find your sensitivity for a game",
+                                ),
+                                (
                                     NavTab::Progress,
                                     "Progress",
                                     "Recent runs and best score per map",
@@ -645,6 +658,10 @@ fn draw_top_command_bar(
                                 let active = match d.ui_state.phase {
                                     AppPhase::MainMenu => on_tab,
                                     AppPhase::Settings { .. } => tab == NavTab::Settings,
+                                    AppPhase::SensFinderSetup
+                                    | AppPhase::SensFinderRoundReview
+                                    | AppPhase::SensFinderPhase1Prompt
+                                    | AppPhase::SensFinderSummary => tab == NavTab::SensFinder,
                                     _ => false,
                                 };
                                 let btn = egui::Button::new(
@@ -668,8 +685,13 @@ fn draw_top_command_bar(
                                     .on_hover_text(tip)
                                     .clicked()
                                 {
-                                    d.ui_state.nav_tab = tab;
-                                    d.ui_state.phase = AppPhase::MainMenu;
+                                    if tab == NavTab::SensFinder {
+                                        // The finder is a flow of phases, not a page; keep the tab we came from.
+                                        res.action = Some(UiAction::OpenSensFinderSetup);
+                                    } else {
+                                        d.ui_state.nav_tab = tab;
+                                        d.ui_state.phase = AppPhase::MainMenu;
+                                    }
                                 }
                             }
                         });
@@ -717,7 +739,7 @@ fn draw_top_command_bar(
 
             if compact_bar {
                 ui.horizontal_wrapped(|ui| {
-                    draw_nav(ui, d);
+                    draw_nav(ui, d, res);
                     if ui
                         .add(
                             egui::Button::new(
@@ -732,7 +754,7 @@ fn draw_top_command_bar(
                 });
             } else {
                 ui.horizontal(|ui| {
-                    draw_nav(ui, d);
+                    draw_nav(ui, d, res);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         draw_right_controls(ui, d, res);
                     });
@@ -1155,6 +1177,7 @@ mod tests {
             NavTab::Crosshair,
             NavTab::Drills,
             NavTab::Progress,
+            NavTab::SensFinder,
             NavTab::Settings,
         ] {
             ui_state.phase = AppPhase::MainMenu;
@@ -1377,6 +1400,7 @@ mod tests {
             (AppPhase::MainMenu, NavTab::Programs),
             (AppPhase::MainMenu, NavTab::Crosshair),
             (AppPhase::MainMenu, NavTab::Progress),
+            (AppPhase::MainMenu, NavTab::SensFinder),
             (AppPhase::MainMenu, NavTab::Settings),
             (AppPhase::Playing, NavTab::Play),
             (
