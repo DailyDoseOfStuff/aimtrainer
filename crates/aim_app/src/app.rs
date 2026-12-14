@@ -1210,6 +1210,10 @@ impl AimApp {
                 accuracy_pct: stats.accuracy_pct,
                 time_per_kill_ms: scorecard.time_per_kill_ms,
             });
+            self.ui_state.best_before_run = self
+                .ui_state
+                .best_for_scenario(self.scenario_cfg.kind)
+                .map(|(_, score)| score);
             self.ui_state.scenario_history.record(
                 self.scenario_cfg.kind,
                 Run {
@@ -2750,6 +2754,11 @@ mod tests {
         let r = saved.record_of(kind).expect("round recorded");
         assert_eq!(r.runs.len(), 1);
         assert_eq!(r.best_score, app.engine.stats().score);
+        // The results card compares with the best from before the run.
+        assert_eq!(app.ui_state.best_before_run, None);
+        app.ui_state.phase = AppPhase::Playing;
+        app.on_interactive_round_finished();
+        assert_eq!(app.ui_state.best_before_run, Some(r.best_score));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

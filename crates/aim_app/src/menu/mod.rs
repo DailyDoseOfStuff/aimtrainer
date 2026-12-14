@@ -204,6 +204,9 @@ pub struct UiState {
     pub drill: drills::DrillUi,
     /// Best score and recent runs per map; read and written only when `drill.prefs_dir` is set.
     pub scenario_history: ScenarioHistory,
+    /// Map's best score before the last finished run (`None` on its first run); the results
+    /// card shows the difference from it.
+    pub best_before_run: Option<i64>,
     pub settings_section: settings::SettingsSection,
     /// Recoil profile picked in Settings; the app applies it after the UI pass.
     pub weapon: aim_core::weapon::WeaponKind,
@@ -241,6 +244,7 @@ impl UiState {
             paste_code_buf: String::new(),
             drill: drills::DrillUi::load(None),
             scenario_history: ScenarioHistory::default(),
+            best_before_run: None,
             settings_section: settings::SettingsSection::default(),
             weapon: aim_core::weapon::WeaponKind::Classic,
         }
@@ -1176,6 +1180,24 @@ mod tests {
         run_frame(&mut ui_state);
         ui_state.drill.hud = None;
         ui_state.drill.result = None;
+
+        // Results card (T23): a second stored run draws the score line; the best before the
+        // run gives no difference, a gain and a loss.
+        ui_state.scenario_history.record(
+            ScenarioKind::Gridshot,
+            aim_core::scenario_history::Run {
+                score: 1300,
+                accuracy_pct: 88.0,
+                time_per_kill_ms: 230.0,
+            },
+        );
+        for best in [None, Some(1000), Some(1500)] {
+            ui_state.best_before_run = best;
+            for phase in [AppPhase::RoundComplete, AppPhase::PlaylistComplete] {
+                ui_state.phase = phase;
+                run_frame(&mut ui_state);
+            }
+        }
 
         for phase in [
             AppPhase::Settings { from_pause: false },
