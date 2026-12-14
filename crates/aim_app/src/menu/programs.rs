@@ -2,14 +2,125 @@ use super::{Breakpoint, ProgramFilter, UiAction, UiDrawContext, UiFrameResult, i
 use crate::theme::{
     self, calibre_card, category_badge, primary_pill_button, secondary_pill_button,
 };
+use aim_core::drills::{DrillCategory, DrillKind};
 use aim_core::profile::Game;
-use aim_core::scenario::{CategoryGroup, MotionProfile, ScenarioKind, TargetSizeTier};
+use aim_core::scenario::{
+    CategoryGroup, MotionProfile, ScenarioCategory, ScenarioKind, TargetSizeTier,
+};
 
 /// The Play page's two tabs are the game split; General drills run with that game's profile.
 pub fn group_of(game: Game) -> CategoryGroup {
     match game {
         Game::Valorant => CategoryGroup::Precision,
         Game::Overwatch => CategoryGroup::Movement,
+    }
+}
+
+/// One card on the Play page: a map or a drill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayCard {
+    Map(ScenarioKind),
+    Drill(DrillKind),
+}
+
+impl PlayCard {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Map(k) => k.display_name(),
+            Self::Drill(k) => k.name(),
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Map(k) => k.summary(),
+            Self::Drill(k) => k.purpose(),
+        }
+    }
+
+    /// Click / Track / Switch. Drills map their menu category onto the same three.
+    pub fn skill(self) -> ScenarioCategory {
+        match self {
+            Self::Map(k) => k.category(),
+            Self::Drill(k) => match k.category() {
+                DrillCategory::Tracking => ScenarioCategory::Track,
+                DrillCategory::FlickAndTrack => ScenarioCategory::Switch,
+                _ => ScenarioCategory::Flick,
+            },
+        }
+    }
+
+    /// The tab the card sits under; General drills follow `game`.
+    pub fn group(self, game: Game) -> CategoryGroup {
+        match self {
+            Self::Map(k) => k.category_group(),
+            Self::Drill(k) => k.category_group(game),
+        }
+    }
+}
+
+/// Cards under the tab for `game`, after the skill chip and the search box.
+pub fn play_cards(game: Game, filter: ProgramFilter, query: &str) -> Vec<PlayCard> {
+    let q = query.trim().to_ascii_lowercase();
+    ScenarioKind::ALL
+        .into_iter()
+        .map(PlayCard::Map)
+        .chain(DrillKind::ALL.into_iter().map(PlayCard::Drill))
+        .filter(|c| c.group(game) == group_of(game))
+        .filter(|c| filter.matches(c.skill()))
+        .filter(|c| {
+            q.is_empty()
+                || c.name().to_ascii_lowercase().contains(&q)
+                || c.summary().to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Starts one map (same path as the old Play Now) or one drill.
+fn play(d: &mut UiDrawContext<'_>, res: &mut UiFrameResult, card: PlayCard) {
+    match card {
+        PlayCard::Map(kind) => {
+            d.ui_state.selected_modes = vec![kind];
+            d.scenario_cfg.size_tier = d.ui_state.size_tier_for(kind);
+            res.action = Some(UiAction::StartPlaylist);
+        }
+        PlayCard::Drill(kind) => res.action = Some(UiAction::StartDrill(kind)),
+    }
+}
+
+fn draw_card(
+    ui: &mut egui::Ui,
+    d: &mut UiDrawContext<'_>,
+    res: &mut UiFrameResult,
+    card: PlayCard,
+) {
+    let resp = ui
+        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(theme::headline_sm(card.name()));
+                let best = match card {
+                    PlayCard::Map(k) => d.ui_state.best_for_scenario(k).map(|(_, s)| s as f64),
+                    PlayCard::Drill(k) => {
+                        let dui = &d.ui_state.drill;
+                        dui.history(k.profile_game(dui.game)).best(k)
+                    }
+                };
+                ui.label(theme::label_sm(match best {
+                    Some(b) => format!("Best {b:.0}"),
+                    None => "Not played".to_string(),
+                }));
+                if primary_pill_button(ui, "Play").clicked() {
+                    play(d, res, card);
+                }
+            });
+        })
+        .response;
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if let PlayCard::Map(kind) = card
+        && resp.clicked()
+    {
+        d.ui_state.inspected_scenario = kind;
     }
 }
 
@@ -78,114 +189,40 @@ pub fn draw_programs_page(
     let total_w = ui.available_width().max(260.0);
     let gap = theme::SP_L;
     let stacked = bp == Breakpoint::Compact;
-    let left_w = if stacked {
-        total_w
-    } else if bp == Breakpoint::Medium {
-        ((total_w - gap) * 0.36).clamp(260.0, 360.0)
-    } else {
-        ((total_w - gap) * 0.34).clamp(280.0, 420.0)
-    };
     let right_w = if stacked {
         total_w
     } else {
-        (total_w - gap - left_w).max(320.0)
+        ((total_w - gap) * 0.34).clamp(300.0, 420.0)
+    };
+    let left_w = if stacked {
+        total_w
+    } else {
+        (total_w - gap - right_w).max(260.0)
+    };
+    let cols = match bp {
+        Breakpoint::Wide => 3,
+        Breakpoint::Medium => 2,
+        Breakpoint::Compact => 1,
     };
 
-    let draw_scenario_list_card = |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>| {
-        calibre_card(ui, |ui| {
-            if !stacked {
-                ui.set_min_height((panel_h - theme::SP_XL * 1.5).max(240.0));
-            }
-            let query = d.ui_state.program_search.trim().to_ascii_lowercase();
-            let filtered: Vec<ScenarioKind> = ScenarioKind::ALL
-                .iter()
-                .copied()
-                .filter(|k| k.category_group() == group_of(d.ui_state.drill.game))
-                .filter(|k| d.ui_state.program_filter.matches(k.category()))
-                .filter(|k| {
-                    query.is_empty()
-                        || k.display_name().to_ascii_lowercase().contains(&query)
-                        || k.as_str().to_ascii_lowercase().contains(&query)
-                        || k.summary().to_ascii_lowercase().contains(&query)
-                })
-                .collect();
-
-            let list_scroll = egui::ScrollArea::vertical()
-                .id_salt("programs_scenario_list")
-                .auto_shrink([false, false]);
-            let list_scroll = if stacked {
-                list_scroll.max_height((panel_h * 0.45).clamp(240.0, 420.0))
-            } else {
-                list_scroll
-            };
-            list_scroll.show(ui, |ui| {
-                if filtered.is_empty() {
-                    ui.label(theme::body_sm("No scenarios match your search."));
-                    return;
-                }
-                for kind in filtered {
-                    let selected = d.ui_state.inspected_scenario == kind;
-                    let depth = kind.arena_depth();
-                    let rules = kind.rules();
-                    let item_id = ui.make_persistent_id(("scenario_row", kind));
-                    let hovered_prev = ui
-                        .ctx()
-                        .data(|data| data.get_temp::<bool>(item_id))
-                        .unwrap_or(false);
-                    let focused_prev = ui.ctx().memory(|m| m.has_focus(item_id));
-                    let fill = if selected || hovered_prev {
-                        theme::SURFACE_CONTAINER
-                    } else {
-                        theme::SURFACE_CONTAINER_LOW
-                    };
-                    let stroke = if focused_prev {
-                        egui::Stroke::new(1.5, theme::SECONDARY)
-                    } else if selected {
-                        egui::Stroke::new(1.5, theme::PRIMARY)
-                    } else {
-                        egui::Stroke::new(1.0, theme::OUTLINE_VARIANT)
-                    };
-                    let resp = egui::Frame::new()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(10.0)
-                        .inner_margin(theme::SP_M)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                category_badge(ui, kind.category());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let pb = match d.ui_state.best_for_scenario(kind) {
-                                            Some((acc, _)) => format!("PB {acc:.1}%"),
-                                            None => "UNPLAYED".to_string(),
-                                        };
-                                        ui.label(theme::label_sm(pb));
-                                    },
-                                );
-                            });
-                            ui.add_space(theme::SP_XS);
-                            ui.label(theme::headline_sm(kind.display_name()));
-                            let tier = d.ui_state.size_tier_for(kind);
-                            let deg = kind.effective_angular_diameter_deg(tier);
-                            ui.label(theme::label_sm(format!(
-                                "{:.1}m dist · {:.2}° · {}x",
-                                depth.nominal_distance_m, deg, rules.target_count
-                            )));
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(item_id, resp.hovered()));
-                    if resp.clicked() {
-                        d.ui_state.inspected_scenario = kind;
-                    }
-                    ui.add_space(theme::SP_S);
+    let draw_grid = |ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult| {
+        let cards = play_cards(
+            d.ui_state.drill.game,
+            d.ui_state.program_filter,
+            &d.ui_state.program_search,
+        );
+        if cards.is_empty() {
+            ui.label(theme::body_sm("No maps match your search."));
+            return;
+        }
+        for row in cards.chunks(cols) {
+            ui.columns(cols, |cols_ui| {
+                for (i, &card) in row.iter().enumerate() {
+                    draw_card(&mut cols_ui[i], d, res, card);
                 }
             });
-        });
+            ui.add_space(theme::SP_M);
+        }
     };
 
     let draw_detail_and_queue = |ui: &mut egui::Ui,
@@ -312,9 +349,7 @@ pub fn draw_programs_page(
             ui.add_space(theme::SP_M);
             ui.horizontal_wrapped(|ui| {
                 if primary_pill_button(ui, "Play Now").clicked() {
-                    d.ui_state.selected_modes = vec![kind];
-                    d.scenario_cfg.size_tier = d.ui_state.size_tier_for(kind);
-                    res.action = Some(UiAction::StartPlaylist);
+                    play(d, res, PlayCard::Map(kind));
                 }
                 let in_queue = d.ui_state.selected_modes.contains(&kind);
                 let q_label = if in_queue {
@@ -467,7 +502,7 @@ pub fn draw_programs_page(
     };
 
     if stacked {
-        draw_scenario_list_card(ui, d);
+        draw_grid(ui, d, res);
         ui.add_space(theme::SP_L);
         draw_detail_and_queue(ui, d, res);
     } else {
@@ -475,7 +510,12 @@ pub fn draw_programs_page(
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, panel_h),
                 egui::Layout::top_down(egui::Align::Min),
-                |ui| draw_scenario_list_card(ui, d),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("play_card_grid")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| draw_grid(ui, d, res));
+                },
             );
             ui.add_space(gap);
             ui.allocate_ui_with_layout(
@@ -560,4 +600,51 @@ fn draw_depth_schematic(ui: &mut egui::Ui, kind: ScenarioKind, effective_radius:
         egui::FontId::monospace(12.0),
         theme::PRIMARY,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_card_sits_under_its_category_group_tab() {
+        assert_eq!(group_of(Game::Valorant), CategoryGroup::Precision);
+        assert_eq!(group_of(Game::Overwatch), CategoryGroup::Movement);
+        for game in Game::ALL {
+            for c in play_cards(game, ProgramFilter::All, "") {
+                let g = match c {
+                    PlayCard::Map(k) => k.category_group(),
+                    PlayCard::Drill(k) => k.category_group(game),
+                };
+                assert_eq!(g, group_of(game), "{c:?} under the wrong tab");
+            }
+        }
+        let tabs_with = |c: PlayCard| {
+            Game::ALL
+                .into_iter()
+                .filter(|&g| play_cards(g, ProgramFilter::All, "").contains(&c))
+                .count()
+        };
+        for k in ScenarioKind::ALL {
+            assert_eq!(tabs_with(PlayCard::Map(k)), 1, "{k:?}");
+        }
+        for k in DrillKind::ALL {
+            assert!(tabs_with(PlayCard::Drill(k)) >= 1, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn skill_chip_and_search_narrow_the_cards() {
+        for game in Game::ALL {
+            let all = play_cards(game, ProgramFilter::All, "");
+            let split: usize = ProgramFilter::ALL[1..]
+                .iter()
+                .map(|&f| play_cards(game, f, "").len())
+                .sum();
+            assert_eq!(split, all.len());
+        }
+        let first = play_cards(Game::Valorant, ProgramFilter::All, "")[0];
+        assert!(play_cards(Game::Valorant, ProgramFilter::All, first.name()).contains(&first));
+        assert!(play_cards(Game::Valorant, ProgramFilter::All, "zzzz no such map").is_empty());
+    }
 }
