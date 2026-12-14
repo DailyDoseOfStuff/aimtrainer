@@ -32,8 +32,12 @@
 | T12 | `f16a213` | 6 Movement maps (52 scenarios) |
 | T13 | `f0c928d` | Target size in degrees, size tiers |
 | T14 | `562ce52` | Finder consistency, step cap, bias fixes |
+| T15 (steps 1, 2, 4, 5) | `bf69cc8` | Wide Swing Flick map (53 scenarios), per-game finder round lists, turn-round scoring, finder result saved per game profile. **Step 3 not built, see below.** |
 
 The per-task detail rows further down were written by the Antigravity agents. They were not reviewed line by line; what was checked independently is the fmt, clippy and test results above.
+
+### Stopped: T15 step 3 (per-game starting estimate)
+Built exactly as BUILD_SPEC.md says (Valorant `u_kf` ln(60), `p_kf` (ln(90/35)/4)^2; Overwatch ln(35), (ln(60/20)/4)^2). The new test `valorant_prior_pulls_toward_60` passed, but the existing test `sens_finder::tests::random_sign_player_stays_below_phase1_threshold` (Valorant, 0.40 sens, 800 DPI) failed: a player whose errors flip sign every round reached 90.4% confidence and the Phase 1 prompt at round 8. The tighter Valorant prior variance makes the posterior look more certain than the data is. Passing would mean changing a spec number (`p_kf`) or moving that test off Valorant, which hides the regression. Reverted, not committed. Needs a decision: loosen the Valorant `p_kf`, or accept and move the test to `GameId::Cs2`.
 
 ### Needs your check (not reproducible in tests)
 | Item | How | Pass if |
