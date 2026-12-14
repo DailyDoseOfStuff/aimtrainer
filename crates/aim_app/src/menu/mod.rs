@@ -598,7 +598,7 @@ fn draw_top_command_bar(
                 egui::Frame::new()
                     .fill(theme::SURFACE_CONTAINER_LOW)
                     .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(20.0)
+                    .corner_radius(10.0)
                     .inner_margin(egui::Margin::symmetric(4, 3))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -652,7 +652,7 @@ fn draw_top_command_bar(
                                     egui::Color32::TRANSPARENT
                                 })
                                 .stroke(egui::Stroke::NONE)
-                                .corner_radius(16.0);
+                                .corner_radius(10.0);
                                 if ui
                                     .add_enabled(can_switch_tabs, btn)
                                     .on_hover_text(tip)
@@ -684,7 +684,7 @@ fn draw_top_command_bar(
                         let pill_resp = egui::Frame::new()
                             .fill(theme::SURFACE_CONTAINER_LOW)
                             .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                            .corner_radius(16.0)
+                            .corner_radius(10.0)
                             .inner_margin(egui::Margin::symmetric(10, 4))
                             .show(ui, |ui| {
                                 ui.label(theme::label_md(format!(
@@ -735,7 +735,7 @@ pub fn info_pill(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(theme::SURFACE_CONTAINER_LOW)
         .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-        .corner_radius(12.0)
+        .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(theme::label_sm(text));
@@ -785,7 +785,7 @@ pub fn benchmark_status_label(kind: ScenarioKind) -> Option<String> {
 pub fn draw_benchmark_pill(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .fill(theme::SURFACE_VARIANT)
-        .corner_radius(12.0)
+        .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(theme::label_sm(text).color(theme::SECONDARY));

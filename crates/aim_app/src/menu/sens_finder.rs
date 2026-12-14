@@ -16,7 +16,7 @@ pub fn draw_sens_finder_setup(
         ui.horizontal(|ui| {
             egui::Frame::new()
                 .fill(theme::SURFACE_VARIANT)
-                .corner_radius(12.0)
+                .corner_radius(10.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.label(theme::label_sm("TWO-PHASE AI CALIBRATION"));
@@ -188,7 +188,7 @@ pub fn draw_sens_finder_phase1_prompt(
         ui.horizontal(|ui| {
             egui::Frame::new()
                 .fill(theme::SURFACE_VARIANT)
-                .corner_radius(12.0)
+                .corner_radius(10.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.label(

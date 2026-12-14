@@ -218,7 +218,7 @@ fn chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
                     theme::ON_SURFACE_VARIANT
                 }),
         )
-        .corner_radius(16.0)
+        .corner_radius(10.0)
         .min_size(egui::vec2(0.0, 28.0)),
     )
 }
@@ -368,7 +368,7 @@ pub fn draw_drills_page(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut 
                 egui::Button::new(theme::mono_sm(pill))
                     .fill(theme::SURFACE_CONTAINER_LOW)
                     .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(16.0),
+                    .corner_radius(10.0),
             )
             .on_hover_text("Edit this profile in Settings");
         if r.clicked() {

@@ -67,7 +67,7 @@ pub fn draw_programs_page(
                         theme::SURFACE_CONTAINER_LOW
                     })
                     .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                    .corner_radius(16.0);
+                    .corner_radius(10.0);
                     if ui.add(btn).clicked() {
                         d.ui_state.program_filter = filter;
                     }
@@ -282,7 +282,7 @@ pub fn draw_programs_page(
                                     theme::SURFACE_CONTAINER_LOW
                                 })
                                 .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                                .corner_radius(16.0);
+                                .corner_radius(10.0);
                             if ui.add(btn).clicked() {
                                 let stored = if tier == TargetSizeTier::Small {
                                     TargetSizeTier::Default
@@ -318,7 +318,7 @@ pub fn draw_programs_page(
                                     theme::SURFACE_CONTAINER_LOW
                                 })
                                 .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                                .corner_radius(16.0);
+                                .corner_radius(10.0);
                             if ui.add(btn).clicked() {
                                 d.ui_state.set_size_tier_for(kind, tier);
                                 d.scenario_cfg.size_tier = tier;
@@ -433,7 +433,7 @@ pub fn draw_programs_page(
                             egui::Frame::new()
                                 .fill(theme::SURFACE_CONTAINER_LOW)
                                 .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                                .corner_radius(16.0)
+                                .corner_radius(10.0)
                                 .inner_margin(egui::Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {

@@ -150,7 +150,7 @@ pub fn apply_calibre_visuals(ctx: &egui::Context) {
         visuals.faint_bg_color = SURFACE_CONTAINER_LOW;
         visuals.code_bg_color = SURFACE_CONTAINER_LOW;
         visuals.window_stroke = Stroke::new(1.0, OUTLINE_VARIANT);
-        visuals.window_corner_radius = CornerRadius::same(12);
+        visuals.window_corner_radius = CornerRadius::same(10);
         visuals.override_text_color = Some(ON_SURFACE);
         visuals.selection.bg_fill = PRIMARY;
         visuals.selection.stroke = Stroke::new(1.0, ON_PRIMARY);
@@ -159,25 +159,25 @@ pub fn apply_calibre_visuals(ctx: &egui::Context) {
         visuals.widgets.noninteractive.weak_bg_fill = SURFACE_CONTAINER_LOW;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, OUTLINE_VARIANT);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, ON_SURFACE);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(10);
 
         visuals.widgets.inactive.bg_fill = SURFACE_CONTAINER_LOW;
         visuals.widgets.inactive.weak_bg_fill = SURFACE_CONTAINER_LOW;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, OUTLINE_VARIANT);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, ON_SURFACE);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
 
         visuals.widgets.hovered.bg_fill = SURFACE_CONTAINER_HIGH;
         visuals.widgets.hovered.weak_bg_fill = SURFACE_CONTAINER;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, OUTLINE);
         visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, ON_SURFACE);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
 
         visuals.widgets.active.bg_fill = SURFACE_VARIANT;
         visuals.widgets.active.weak_bg_fill = SURFACE_CONTAINER_HIGH;
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, PRIMARY);
         visuals.widgets.active.fg_stroke = Stroke::new(1.0, PRIMARY);
-        visuals.widgets.active.corner_radius = CornerRadius::same(8);
+        visuals.widgets.active.corner_radius = CornerRadius::same(10);
 
         style.visuals = visuals;
         style.spacing.item_spacing = egui::vec2(SP_S, SP_S);
@@ -209,7 +209,7 @@ pub fn calibre_card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::U
     egui::Frame::new()
         .fill(SURFACE_CONTAINER_LOWEST)
         .stroke(Stroke::new(1.0, OUTLINE_VARIANT))
-        .corner_radius(12.0)
+        .corner_radius(10.0)
         .inner_margin(SP_L)
         .show(ui, add_contents)
         .inner
@@ -226,7 +226,7 @@ pub fn primary_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         )
         .fill(PRIMARY)
         .stroke(Stroke::NONE)
-        .corner_radius(20.0)
+        .corner_radius(10.0)
         .min_size(egui::vec2(0.0, 32.0)),
     )
 }
@@ -242,7 +242,7 @@ pub fn secondary_pill_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         )
         .fill(SURFACE_CONTAINER_LOW)
         .stroke(Stroke::new(1.0, OUTLINE_VARIANT))
-        .corner_radius(20.0)
+        .corner_radius(10.0)
         .min_size(egui::vec2(0.0, 32.0)),
     )
 }
@@ -334,7 +334,7 @@ pub fn category_badge(ui: &mut egui::Ui, category: ScenarioCategory) {
     egui::Frame::new()
         .fill(SURFACE_CONTAINER_LOW)
         .stroke(Stroke::new(1.0, OUTLINE_VARIANT))
-        .corner_radius(12.0)
+        .corner_radius(10.0)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(

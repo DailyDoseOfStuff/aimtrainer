@@ -39,7 +39,7 @@ pub fn draw_hub_page(
                 ui.horizontal(|ui| {
                     egui::Frame::new()
                         .fill(theme::SURFACE_VARIANT)
-                        .corner_radius(12.0)
+                        .corner_radius(10.0)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.label(theme::label_sm(format!(
@@ -414,7 +414,7 @@ pub fn draw_hub_page(
 fn metric_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, sub: Option<&str>) {
     egui::Frame::new()
         .fill(theme::SURFACE_CONTAINER_LOW)
-        .corner_radius(8.0)
+        .corner_radius(10.0)
         .inner_margin(theme::SP_M)
         .show(ui, |ui| {
             let inner_w = (width - theme::SP_XL).max(80.0);

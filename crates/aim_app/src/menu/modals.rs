@@ -34,7 +34,7 @@ pub fn modal(
             egui::Frame::new()
                 .fill(theme::SURFACE_CONTAINER_LOWEST)
                 .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                .corner_radius(12.0)
+                .corner_radius(10.0)
                 .inner_margin(theme::SP_XL),
         )
         .show(ctx, add_contents);

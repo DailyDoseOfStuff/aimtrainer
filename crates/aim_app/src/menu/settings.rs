@@ -102,7 +102,7 @@ fn section_nav_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Res
                     theme::ON_SURFACE_VARIANT
                 }),
         )
-        .corner_radius(8.0)
+        .corner_radius(10.0)
         .min_size(egui::vec2(0.0, 34.0)),
     )
 }
