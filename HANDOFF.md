@@ -9,15 +9,29 @@
 | Branch | `claude/project-thread-1j30n2`, started from `work/integration` at `e1c86f1` (fast-forward only; the cloud session may push only to its own branch). PR into `main`, not merged: owner playtests first. To continue locally: `git fetch origin && git checkout work/integration && git merge --ff-only origin/claude/project-thread-1j30n2`. |
 | Built | T1-T23 (table below). T15 step 3 not built. |
 | Checks at the T23 commits | `cargo fmt --check` clean; `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` clean; aim_core 186 + aim_app 111 unit tests pass (`raw_input_manager_disabled` skipped); aim_render tests compile; e2e compiles (`cargo check --tests` for the Windows target). |
-| Not run | aim_render GPU tests (no GPU adapter on Linux; 19 of them failed there before any change too), e2e (needs the game window on Windows), `launch.bat`. |
-| e2e | Last pass 138/138 was against a binary **before T13 and T14**, so e2e has not run T13-T23. Run `cargo build --release --workspace`, then e2e. |
-| Hand testing | Nobody has played or looked at this build. See "Test on Windows" below. |
+| Windows run (2026-12-14, AL-TUF-A15, at `9e3b97d`) | See "Windows test pass" below: build, fmt, clippy, aim_core 186, aim_app 113, aim_render 34 (GPU), e2e 138/138 all pass; `launch.bat` starts the app. No failures, no fixes. |
+| e2e | 138/138 on the T23 binary (covers T13-T23, incl. all 53 scenario slugs). |
+| Hand testing | Nobody has played or looked at this build. The menu/visual rows of "Test on Windows" still need a human. |
+
+### Windows test pass (2026-12-14)
+Run on this PC after `git merge --ff-only origin/claude/project-thread-1j30n2` into `work/integration` (HEAD `9e3b97d`, same as PR 4 head).
+
+| Check | Command | Result |
+|---|---|---|
+| Release build | `cargo build --release --workspace` | pass, 0 warnings |
+| Format / lint | `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings` | pass |
+| Core + app unit tests | `cargo test --workspace --exclude aim_render --no-fail-fast` | aim_core 186/186, aim_app 113/113. `raw_input_manager_disabled_spawns_nothing_and_enabled_drops_cleanly` **passed** here (failed on this PC on 12-13) |
+| GPU render tests (T20 uniforms) | `cargo test -p aim_render -- --test-threads=1` | 34/34 |
+| e2e | `cargo test --manifest-path e2e/Cargo.toml --no-fail-fast -- --test-threads=1` | lib 17, tier1 53, tier2 39, tier3 16, tier4 9, tier5 4 = 138/138 |
+| `launch.bat` smoke | run it, check process after 8 s | `aimtrainer.exe` running and responding; stopped by PID |
+| Prefs safety (T1-T4) | backed up `%APPDATA%\Calibre\user_config.json`, launched twice against it, diffed | file unchanged byte for byte, no `.bak` written. Scripted/e2e runs use no prefs path (`config.rs` ~1606), so they never touch real prefs or `scenario_history.json` |
+| Menu checklist rows | — | **not done**: computer-use could not be granted over Remote Control for `aimtrainer.exe` (not a Start-menu app). All UI rows below remain for a human |
 
 ### Test on Windows (T15-T23)
 | Where | Check |
 |---|---|
-| Build | `cargo build --release --workspace`, e2e, `launch.bat` starts the app |
-| Render tests | `cargo test -p aim_render` passes on a machine with a GPU (T20 added 4 fields to the shader uniforms) |
+| Build | **Done 12-14**: build, e2e 138/138, `launch.bat` starts the app |
+| Render tests | **Done 12-14**: `cargo test -p aim_render` 34/34 on GPU |
 | Map visuals (T20) | Play one map per family (Still, Peek, Open, Air): each has its own arena colours, grid lines readable |
 | Theme (T17) | Amber accent and grey surfaces read well; check the sizes left unchanged (24, 16, 20, 15, 17, 72) |
 | Top bar (T18) | Exactly Play, Sens Finder, Progress, Settings; app opens on Play |
