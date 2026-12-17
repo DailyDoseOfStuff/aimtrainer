@@ -223,18 +223,24 @@ impl Drill {
         self.ow.as_ref()?.p.archetypes.get(o.arch)
     }
 
-    /// The bot's own hitbox: its archetype's (slide lowers the head), else the profile's.
+    /// The bot's own hitbox: its archetype's (slide lowers the head), else the profile's,
+    /// scaled by any runtime `target_size_scale`.
     pub(super) fn hb(&self, b: &Bot) -> Hitbox {
-        let Some(o) = &b.ow else {
-            return self.hitbox;
+        let mut h = match b.ow.as_ref().and_then(|o| self.arch(o).map(|a| (o, a))) {
+            Some((o, a)) => {
+                let mut h = a.hitbox;
+                if let Some(y) = o.head_override {
+                    h.body_height *= y / h.head_y;
+                    h.head_y = y;
+                }
+                h
+            }
+            None => self.hitbox,
         };
-        let Some(a) = self.arch(o) else {
-            return self.hitbox;
-        };
-        let mut h = a.hitbox;
-        if let Some(y) = o.head_override {
-            h.body_height *= y / h.head_y;
-            h.head_y = y;
+        let scale = self.custom.sanitized_target_size_scale();
+        if (scale - 1.0).abs() > 1e-9 {
+            h.head_radius *= scale;
+            h.body_radius *= scale;
         }
         h
     }
@@ -545,11 +551,11 @@ impl Drill {
             };
             match role {
                 Role::Strafe => {
-                    let speed_scale = if kind == DrillKind::AerialTrack {
+                    let speed_scale = (if kind == DrillKind::AerialTrack {
                         knob
                     } else {
                         1.0
-                    };
+                    }) * self.custom.sanitized_strafe_speed_scale();
                     params.run_speed *= speed_scale;
                     match a.ability {
                         Ability::Flight {

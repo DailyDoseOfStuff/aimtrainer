@@ -116,6 +116,10 @@ impl DrillUi {
         &self.profiles[game_idx(game)]
     }
 
+    pub fn profile_mut(&mut self, game: Game) -> &mut GameProfile {
+        &mut self.profiles[game_idx(game)]
+    }
+
     /// Picks the Overwatch hitscan weapon (`None` = each drill's default) and saves it.
     pub fn set_weapon(&mut self, game: Game, weapon: Option<String>) {
         let p = &mut self.profiles[game_idx(game)];
@@ -185,12 +189,17 @@ fn draw_status(ui: &mut egui::Ui, status: &[String]) {
 }
 
 /// Settings section: both game profiles, editable, with cm/360 and debounced autosave.
-pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
+pub fn draw_profiles_card(
+    ui: &mut egui::Ui,
+    d: &mut UiDrawContext<'_>,
+    res: &mut UiFrameResult,
+) {
     let dui = &mut d.ui_state.drill;
+    let mut synced_profiles: Vec<(Game, f64, f64, f64)> = Vec::new();
     calibre_card(ui, |ui| {
-        ui.label(theme::headline_sm("Game Profiles (Drills)"));
+        ui.label(theme::headline_sm("Game Profiles (Valorant & Overwatch 2)"));
         ui.label(theme::body_sm(
-            "cm/360 = 360 / (dpi × sens × yaw) × 2.54. Used only by drills.",
+            "cm/360 = 360 / (dpi × sens × yaw) × 2.54. Persists per game and stays synced across drills and scenarios.",
         ));
         let mut weapon_pick = None;
         for p in &mut dui.profiles {
@@ -312,6 +321,7 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
                 });
             if changed {
                 dui.pending_save[game_idx(p.game)] = true;
+                synced_profiles.push((p.game, p.sens, p.dpi, p.fov_h));
             }
         }
         if let Some(w) = weapon_pick {
@@ -337,9 +347,34 @@ pub fn draw_profiles_card(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>) {
         {
             dui.pending_save = [false; 2];
             dui.save_profiles();
+            res.prefs_changed = true;
         }
         draw_status(ui, &dui.status);
     });
+    for (game, sens, dpi, fov_h) in synced_profiles {
+        let game_id = match game {
+            Game::Valorant => aim_core::sensitivity::GameId::Valorant,
+            Game::Overwatch => aim_core::sensitivity::GameId::Overwatch,
+        };
+        let key = game_id.cli_name().to_string();
+        let entry = d
+            .game_profiles
+            .entry(key)
+            .or_insert_with(|| crate::config::GameProfileEntry::default_for_game(game_id));
+        entry.in_game_sens = sens;
+        entry.dpi = dpi;
+        entry.fov_deg = fov_h;
+        if d.sens_cfg.game.cli_name() == game_id.cli_name()
+            && d.ui_state.drill.hud.is_none()
+            && d.ui_state.finder_session.is_none()
+        {
+            d.sens_cfg.in_game_sens = sens;
+            d.sens_cfg.dpi = dpi;
+            d.sens_cfg.fov_deg = fov_h;
+            res.sens_changed = true;
+        }
+        res.prefs_changed = true;
+    }
 }
 
 /// Weapon picker entries: `(None, "Drill default")` then each profile weapon; empty when

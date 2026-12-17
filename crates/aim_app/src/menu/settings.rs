@@ -1,7 +1,9 @@
 use super::{Breakpoint, UiAction, UiDrawContext, UiFrameResult};
 use crate::audio::AudioConfig;
-use crate::config::{HudMode, UiScaleSetting};
+use crate::config::{GameProfileEntry, HudMode, UiScaleSetting, switch_game_profile};
 use crate::theme::{self, calibre_card, secondary_pill_button};
+use aim_core::profile::Game;
+use aim_core::scenario::PlayerBoundsMode;
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
@@ -35,6 +37,7 @@ pub enum SettingsSection {
     #[default]
     Sensitivity,
     Profiles,
+    Customization,
     Video,
     Crosshair,
     Hud,
@@ -43,9 +46,10 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         Self::Sensitivity,
         Self::Profiles,
+        Self::Customization,
         Self::Video,
         Self::Crosshair,
         Self::Hud,
@@ -57,6 +61,7 @@ impl SettingsSection {
         match self {
             Self::Sensitivity => "Sensitivity",
             Self::Profiles => "Game profiles",
+            Self::Customization => "Gameplay & Custom",
             Self::Video => "Video & display",
             Self::Crosshair => "Crosshair",
             Self::Hud => "HUD",
@@ -67,8 +72,9 @@ impl SettingsSection {
 
     pub fn blurb(self) -> &'static str {
         match self {
-            Self::Sensitivity => "Free-play sens, cm/360, ADS and the sens randomizer.",
-            Self::Profiles => "Per-game drill sens, DPI, FOV and cm/360.",
+            Self::Sensitivity => "Per-game sens, cm/360, ADS and the sens randomizer.",
+            Self::Profiles => "VALORANT & Overwatch 2 profiles synced across drills and scenarios.",
+            Self::Customization => "Target size, strafe speed, round duration, free movement & arena bounds.",
             Self::Video => "Display, frame rate, FOV and arena look.",
             Self::Crosshair => "Shape, colour and size, with a live preview.",
             Self::Hud => "How much the in-run HUD shows.",
@@ -244,7 +250,25 @@ fn draw_section(
                 draw_randomizer_section(ui, d, res);
             });
         }
-        SettingsSection::Profiles => super::drills::draw_profiles_card(ui, d),
+        SettingsSection::Profiles => super::drills::draw_profiles_card(ui, d, res),
+        SettingsSection::Customization => {
+            calibre_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_header(ui, "Gameplay & Customization", true, || {
+                    d.scenario_cfg.target_size_scale = 1.0;
+                    d.scenario_cfg.strafe_speed_scale = 1.0;
+                    d.scenario_cfg.duration_secs = 60.0;
+                    d.scenario_cfg.allow_free_movement = false;
+                    d.scenario_cfg.target_count_override = None;
+                    d.scenario_cfg.bounds_mode = PlayerBoundsMode::OpenArena;
+                    d.scenario_cfg.varied_target_sizes = false;
+                    *d.show_boundary_walls = true;
+                    d.ui_state.countdown_secs = 3.0;
+                    res.prefs_changed = true;
+                });
+                draw_customization_section(ui, d, res);
+            });
+        }
         SettingsSection::Video => {
             calibre_card(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -389,13 +413,24 @@ fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &
                                 .selectable_value(d.selected_game_idx, idx, preset.display_name())
                                 .clicked()
                             {
-                                d.sens_cfg.game = match preset {
+                                let prev_game = d.sens_cfg.game;
+                                let next_game = match preset {
                                     GameId::RainbowSixSiege { .. } => GameId::RainbowSixSiege {
                                         multiplier: *d.r6_mult,
                                     },
                                     other => *other,
                                 };
+                                switch_game_profile(
+                                    d.game_profiles,
+                                    prev_game,
+                                    next_game,
+                                    d.sens_cfg,
+                                    d.r6_mult,
+                                    &mut d.ui_state.weapon,
+                                    d.crosshair_builder,
+                                );
                                 res.sens_changed = true;
+                                res.prefs_changed = true;
                             }
                         }
                     });
@@ -478,7 +513,283 @@ fn draw_sensitivity_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &
                 }
                 ui.end_row();
             });
+
+        // Keep active game's persistent profile & drill profile in sync whenever sensitivity edits occur.
+        if res.sens_changed {
+            let active_key = d.sens_cfg.game.cli_name().to_string();
+            d.game_profiles.insert(
+                active_key,
+                GameProfileEntry::from_active(
+                    d.sens_cfg,
+                    *d.r6_mult,
+                    d.ui_state.weapon,
+                    *d.crosshair_builder,
+                ),
+            );
+            let drill_game = match d.sens_cfg.game {
+                GameId::Valorant => Some(Game::Valorant),
+                GameId::Overwatch => Some(Game::Overwatch),
+                _ => None,
+            };
+            if let Some(g) = drill_game {
+                let dp = d.ui_state.drill.profile_mut(g);
+                dp.sens = d.sens_cfg.in_game_sens;
+                dp.dpi = d.sens_cfg.dpi;
+                if g == Game::Overwatch {
+                    dp.fov_h = d.sens_cfg.fov_deg.clamp(80.0, 103.0);
+                }
+                let idx = if g == Game::Valorant { 0 } else { 1 };
+                d.ui_state.drill.pending_save[idx] = true;
+            }
+        }
+
+        ui.add_space(theme::SP_M);
+        ui.label(theme::label_md("Quick Switch Per-Game Profiles"));
+        ui.label(
+            theme::body_sm(
+                "Each game saves its own sensitivity, DPI, FOV, ADS, weapon, and crosshair independently.",
+            )
+            .color(theme::ON_SURFACE_VARIANT),
+        );
+        ui.add_space(theme::SP_XS);
+        ui.horizontal_wrapped(|ui| {
+            for quick_game in [GameId::Valorant, GameId::Overwatch, GameId::Cs2, GameId::ApexLegends] {
+                let is_active = d.sens_cfg.game.cli_name() == quick_game.cli_name();
+                let entry = d
+                    .game_profiles
+                    .get(quick_game.cli_name())
+                    .cloned()
+                    .unwrap_or_else(|| GameProfileEntry::default_for_game(quick_game));
+                let cm = if is_active {
+                    d.sens_cfg.cm_per_360()
+                } else {
+                    entry.cm_per_360(quick_game)
+                };
+                let label = format!(
+                    "{} ({:.3} · {:.1}cm)",
+                    quick_game.display_name(),
+                    if is_active { d.sens_cfg.in_game_sens } else { entry.in_game_sens },
+                    cm
+                );
+                let btn = egui::Button::selectable(is_active, theme::label_sm(label))
+                    .corner_radius(10.0);
+                if ui.add(btn).clicked() && !is_active {
+                    let prev_game = d.sens_cfg.game;
+                    switch_game_profile(
+                        d.game_profiles,
+                        prev_game,
+                        quick_game,
+                        d.sens_cfg,
+                        d.r6_mult,
+                        &mut d.ui_state.weapon,
+                        d.crosshair_builder,
+                    );
+                    if let Some(idx) = GameId::ALL_PRESETS
+                        .iter()
+                        .position(|g| g.cli_name() == quick_game.cli_name())
+                    {
+                        *d.selected_game_idx = idx;
+                    }
+                    res.sens_changed = true;
+                    res.prefs_changed = true;
+                }
+            }
+        });
     });
+}
+
+fn draw_customization_section(
+    ui: &mut egui::Ui,
+    d: &mut UiDrawContext<'_>,
+    res: &mut UiFrameResult,
+) {
+    egui::Grid::new("settings_custom_grid")
+        .num_columns(2)
+        .spacing([theme::SP_M, theme::SP_S])
+        .show(ui, |ui| {
+            ui.label("Target Size Scale")
+                .on_hover_text("Scales target & hitbox sizes across scenarios and drills (1.0x = default).");
+            ui.vertical(|ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut d.scenario_cfg.target_size_scale, 0.4..=2.5)
+                            .fixed_decimals(2)
+                            .suffix("x"),
+                    )
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, val) in [
+                        ("0.45x Micro", 0.45_f64),
+                        ("0.65x Small", 0.65),
+                        ("1.0x Default", 1.0),
+                        ("1.5x Large", 1.5),
+                        ("2.0x Giant", 2.0),
+                    ] {
+                        let active = (d.scenario_cfg.target_size_scale - val).abs() < 0.02;
+                        if ui.selectable_label(active, label).clicked() {
+                            d.scenario_cfg.target_size_scale = val;
+                            res.prefs_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.end_row();
+
+            ui.label("Mixed Target Sizes")
+                .on_hover_text("Spawn targets in a mix of sizes (0.55x to 1.85x) simultaneously in any scenario.");
+            if ui
+                .checkbox(
+                    &mut d.scenario_cfg.varied_target_sizes,
+                    "Spawn mixed small / medium / large targets at once",
+                )
+                .changed()
+            {
+                res.prefs_changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Strafe / Bot Speed")
+                .on_hover_text("Multiplier for target & drill bot movement speed (0.25x to 2.5x).");
+            ui.vertical(|ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut d.scenario_cfg.strafe_speed_scale, 0.25..=2.5)
+                            .fixed_decimals(2)
+                            .suffix("x"),
+                    )
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, val) in [
+                        ("0.5x Slow", 0.5_f64),
+                        ("1.0x Normal", 1.0),
+                        ("1.5x Fast", 1.5),
+                        ("2.0x Hyper", 2.0),
+                    ] {
+                        let active = (d.scenario_cfg.strafe_speed_scale - val).abs() < 0.02;
+                        if ui.selectable_label(active, label).clicked() {
+                            d.scenario_cfg.strafe_speed_scale = val;
+                            res.prefs_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.end_row();
+
+            ui.label("Round Duration")
+                .on_hover_text("Duration of each scenario or drill round in seconds.");
+            ui.vertical(|ui| {
+                if ui
+                    .add(
+                        egui::Slider::new(&mut d.scenario_cfg.duration_secs, 10.0..=180.0)
+                            .step_by(5.0)
+                            .suffix(" s"),
+                    )
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for secs in [15.0_f64, 30.0, 60.0, 90.0, 120.0] {
+                        let active = (d.scenario_cfg.duration_secs - secs).abs() < 0.5;
+                        if ui
+                            .selectable_label(active, format!("{}s", secs as u32))
+                            .clicked()
+                        {
+                            d.scenario_cfg.duration_secs = secs;
+                            res.prefs_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.end_row();
+
+            ui.label("Pre-Round Countdown")
+                .on_hover_text("Countdown before the timer starts (0s = instant start).");
+            if ui
+                .add(
+                    egui::Slider::new(&mut d.ui_state.countdown_secs, 0.0..=5.0)
+                        .step_by(1.0)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                res.prefs_changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Target Count Override")
+                .on_hover_text("Override simultaneous target count for scenarios (leave unchecked for map default).");
+            ui.horizontal(|ui| {
+                let mut custom_on = d.scenario_cfg.target_count_override.is_some();
+                if ui.checkbox(&mut custom_on, "Custom").changed() {
+                    d.scenario_cfg.target_count_override = if custom_on { Some(3) } else { None };
+                    res.prefs_changed = true;
+                }
+                if let Some(ref mut count) = d.scenario_cfg.target_count_override
+                    && ui
+                        .add(egui::DragValue::new(count).range(1..=12))
+                        .changed()
+                {
+                    res.prefs_changed = true;
+                }
+            });
+            ui.end_row();
+
+            ui.label("Free Movement (WASD)")
+                .on_hover_text("Enable WASD/Space/Crouch movement even on static or standing scenarios.");
+            if ui
+                .checkbox(
+                    &mut d.scenario_cfg.allow_free_movement,
+                    "Allow WASD on all scenarios",
+                )
+                .changed()
+            {
+                res.prefs_changed = true;
+            }
+            ui.end_row();
+
+            ui.label("Strafe & Peek Bounds")
+                .on_hover_text("Open Arena lets you move freely across the full room; Walled Zone keeps a compact box with visible walls.");
+            ui.horizontal_wrapped(|ui| {
+                for mode in PlayerBoundsMode::ALL {
+                    let selected = d.scenario_cfg.bounds_mode == mode;
+                    if ui
+                        .selectable_label(selected, mode.label())
+                        .on_hover_text(match mode {
+                            PlayerBoundsMode::OpenArena => {
+                                "Move freely across the entire visible room with solid cover collision."
+                            }
+                            PlayerBoundsMode::WalledZone => {
+                                "Stay inside a compact strafe/peek box with visible perimeter walls."
+                            }
+                        })
+                        .clicked()
+                    {
+                        d.scenario_cfg.bounds_mode = mode;
+                        res.prefs_changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+
+            if d.scenario_cfg.bounds_mode == PlayerBoundsMode::WalledZone {
+                ui.label("Show Boundary Walls")
+                    .on_hover_text("Render visible perimeter walls around the Walled Zone so there are no invisible barriers.");
+                if ui
+                    .checkbox(d.show_boundary_walls, "Render visible zone walls")
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+                ui.end_row();
+            }
+        });
 }
 
 fn draw_ads_section(ui: &mut egui::Ui, d: &mut UiDrawContext<'_>, res: &mut UiFrameResult) {

@@ -394,74 +394,88 @@ pub fn draw_programs_page(
                 ui.add_space(theme::SP_S);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::label_md("Target Size:"));
-                    if kind == ScenarioKind::Microshot {
-                        let tiers = [
-                            (TargetSizeTier::Standard, "1.0°"),
-                            (TargetSizeTier::Small, "0.64° (Default)"),
-                            (TargetSizeTier::FarMicro, "0.45°"),
-                        ];
-                        for (tier, label) in tiers {
-                            let selected = match active_tier {
-                                TargetSizeTier::Default => tier == TargetSizeTier::Small,
-                                other => other == tier,
-                            };
-                            let btn =
-                                egui::Button::new(theme::label_sm(label).color(if selected {
-                                    theme::ON_PRIMARY
-                                } else {
-                                    theme::ON_SURFACE_VARIANT
-                                }))
-                                .fill(if selected {
-                                    theme::PRIMARY
-                                } else {
-                                    theme::SURFACE_CONTAINER_LOW
-                                })
-                                .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                                .corner_radius(10.0);
-                            if ui.add(btn).clicked() {
-                                let stored = if tier == TargetSizeTier::Small {
-                                    TargetSizeTier::Default
-                                } else {
-                                    tier
-                                };
-                                d.ui_state.set_size_tier_for(kind, stored);
-                                d.scenario_cfg.size_tier = stored;
-                            }
-                        }
-                    } else {
-                        let native_deg =
-                            kind.effective_angular_diameter_deg(TargetSizeTier::Default);
-                        for (tier, label) in [
-                            (
-                                TargetSizeTier::Default,
-                                format!("Default ({native_deg:.2}°)"),
-                            ),
-                            (TargetSizeTier::Standard, "1.0°".to_string()),
-                            (TargetSizeTier::Small, "0.64°".to_string()),
-                            (TargetSizeTier::FarMicro, "0.45°".to_string()),
-                        ] {
-                            let selected = active_tier == tier;
-                            let btn =
-                                egui::Button::new(theme::label_sm(label).color(if selected {
-                                    theme::ON_PRIMARY
-                                } else {
-                                    theme::ON_SURFACE_VARIANT
-                                }))
-                                .fill(if selected {
-                                    theme::PRIMARY
-                                } else {
-                                    theme::SURFACE_CONTAINER_LOW
-                                })
-                                .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
-                                .corner_radius(10.0);
-                            if ui.add(btn).clicked() {
-                                d.ui_state.set_size_tier_for(kind, tier);
-                                d.scenario_cfg.size_tier = tier;
-                            }
+                    let native_deg =
+                        kind.effective_angular_diameter_deg(TargetSizeTier::Default);
+                    for (tier, label) in [
+                        (
+                            TargetSizeTier::Default,
+                            format!("Default ({native_deg:.2}°)"),
+                        ),
+                        (TargetSizeTier::Micro, "Micro 0.35°".to_string()),
+                        (TargetSizeTier::FarMicro, "Far Micro 0.45°".to_string()),
+                        (TargetSizeTier::Small, "Small 0.64°".to_string()),
+                        (TargetSizeTier::Standard, "Std 1.0°".to_string()),
+                        (TargetSizeTier::Large, "Large 2.2°".to_string()),
+                        (TargetSizeTier::Giant, "Giant 4.6°".to_string()),
+                    ] {
+                        let selected = active_tier == tier;
+                        let btn =
+                            egui::Button::new(theme::label_sm(label).color(if selected {
+                                theme::ON_PRIMARY
+                            } else {
+                                theme::ON_SURFACE_VARIANT
+                            }))
+                            .fill(if selected {
+                                theme::PRIMARY
+                            } else {
+                                theme::SURFACE_CONTAINER_LOW
+                            })
+                            .stroke(egui::Stroke::new(1.0, theme::OUTLINE_VARIANT))
+                            .corner_radius(10.0);
+                        if ui.add(btn).clicked() {
+                            d.ui_state.set_size_tier_for(kind, tier);
+                            d.scenario_cfg.size_tier = tier;
                         }
                     }
                 });
             }
+            ui.add_space(theme::SP_S);
+            ui.separator();
+            ui.add_space(theme::SP_XS);
+            ui.label(theme::label_md("Quick Customize"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::body_sm("Size:"));
+                for (lbl, val) in [("0.75x", 0.75_f64), ("1.0x", 1.0), ("1.5x", 1.5), ("2.0x", 2.0)] {
+                    let active = (d.scenario_cfg.target_size_scale - val).abs() < 0.02;
+                    if ui.selectable_label(active, lbl).clicked() {
+                        d.scenario_cfg.target_size_scale = val;
+                        res.prefs_changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::body_sm("Speed:"));
+                for (lbl, val) in [("0.5x Slow", 0.5_f64), ("1.0x", 1.0), ("1.5x Fast", 1.5), ("2.0x Hyper", 2.0)] {
+                    let active = (d.scenario_cfg.strafe_speed_scale - val).abs() < 0.02;
+                    if ui.selectable_label(active, lbl).clicked() {
+                        d.scenario_cfg.strafe_speed_scale = val;
+                        res.prefs_changed = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::body_sm("Time:"));
+                for secs in [15.0_f64, 30.0, 60.0, 90.0] {
+                    let active = (d.scenario_cfg.duration_secs - secs).abs() < 0.5;
+                    if ui.selectable_label(active, format!("{}s", secs as u32)).clicked() {
+                        d.scenario_cfg.duration_secs = secs;
+                        res.prefs_changed = true;
+                    }
+                }
+                if ui
+                    .checkbox(&mut d.scenario_cfg.varied_target_sizes, "Mixed Sizes")
+                    .on_hover_text("Spawn a mix of small, medium, and large targets simultaneously.")
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+                if ui
+                    .checkbox(&mut d.scenario_cfg.allow_free_movement, "Free WASD")
+                    .changed()
+                {
+                    res.prefs_changed = true;
+                }
+            });
             ui.add_space(theme::SP_M);
             ui.horizontal_wrapped(|ui| {
                 if primary_pill_button(ui, "Play").clicked() {
@@ -512,9 +526,22 @@ pub fn draw_programs_page(
                 if ui.small_button("Flick Pack").clicked() {
                     d.ui_state.set_mode_pack(&[
                         ScenarioKind::Gridshot,
+                        ScenarioKind::GridshotBig,
+                        ScenarioKind::GridshotSmall,
+                        ScenarioKind::GridshotMultiSize,
+                        ScenarioKind::GridshotLongRange,
                         ScenarioKind::Flick,
                         ScenarioKind::Sixshot,
                         ScenarioKind::Spidershot,
+                    ]);
+                }
+                if ui.small_button("Strafe Pack").clicked() {
+                    d.ui_state.set_mode_pack(&[
+                        ScenarioKind::SlowStrafes,
+                        ScenarioKind::MediumStrafes,
+                        ScenarioKind::RapidStrafes,
+                        ScenarioKind::Strafetrack,
+                        ScenarioKind::CloseFastStrafes,
                     ]);
                 }
                 if ui.small_button("TacFPS").clicked() {

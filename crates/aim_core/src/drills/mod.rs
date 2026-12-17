@@ -27,12 +27,55 @@ use crate::formats::BrushMesh;
 use crate::hit::{Collider, HitZone, Ray, intersect_aabb, intersect_capsule, intersect_sphere};
 use crate::movement::Mover;
 use crate::profile::{Game, GameProfile, Hitbox, PeekParams};
-use crate::scenario::{BotArchetype, CategoryGroup, TargetState};
+use crate::scenario::{BotArchetype, CategoryGroup, PlayerBoundsMode, TargetState};
 
 pub const EYE_HEIGHT: f64 = 1.6;
 pub const MAX_LEVEL: u8 = 10;
-/// Player is clamped to this half-extent box (x, z) around the origin.
+/// Focused practice-lane half-extent box (x, z) around the origin (used in `PlayerBoundsMode::WalledZone`).
 pub const PLAYER_BOX: DVec2 = DVec2::new(3.0, 2.0);
+/// Visible arena room bounds for drills (`[min, max]` in metres).
+pub const DRILL_ARENA_MIN: [f32; 3] = [-30.0, 0.0, -34.0];
+pub const DRILL_ARENA_MAX: [f32; 3] = [30.0, 10.0, 8.0];
+/// Player collision radius against arena walls and cover boxes (m).
+const DRILL_PLAYER_RADIUS: f64 = 0.35;
+
+/// Runtime customization options applied to any drill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrillCustomConfig {
+    pub strafe_speed_scale: f64,
+    pub target_size_scale: f64,
+    pub bounds_mode: PlayerBoundsMode,
+    pub show_boundary_walls: bool,
+}
+
+impl Default for DrillCustomConfig {
+    fn default() -> Self {
+        Self {
+            strafe_speed_scale: 1.0,
+            target_size_scale: 1.0,
+            bounds_mode: PlayerBoundsMode::OpenArena,
+            show_boundary_walls: true,
+        }
+    }
+}
+
+impl DrillCustomConfig {
+    pub fn sanitized_strafe_speed_scale(&self) -> f64 {
+        if self.strafe_speed_scale.is_finite() {
+            self.strafe_speed_scale.clamp(0.25, 3.0)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn sanitized_target_size_scale(&self) -> f64 {
+        if self.target_size_scale.is_finite() {
+            self.target_size_scale.clamp(0.35, 2.5)
+        } else {
+            1.0
+        }
+    }
+}
 // shortcut: one fixed fire interval for all hitscan drills; move to profile if weapons matter.
 const HITSCAN_INTERVAL: f64 = 0.1;
 const MULTI_TAP_WAVE: usize = 3;
@@ -886,6 +929,7 @@ pub struct Drill {
     multi_flagged: bool,
     /// Overwatch hitscan drills: data, weapon and arena.
     ow: Option<overwatch::OwState>,
+    custom: DrillCustomConfig,
     stats: Stats,
 }
 
@@ -971,6 +1015,7 @@ impl Drill {
             peek_params: None,
             multi_flagged: false,
             ow: None,
+            custom: DrillCustomConfig::default(),
             stats: Stats::default(),
         };
         d.peek_params = d.profile.peek_params();
@@ -1051,8 +1096,61 @@ impl Drill {
     pub fn cover(&self) -> &[(DVec3, DVec3)] {
         &self.cover
     }
+    /// Apply runtime customization (strafe speed, target size, movement bounds & boundary walls).
+    pub fn with_custom(mut self, custom: DrillCustomConfig) -> Self {
+        self.custom = custom;
+        self.rebuild_targets();
+        self
+    }
+
+    pub fn set_custom(&mut self, custom: DrillCustomConfig) {
+        self.custom = custom;
+        self.rebuild_targets();
+    }
+
+    pub fn custom(&self) -> DrillCustomConfig {
+        self.custom
+    }
+
+    /// Visible room bounds `[min, max]` for the renderer, matching the player's OpenArena limits.
+    pub fn arena_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (DRILL_ARENA_MIN, DRILL_ARENA_MAX)
+    }
+
+    /// Visible boundary walls for `WalledZone` mode so the player never hits an invisible barrier.
+    fn boundary_wall_boxes(&self) -> Vec<(DVec3, DVec3)> {
+        if self.custom.bounds_mode != PlayerBoundsMode::WalledZone
+            || !self.custom.show_boundary_walls
+        {
+            return Vec::new();
+        }
+        let (lo, hi) = self.player_box();
+        let pad = DRILL_PLAYER_RADIUS;
+        let t = 0.16;
+        let x0 = lo.x - pad;
+        let x1 = hi.x + pad;
+        let z0 = lo.y - pad;
+        let z1 = hi.y + pad;
+        let side_h = 2.4;
+        let front_rail_h = 0.95; // low rail on the target-facing side so bots remain visible
+        vec![
+            // Left boundary wall
+            (DVec3::new(x0 - t, 0.0, z0 - t), DVec3::new(x0, side_h, z1 + t)),
+            // Right boundary wall
+            (DVec3::new(x1, 0.0, z0 - t), DVec3::new(x1 + t, side_h, z1 + t)),
+            // Back boundary wall (+z)
+            (DVec3::new(x0, 0.0, z1), DVec3::new(x1, side_h, z1 + t)),
+            // Front low rail (-z)
+            (DVec3::new(x0, 0.0, z0 - t), DVec3::new(x1, front_rail_h, z0)),
+        ]
+    }
+
     pub fn cover_meshes(&self) -> Vec<BrushMesh> {
-        self.cover.iter().map(|&(a, b)| box_mesh(a, b)).collect()
+        let mut meshes: Vec<BrushMesh> = self.cover.iter().map(|&(a, b)| box_mesh(a, b)).collect();
+        for (a, b) in self.boundary_wall_boxes() {
+            meshes.push(box_mesh(a, b));
+        }
+        meshes
     }
 
     fn is_valorant(&self) -> bool {
@@ -1278,6 +1376,42 @@ impl Drill {
                 *v = 0.0;
             }
         }
+        // Resolve solid AABB collision against cover walls so the player slides along them
+        // instead of clipping through cover in OpenArena mode.
+        let pad = DRILL_PLAYER_RADIUS;
+        for &(mn, mx) in &self.cover {
+            if self.player.pos.y + EYE_HEIGHT < mn.y || self.player.pos.y > mx.y {
+                continue;
+            }
+            let min_bx = mn.x - pad;
+            let max_bx = mx.x + pad;
+            let min_bz = mn.z - pad;
+            let max_bz = mx.z + pad;
+            if self.player.pos.x > min_bx
+                && self.player.pos.x < max_bx
+                && self.player.pos.z > min_bz
+                && self.player.pos.z < max_bz
+            {
+                let dx_lo = self.player.pos.x - min_bx;
+                let dx_hi = max_bx - self.player.pos.x;
+                let dz_lo = self.player.pos.z - min_bz;
+                let dz_hi = max_bz - self.player.pos.z;
+                let min_pen = dx_lo.min(dx_hi).min(dz_lo).min(dz_hi);
+                if (min_pen - dx_lo).abs() < 1e-12 {
+                    self.player.pos.x = min_bx;
+                    self.player.vel.x = self.player.vel.x.min(0.0);
+                } else if (min_pen - dx_hi).abs() < 1e-12 {
+                    self.player.pos.x = max_bx;
+                    self.player.vel.x = self.player.vel.x.max(0.0);
+                } else if (min_pen - dz_lo).abs() < 1e-12 {
+                    self.player.pos.z = min_bz;
+                    self.player.vel.z = self.player.vel.z.min(0.0);
+                } else {
+                    self.player.pos.z = max_bz;
+                    self.player.vel.z = self.player.vel.z.max(0.0);
+                }
+            }
+        }
         if let Some(mp) = self.profile.moving_penalty {
             if self.player.horizontal_speed() > mp.still_speed {
                 self.moved_since_spawn = true;
@@ -1297,11 +1431,22 @@ impl Drill {
     }
 
     /// Player feet limits (min, max) on the ground plane (x, z).
-    fn player_box(&self) -> (DVec2, DVec2) {
-        if self.kind.is_holder() {
-            (DVec2::new(-0.3, -0.8), DVec2::new(3.0, 1.0))
-        } else {
-            (-PLAYER_BOX, PLAYER_BOX)
+    pub fn player_box(&self) -> (DVec2, DVec2) {
+        match self.custom.bounds_mode {
+            PlayerBoundsMode::OpenArena => {
+                let pad = DRILL_PLAYER_RADIUS;
+                (
+                    DVec2::new(f64::from(DRILL_ARENA_MIN[0]) + pad, f64::from(DRILL_ARENA_MIN[2]) + pad),
+                    DVec2::new(f64::from(DRILL_ARENA_MAX[0]) - pad, f64::from(DRILL_ARENA_MAX[2]) - pad),
+                )
+            }
+            PlayerBoundsMode::WalledZone => {
+                if self.kind.is_holder() {
+                    (DVec2::new(-0.3, -0.8), DVec2::new(3.0, 1.0))
+                } else {
+                    (-PLAYER_BOX, PLAYER_BOX)
+                }
+            }
         }
     }
 
@@ -1369,7 +1514,8 @@ impl Drill {
             let rng = &mut self.rng;
             let b = &mut self.bots[i];
             b.timer -= dt;
-            let params = m;
+            let mut params = m;
+            params.run_speed *= self.custom.sanitized_strafe_speed_scale();
             let (wish, jump) = match self.kind {
                 DrillKind::CounterStrafeClick | DrillKind::MicroFlick | DrillKind::MultiTap => {
                     (DVec2::ZERO, false)
@@ -2543,6 +2689,120 @@ mod tests {
             "crouch speed {} should be slower than stand {}",
             crouch.player_speed(),
             stand.player_speed()
+        );
+    }
+
+    #[test]
+    fn open_arena_mode_allows_wide_movement_past_old_confined_box() {
+        let profile = GameProfile::default_for(Game::Valorant);
+        let mut drill = Drill::new(DrillKind::CorridorPeek, profile, 1, 99, 60.0);
+        assert_eq!(drill.custom().bounds_mode, PlayerBoundsMode::OpenArena);
+        let input = DrillInput {
+            forward: false,
+            back: false,
+            left: false,
+            right: true,
+            jump: false,
+            crouch: false,
+            fire: false,
+            aim: Ray::new(DVec3::ZERO, DVec3::NEG_Z),
+        };
+        // Strafe right for 2.5 seconds; old PLAYER_BOX clamped at x = 3.0m
+        for _ in 0..250 {
+            drill.tick(0.01, &input);
+        }
+        assert!(
+            drill.eye().x > 5.0,
+            "OpenArena should not lock player inside old 3m box; got x={}",
+            drill.eye().x
+        );
+    }
+
+    #[test]
+    fn walled_zone_mode_emits_visible_perimeter_walls_around_clamp_box() {
+        let profile = GameProfile::default_for(Game::Valorant);
+        let base_drill = Drill::new(DrillKind::CounterStrafeClick, profile.clone(), 1, 7, 60.0);
+        let base_meshes = base_drill.cover_meshes().len();
+
+        let walled_drill = Drill::new(DrillKind::CounterStrafeClick, profile.clone(), 1, 7, 60.0)
+            .with_custom(DrillCustomConfig {
+                bounds_mode: PlayerBoundsMode::WalledZone,
+                show_boundary_walls: true,
+                ..DrillCustomConfig::default()
+            });
+        let walled_meshes = walled_drill.cover_meshes();
+        assert_eq!(
+            walled_meshes.len(),
+            base_meshes + 4,
+            "WalledZone with show_boundary_walls should emit 4 visible perimeter walls"
+        );
+
+        let hidden_walls =
+            Drill::new(DrillKind::CounterStrafeClick, profile, 1, 7, 60.0).with_custom(
+                DrillCustomConfig {
+                    bounds_mode: PlayerBoundsMode::WalledZone,
+                    show_boundary_walls: false,
+                    ..DrillCustomConfig::default()
+                },
+            );
+        assert_eq!(hidden_walls.cover_meshes().len(), base_meshes);
+    }
+
+    #[test]
+    fn drill_custom_scales_bot_strafe_speed_and_hitbox_size() {
+        let profile = GameProfile::default_for(Game::Overwatch);
+        let mut slow = Drill::new(DrillKind::ReactiveStrafe, profile.clone(), 1, 123, 60.0)
+            .with_custom(DrillCustomConfig {
+                strafe_speed_scale: 0.5,
+                target_size_scale: 1.0,
+                ..DrillCustomConfig::default()
+            });
+        let mut fast = Drill::new(DrillKind::ReactiveStrafe, profile, 1, 123, 60.0).with_custom(
+            DrillCustomConfig {
+                strafe_speed_scale: 2.0,
+                target_size_scale: 1.5,
+                ..DrillCustomConfig::default()
+            },
+        );
+        let idle = DrillInput {
+            forward: false,
+            back: false,
+            left: false,
+            right: false,
+            jump: false,
+            crouch: false,
+            fire: false,
+            aim: Ray::new(DVec3::ZERO, DVec3::NEG_Z),
+        };
+        for _ in 0..100 {
+            if !slow.targets().is_empty() && !fast.targets().is_empty() {
+                break;
+            }
+            slow.tick(0.02, &idle);
+            fast.tick(0.02, &idle);
+        }
+        assert!(!slow.targets().is_empty() && !fast.targets().is_empty());
+        let collider_r = |c: Collider| match c {
+            Collider::Sphere { radius, .. } | Collider::Capsule { radius, .. } => radius,
+            Collider::Aabb { min, max } => (max.x - min.x) * 0.5,
+        };
+        let r_base = collider_r(slow.targets()[0].collider);
+        let r_big = collider_r(fast.targets()[0].collider);
+        assert!(
+            (r_big / r_base - 1.5).abs() < 0.05,
+            "target_size_scale should scale Overwatch drill target radii ({r_base} -> {r_big})"
+        );
+        let p0_slow = slow.targets()[0].center();
+        let p0_fast = fast.targets()[0].center();
+        for _ in 0..30 {
+            slow.tick(0.01, &idle);
+            fast.tick(0.01, &idle);
+        }
+        let dist_slow = slow.targets()[0].center().distance(p0_slow);
+        let dist_fast = fast.targets()[0].center().distance(p0_fast);
+        assert!(
+            dist_fast > dist_slow * 1.5,
+            "2.0x strafe_speed_scale should move bot significantly farther than 0.5x ({dist_slow} vs {dist_fast})"
         );
     }
 }

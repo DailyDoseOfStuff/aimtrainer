@@ -5,7 +5,8 @@ use aim_core::formats::{
     BrushMesh, PaletteIni, VisualTheme, parse_palette_ini, parse_reflex_map, parse_sce,
     parse_visual_theme,
 };
-use aim_core::scenario::{ScenarioConfig, ScenarioKind};
+use aim_core::scenario::{PlayerBoundsMode, ScenarioConfig, ScenarioKind};
+use std::collections::BTreeMap;
 use aim_core::sensitivity::{
     AdsConfig, GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig, SensitivityRandomizerConfig,
 };
@@ -187,6 +188,190 @@ impl HudMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GameProfileEntry {
+    pub in_game_sens: f64,
+    #[serde(default)]
+    pub sens_x: Option<f64>,
+    #[serde(default)]
+    pub sens_y: Option<f64>,
+    pub dpi: f64,
+    #[serde(default = "default_r6_mult")]
+    pub r6_multiplier: f64,
+    pub fov_deg: f64,
+    #[serde(default)]
+    pub invert_y: bool,
+    #[serde(default)]
+    pub ads: AdsConfig,
+    #[serde(default)]
+    pub weapon: WeaponKind,
+    #[serde(default)]
+    pub crosshair: Option<CrosshairBuilderConfig>,
+}
+
+fn default_r6_mult() -> f64 {
+    R6S_DEFAULT_MULTIPLIER
+}
+
+impl GameProfileEntry {
+    pub fn default_for_game(game: GameId) -> Self {
+        let (in_game_sens, fov_deg) = match game {
+            GameId::Valorant => (0.35, 103.0),
+            GameId::Overwatch => (4.0, 103.0),
+            GameId::Cs2 => (1.0, 90.0),
+            GameId::ApexLegends => (1.5, 104.0),
+            GameId::Fortnite => (6.0, 80.0),
+            GameId::RainbowSixSiege { .. } => (10.0, 84.0),
+            GameId::CallOfDuty => (4.5, 105.0),
+            GameId::Quake => (2.0, 103.0),
+            GameId::Raw => (1.0, 103.0),
+            GameId::AimLab => (0.5, 103.0),
+        };
+        Self {
+            in_game_sens,
+            sens_x: None,
+            sens_y: None,
+            dpi: 800.0,
+            r6_multiplier: R6S_DEFAULT_MULTIPLIER,
+            fov_deg,
+            invert_y: false,
+            ads: AdsConfig::default(),
+            weapon: WeaponKind::Classic,
+            crosshair: None,
+        }
+    }
+
+    pub fn from_active(
+        sens: &SensitivityConfig,
+        r6_multiplier: f64,
+        weapon: WeaponKind,
+        crosshair: CrosshairBuilderConfig,
+    ) -> Self {
+        Self {
+            in_game_sens: sens.in_game_sens,
+            sens_x: sens.sens_x,
+            sens_y: sens.sens_y,
+            dpi: sens.dpi,
+            r6_multiplier,
+            fov_deg: sens.fov_deg,
+            invert_y: sens.invert_y,
+            ads: sens.ads,
+            weapon,
+            crosshair: Some(crosshair),
+        }
+    }
+
+    pub fn sanitized(mut self, game: GameId) -> Self {
+        let def = Self::default_for_game(game);
+        if !self.in_game_sens.is_finite() || self.in_game_sens <= 0.0 {
+            self.in_game_sens = def.in_game_sens;
+        }
+        if let Some(sx) = self.sens_x
+            && (!sx.is_finite() || sx <= 0.0)
+        {
+            self.sens_x = None;
+        }
+        if let Some(sy) = self.sens_y
+            && (!sy.is_finite() || sy <= 0.0)
+        {
+            self.sens_y = None;
+        }
+        if !self.dpi.is_finite() || self.dpi <= 0.0 {
+            self.dpi = def.dpi;
+        }
+        if !self.r6_multiplier.is_finite() || self.r6_multiplier <= 0.0 {
+            self.r6_multiplier = def.r6_multiplier;
+        }
+        if !self.fov_deg.is_finite() || self.fov_deg <= 0.0 || self.fov_deg >= 180.0 {
+            self.fov_deg = def.fov_deg;
+        }
+        if (SensitivityConfig {
+            ads: self.ads,
+            ..SensitivityConfig::default()
+        })
+        .validate()
+        .is_err()
+        {
+            self.ads = def.ads;
+        }
+        self
+    }
+
+    pub fn apply_to(
+        &self,
+        game: GameId,
+        sens: &mut SensitivityConfig,
+        r6_mult: &mut f64,
+        weapon: &mut WeaponKind,
+        crosshair: &mut CrosshairBuilderConfig,
+    ) {
+        let resolved_game = match game {
+            GameId::RainbowSixSiege { .. } => GameId::RainbowSixSiege {
+                multiplier: self.r6_multiplier,
+            },
+            other => other,
+        };
+        sens.game = resolved_game;
+        sens.in_game_sens = self.in_game_sens;
+        sens.sens_x = self.sens_x;
+        sens.sens_y = self.sens_y;
+        sens.dpi = self.dpi;
+        sens.fov_deg = self.fov_deg;
+        sens.invert_y = self.invert_y;
+        sens.ads = self.ads;
+        *r6_mult = self.r6_multiplier;
+        *weapon = self.weapon;
+        if let Some(ch) = self.crosshair {
+            *crosshair = ch;
+        }
+    }
+
+    pub fn cm_per_360(&self, game: GameId) -> f64 {
+        let resolved = match game {
+            GameId::RainbowSixSiege { .. } => GameId::RainbowSixSiege {
+                multiplier: self.r6_multiplier,
+            },
+            other => other,
+        };
+        SensitivityConfig {
+            game: resolved,
+            in_game_sens: self.in_game_sens,
+            sens_x: self.sens_x,
+            sens_y: self.sens_y,
+            dpi: self.dpi,
+            fov_deg: self.fov_deg,
+            invert_y: self.invert_y,
+            ads: self.ads,
+            ..SensitivityConfig::default()
+        }
+        .cm_per_360()
+    }
+}
+
+/// Persists `from_game`'s live settings into `profiles` and loads `to_game`'s saved profile
+/// (creating it from sensible per-game defaults on first visit) so games never clobber each other.
+pub fn switch_game_profile(
+    profiles: &mut BTreeMap<String, GameProfileEntry>,
+    from_game: GameId,
+    to_game: GameId,
+    sens: &mut SensitivityConfig,
+    r6_mult: &mut f64,
+    weapon: &mut WeaponKind,
+    crosshair: &mut CrosshairBuilderConfig,
+) {
+    let from_key = from_game.cli_name().to_string();
+    profiles.insert(
+        from_key,
+        GameProfileEntry::from_active(sens, *r6_mult, *weapon, *crosshair),
+    );
+    let to_key = to_game.cli_name().to_string();
+    let entry = profiles
+        .entry(to_key)
+        .or_insert_with(|| GameProfileEntry::default_for_game(to_game))
+        .clone();
+    entry.apply_to(to_game, sens, r6_mult, weapon, crosshair);
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UserPrefs {
     pub game: String,
@@ -208,6 +393,22 @@ pub struct UserPrefs {
     pub weapon: WeaponKind,
     /// Usable mousepad width in cm for the sens finder; 0.0 means unknown.
     pub mousepad_cm: f64,
+    /// Per-game persisted profiles keyed by `GameId::cli_name()` (e.g. `"valorant"`, `"overwatch2"`).
+    pub game_profiles: BTreeMap<String, GameProfileEntry>,
+    /// Global target size multiplier (`0.35..=2.5`, default `1.0`).
+    pub target_size_scale: f64,
+    /// Global strafe / bot speed multiplier (`0.25..=3.0`, default `1.0`).
+    pub strafe_speed_scale: f64,
+    /// Allow WASD movement even on normally stationary scenarios.
+    pub allow_free_movement: bool,
+    /// Optional target count override (`1..=12`).
+    pub target_count_override: Option<usize>,
+    /// Movement bounds mode for strafe & corner-peeking drills (`OpenArena` vs `WalledZone`).
+    pub bounds_mode: PlayerBoundsMode,
+    /// Render visible perimeter boundary walls when in `WalledZone` mode.
+    pub show_boundary_walls: bool,
+    /// Spawn mixed target sizes simultaneously in any scenario.
+    pub varied_target_sizes: bool,
 }
 
 impl<'de> Deserialize<'de> for UserPrefs {
@@ -233,6 +434,14 @@ impl<'de> Deserialize<'de> for UserPrefs {
             hud_mode: Option<serde_json::Value>,
             weapon: Option<serde_json::Value>,
             mousepad_cm: Option<serde_json::Value>,
+            game_profiles: Option<serde_json::Value>,
+            target_size_scale: Option<serde_json::Value>,
+            strafe_speed_scale: Option<serde_json::Value>,
+            allow_free_movement: Option<serde_json::Value>,
+            target_count_override: Option<serde_json::Value>,
+            bounds_mode: Option<serde_json::Value>,
+            show_boundary_walls: Option<serde_json::Value>,
+            varied_target_sizes: Option<serde_json::Value>,
         }
 
         fn field_or<T: serde::de::DeserializeOwned>(
@@ -263,6 +472,14 @@ impl<'de> Deserialize<'de> for UserPrefs {
             hud_mode: field_or(raw.hud_mode, def.hud_mode),
             weapon: field_or(raw.weapon, def.weapon),
             mousepad_cm: field_or(raw.mousepad_cm, def.mousepad_cm),
+            game_profiles: field_or(raw.game_profiles, def.game_profiles),
+            target_size_scale: field_or(raw.target_size_scale, def.target_size_scale),
+            strafe_speed_scale: field_or(raw.strafe_speed_scale, def.strafe_speed_scale),
+            allow_free_movement: field_or(raw.allow_free_movement, def.allow_free_movement),
+            target_count_override: field_or(raw.target_count_override, def.target_count_override),
+            bounds_mode: field_or(raw.bounds_mode, def.bounds_mode),
+            show_boundary_walls: field_or(raw.show_boundary_walls, def.show_boundary_walls),
+            varied_target_sizes: field_or(raw.varied_target_sizes, def.varied_target_sizes),
         })
     }
 }
@@ -290,6 +507,14 @@ impl Default for UserPrefs {
             hud_mode: HudMode::Standard,
             weapon: WeaponKind::Classic,
             mousepad_cm: 0.0,
+            game_profiles: BTreeMap::new(),
+            target_size_scale: 1.0,
+            strafe_speed_scale: 1.0,
+            allow_free_movement: false,
+            target_count_override: None,
+            bounds_mode: PlayerBoundsMode::OpenArena,
+            show_boundary_walls: true,
+            varied_target_sizes: false,
         }
     }
 }
@@ -420,6 +645,24 @@ fn sanitize_user_prefs(mut prefs: UserPrefs) -> UserPrefs {
     {
         prefs.audio.hit_sound_cooldown_secs = def.audio.hit_sound_cooldown_secs;
     }
+    prefs.target_size_scale = if prefs.target_size_scale.is_finite() {
+        prefs.target_size_scale.clamp(0.35, 2.5)
+    } else {
+        1.0
+    };
+    prefs.strafe_speed_scale = if prefs.strafe_speed_scale.is_finite() {
+        prefs.strafe_speed_scale.clamp(0.25, 3.0)
+    } else {
+        1.0
+    };
+    prefs.target_count_override = prefs.target_count_override.map(|c| c.clamp(1, 12));
+    let mut clean_profiles = BTreeMap::new();
+    for (key, entry) in std::mem::take(&mut prefs.game_profiles) {
+        if let Ok(gid) = GameId::parse_cli(&key, Some(entry.r6_multiplier)) {
+            clean_profiles.insert(gid.cli_name().to_string(), entry.sanitized(gid));
+        }
+    }
+    prefs.game_profiles = clean_profiles;
     prefs
 }
 
@@ -632,6 +875,8 @@ pub struct AppConfig {
     pub weapon: WeaponKind,
     pub countdown_secs: f64,
     pub mousepad_cm: f64,
+    pub game_profiles: BTreeMap<String, GameProfileEntry>,
+    pub show_boundary_walls: bool,
     pub user_prefs_path: Option<PathBuf>,
     pub prefs_load_warning: Option<String>,
     pub world_brushes: Vec<BrushMesh>,
@@ -682,6 +927,8 @@ impl Default for AppConfig {
             weapon: WeaponKind::Classic,
             countdown_secs: 3.0,
             mousepad_cm: 0.0,
+            game_profiles: BTreeMap::new(),
+            show_boundary_walls: true,
             user_prefs_path: None,
             prefs_load_warning: None,
             world_brushes: Vec::new(),
@@ -982,7 +1229,7 @@ pub fn help_text() -> &'static str {
        --rand-max-mult <f64>         Randomizer max multiplier (default: 1.5)\n\
        --rand-interval <f64>         Randomizer resample interval in seconds (default: 1.5)\n\
        --rand-seed <u64>             Randomizer RNG seed (default: 42)\n\
-       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit|spray_control|hand_cannon|angle_peek|jiggle_peek|crouch_peek|counter_strafe_tap|head_level_angle_hold|far_micro_wall|vertical_arc_flyer|orbit_360_tracking|dash_blink_target|turn_180_flick|wall_rider_arcs|close_spin_tracking|wide_swing_flick>\n\
+       --scenario <gridshot|flick|microshot|tracking|sixshot|spidershot|1w1t|controlstrafes|smooth_pill|multiclick|target_switch|motionshot|strafetrack|spheretrack|speedtrack|switchtrack|headshot|blinkshot|wide_wall|pasu|popcorn|bounce180|centering|close_fast_strafes|air_aether|ground_plaza|pokeball|vox_target_switch|kin_ts|valorant_head_peek|cs2_angle_hold|reflex_flick|decisionshot|audiospatial|skyglider|chaos_track|pinpoint_chain|close_orbit|spray_control|hand_cannon|angle_peek|jiggle_peek|crouch_peek|counter_strafe_tap|head_level_angle_hold|far_micro_wall|vertical_arc_flyer|orbit_360_tracking|dash_blink_target|turn_180_flick|wall_rider_arcs|close_spin_tracking|wide_swing_flick|gridshot_big|gridshot_small|gridshot_multi_size|gridshot_60_85m|slow_strafes|medium_strafes|rapid_strafes>\n\
                                      Training scenario (default: gridshot)\n\
        --duration <f64>              Scenario duration in seconds (default: 30.0)\n\
        --seed <u64>                  Deterministic RNG seed (default: 42)\n\
@@ -1655,29 +1902,41 @@ pub(crate) fn parse_and_load_with_env_and_loader(
         .or(file.game)
         .or_else(|| loaded_prefs.as_ref().map(|p| p.game.clone()))
         .unwrap_or_else(|| default_sens.game.cli_name().to_string());
+    let matched_profile = loaded_prefs.as_ref().and_then(|p| {
+        let key = GameId::parse_cli(&game_str, Some(p.r6_multiplier))
+            .ok()
+            .map(|g| g.cli_name().to_string())
+            .unwrap_or_else(|| game_str.trim().to_ascii_lowercase());
+        p.game_profiles.get(&key)
+    });
     let in_game_sens = cli
         .in_game_sens
         .or(file.in_game_sens)
+        .or_else(|| matched_profile.map(|gp| gp.in_game_sens))
         .or_else(|| loaded_prefs.as_ref().map(|p| p.in_game_sens))
         .unwrap_or(default_sens.in_game_sens);
     let dpi = cli
         .dpi
         .or(file.dpi)
+        .or_else(|| matched_profile.map(|gp| gp.dpi))
         .or_else(|| loaded_prefs.as_ref().map(|p| p.dpi))
         .unwrap_or(default_sens.dpi);
     let r6_multiplier = cli
         .r6_multiplier
         .or(file.r6_multiplier)
+        .or_else(|| matched_profile.map(|gp| gp.r6_multiplier))
         .or_else(|| loaded_prefs.as_ref().map(|p| p.r6_multiplier))
         .unwrap_or(R6S_DEFAULT_MULTIPLIER);
     let fov_deg = cli
         .fov_deg
         .or(file.fov_deg)
+        .or_else(|| matched_profile.map(|gp| gp.fov_deg))
         .or_else(|| loaded_prefs.as_ref().map(|p| p.fov_deg))
         .unwrap_or(default_sens.fov_deg);
     let invert_y = cli
         .invert_y
         .or(file.invert_y)
+        .or_else(|| matched_profile.map(|gp| gp.invert_y))
         .or_else(|| loaded_prefs.as_ref().map(|p| p.invert_y))
         .unwrap_or(default_sens.invert_y);
 
@@ -2106,6 +2365,16 @@ pub(crate) fn parse_and_load_with_env_and_loader(
             kind: scenario_kind,
             duration_secs,
             seed,
+            target_size_scale: loaded_prefs.as_ref().map_or(1.0, |p| p.target_size_scale),
+            strafe_speed_scale: loaded_prefs.as_ref().map_or(1.0, |p| p.strafe_speed_scale),
+            allow_free_movement: loaded_prefs.as_ref().is_some_and(|p| p.allow_free_movement),
+            target_count_override: loaded_prefs.as_ref().and_then(|p| p.target_count_override),
+            bounds_mode: loaded_prefs
+                .as_ref()
+                .map_or(PlayerBoundsMode::OpenArena, |p| p.bounds_mode),
+            varied_target_sizes: loaded_prefs
+                .as_ref()
+                .is_some_and(|p| p.varied_target_sizes),
             ..default_scenario
         },
         renderer,
@@ -2128,6 +2397,21 @@ pub(crate) fn parse_and_load_with_env_and_loader(
         weapon,
         countdown_secs,
         mousepad_cm: loaded_prefs.as_ref().map_or(0.0, |p| p.mousepad_cm),
+        game_profiles: {
+            let mut profiles = loaded_prefs
+                .as_ref()
+                .map(|p| p.game_profiles.clone())
+                .unwrap_or_default();
+            profiles
+                .entry(sensitivity.game.cli_name().to_string())
+                .or_insert_with(|| {
+                    GameProfileEntry::from_active(&sensitivity, r6_multiplier, weapon, crosshair)
+                });
+            profiles
+        },
+        show_boundary_walls: loaded_prefs
+            .as_ref()
+            .map_or(true, |p| p.show_boundary_walls),
         user_prefs_path,
         prefs_load_warning,
         world_brushes,
@@ -2410,7 +2694,7 @@ mod tests {
     #[test]
     fn cli_scenario_flag_and_help_cover_all_18_scenarios() {
         let help = help_text();
-        assert_eq!(ScenarioKind::ALL.len(), 53);
+        assert_eq!(ScenarioKind::ALL.len(), 60);
         for kind in ScenarioKind::ALL {
             let slug = kind.as_str();
             assert!(
@@ -2702,6 +2986,114 @@ entity
 
         // Explicit invalid CLI flags must still error as required by e2e boundary tests.
         assert!(parse_and_load(&args(&["--dpi", "0"])).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_game_profiles_persist_without_conflicting_between_valorant_and_overwatch() {
+        let mut profiles = BTreeMap::new();
+        let mut sens = SensitivityConfig {
+            game: GameId::Valorant,
+            in_game_sens: 0.35,
+            dpi: 800.0,
+            fov_deg: 103.0,
+            ..SensitivityConfig::default()
+        };
+        let mut r6_mult = R6S_DEFAULT_MULTIPLIER;
+        let mut weapon = WeaponKind::TacticalRifle;
+        let mut crosshair = CrosshairBuilderConfig::default();
+
+        // Switch from Valorant -> Overwatch and customize Overwatch sens/DPI/FOV/weapon
+        switch_game_profile(
+            &mut profiles,
+            GameId::Valorant,
+            GameId::Overwatch,
+            &mut sens,
+            &mut r6_mult,
+            &mut weapon,
+            &mut crosshair,
+        );
+        assert_eq!(sens.game, GameId::Overwatch);
+        sens.in_game_sens = 4.5;
+        sens.dpi = 1600.0;
+        sens.fov_deg = 100.0;
+        weapon = WeaponKind::Classic;
+
+        // Switch back Overwatch -> Valorant: Valorant settings must be intact!
+        switch_game_profile(
+            &mut profiles,
+            GameId::Overwatch,
+            GameId::Valorant,
+            &mut sens,
+            &mut r6_mult,
+            &mut weapon,
+            &mut crosshair,
+        );
+        assert_eq!(sens.game, GameId::Valorant);
+        assert!((sens.in_game_sens - 0.35).abs() < 1e-9);
+        assert!((sens.dpi - 800.0).abs() < 1e-9);
+        assert!((sens.fov_deg - 103.0).abs() < 1e-9);
+        assert_eq!(weapon, WeaponKind::TacticalRifle);
+
+        // Save to disk and reload via resolve_config with --game overwatch
+        let dir = std::env::temp_dir().join(format!(
+            "aimtrainer_profiles_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let prefs_path = dir.join("user_prefs.json");
+        let prefs = UserPrefs {
+            game: GameId::Valorant.cli_name().to_string(),
+            in_game_sens: sens.in_game_sens,
+            dpi: sens.dpi,
+            fov_deg: sens.fov_deg,
+            weapon,
+            game_profiles: profiles.clone(),
+            target_size_scale: 1.5,
+            strafe_speed_scale: 1.25,
+            allow_free_movement: true,
+            target_count_override: Some(4),
+            bounds_mode: PlayerBoundsMode::WalledZone,
+            show_boundary_walls: true,
+            varied_target_sizes: true,
+            ..UserPrefs::default()
+        };
+        save_user_prefs(&prefs_path, &prefs).expect("save_user_prefs");
+
+        // Launch with --game overwatch -> should load persisted Overwatch sens (4.5, 1600 DPI, 100 FOV)
+        let ow_cfg = parse_and_load_with_env_and_loader(
+            &["--game".to_string(), "overwatch".to_string()],
+            |_| None,
+            load_file_config,
+            Some(prefs_path.clone()),
+        )
+        .expect("resolve overwatch");
+        assert_eq!(ow_cfg.sensitivity.game, GameId::Overwatch);
+        assert!((ow_cfg.sensitivity.in_game_sens - 4.5).abs() < 1e-9);
+        assert!((ow_cfg.sensitivity.dpi - 1600.0).abs() < 1e-9);
+        assert!((ow_cfg.sensitivity.fov_deg - 100.0).abs() < 1e-9);
+
+        // Customization fields also round-trip cleanly
+        assert!((ow_cfg.scenario.target_size_scale - 1.5).abs() < 1e-9);
+        assert!((ow_cfg.scenario.strafe_speed_scale - 1.25).abs() < 1e-9);
+        assert!(ow_cfg.scenario.allow_free_movement);
+        assert_eq!(ow_cfg.scenario.target_count_override, Some(4));
+        assert_eq!(ow_cfg.scenario.bounds_mode, PlayerBoundsMode::WalledZone);
+        assert!(ow_cfg.show_boundary_walls);
+        assert!(ow_cfg.scenario.varied_target_sizes);
+
+        // Launch default (Valorant) -> should still have Valorant 0.35 sens
+        let val_cfg = parse_and_load_with_env_and_loader(
+            &[],
+            |_| None,
+            load_file_config,
+            Some(prefs_path.clone()),
+        )
+        .expect("resolve valorant");
+        assert_eq!(val_cfg.sensitivity.game, GameId::Valorant);
+        assert!((val_cfg.sensitivity.in_game_sens - 0.35).abs() < 1e-9);
+        assert!((val_cfg.sensitivity.dpi - 800.0).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }

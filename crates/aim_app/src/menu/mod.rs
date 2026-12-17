@@ -9,12 +9,14 @@ pub mod sens_finder;
 pub mod settings;
 
 use crate::audio::AudioConfig;
-use crate::config::{AppConfig, HudMode, UiScaleSetting};
+use crate::config::{AppConfig, GameProfileEntry, HudMode, UiScaleSetting};
 use crate::theme;
 use aim_core::benchmarks::{AIMLABS_S2_TASKS, VoltaicDifficulty, voltaic_s5_scenarios};
 use aim_core::scenario::{
-    ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics, SessionStats, TargetSizeTier,
+    PlayerBoundsMode, ScenarioCategory, ScenarioConfig, ScenarioKind, ScorecardMetrics,
+    SessionStats, TargetSizeTier,
 };
+use std::collections::BTreeMap;
 use aim_core::scenario_history::ScenarioHistory;
 use aim_core::sens_finder::{SensFinderConfig, SensFinderSession};
 use aim_core::sensitivity::{GameId, R6S_DEFAULT_MULTIPLIER, SensitivityConfig};
@@ -364,6 +366,8 @@ pub struct UiDrawContext<'a> {
     pub sens_cfg: &'a mut SensitivityConfig,
     pub r6_mult: &'a mut f64,
     pub selected_game_idx: &'a mut usize,
+    pub game_profiles: &'a mut BTreeMap<String, GameProfileEntry>,
+    pub show_boundary_walls: &'a mut bool,
     pub scenario_cfg: &'a mut ScenarioConfig,
     pub crosshair_builder: &'a mut CrosshairBuilderConfig,
     pub cosmetics: &'a mut ArenaTargetCosmetics,
@@ -774,6 +778,12 @@ pub fn reset_customizations_to_default(
         .unwrap_or(0);
     scenario_cfg.duration_secs = ScenarioConfig::default().duration_secs;
     scenario_cfg.size_tier = TargetSizeTier::Default;
+    scenario_cfg.varied_target_sizes = false;
+    scenario_cfg.target_size_scale = 1.0;
+    scenario_cfg.strafe_speed_scale = 1.0;
+    scenario_cfg.allow_free_movement = false;
+    scenario_cfg.target_count_override = None;
+    scenario_cfg.bounds_mode = PlayerBoundsMode::OpenArena;
     *crosshair_builder = def_app.crosshair;
     *cosmetics = def_app.cosmetics;
     *render_options = def_app.render_options;
@@ -1056,6 +1066,8 @@ mod tests {
         let mut audio_cfg = AudioConfig::default();
         let mut ui_scale = UiScaleSetting::Auto;
         let mut hud_mode = HudMode::Standard;
+        let mut game_profiles = BTreeMap::new();
+        let mut show_boundary_walls = true;
 
         let screen = std::cell::Cell::new(egui::vec2(1280.0, 720.0));
         let mut run_frame = |ui_state: &mut UiState| {
@@ -1069,6 +1081,8 @@ mod tests {
                     sens_cfg: &mut sens_cfg,
                     r6_mult: &mut r6_mult,
                     selected_game_idx: &mut selected_game_idx,
+                    game_profiles: &mut game_profiles,
+                    show_boundary_walls: &mut show_boundary_walls,
                     scenario_cfg: &mut scenario_cfg,
                     crosshair_builder: &mut crosshair_builder,
                     cosmetics: &mut cosmetics,
@@ -1369,12 +1383,16 @@ mod tests {
                         .entry(egui::ViewportId::ROOT)
                         .or_default()
                         .native_pixels_per_point = Some(ppp);
+                    let mut game_profiles = BTreeMap::new();
+                    let mut show_boundary_walls = true;
                     let mut output = ctx.run_pass(raw, |ctx| {
                         let mut d = UiDrawContext {
                             ui_state: &mut ui_state,
                             sens_cfg: &mut sens_cfg,
                             r6_mult: &mut r6_mult,
                             selected_game_idx: &mut selected_game_idx,
+                            game_profiles: &mut game_profiles,
+                            show_boundary_walls: &mut show_boundary_walls,
                             scenario_cfg: &mut scenario_cfg,
                             crosshair_builder: &mut crosshair_builder,
                             cosmetics: &mut cosmetics,
@@ -1471,6 +1489,8 @@ mod tests {
         let mut audio_cfg = AudioConfig::default();
         let mut ui_scale = UiScaleSetting::Fixed(1.0);
         let mut hud_mode = HudMode::Standard;
+        let mut game_profiles = BTreeMap::new();
+        let mut show_boundary_walls = true;
         let mut res = UiFrameResult::default();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -1486,6 +1506,8 @@ mod tests {
                 sens_cfg,
                 r6_mult: &mut r6_mult,
                 selected_game_idx: &mut selected_game_idx,
+                game_profiles: &mut game_profiles,
+                show_boundary_walls: &mut show_boundary_walls,
                 scenario_cfg: &mut scenario_cfg,
                 crosshair_builder: &mut crosshair_builder,
                 cosmetics: &mut cosmetics,

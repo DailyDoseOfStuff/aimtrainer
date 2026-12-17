@@ -1,7 +1,9 @@
 use crate::audio::{AudioConfig, AudioCueKind, AudioFeedback};
 use crate::config::{
-    AppConfig, HudMode, UiScaleSetting, UserPrefs, present_mode_str, save_user_prefs,
+    AppConfig, GameProfileEntry, HudMode, UiScaleSetting, UserPrefs, present_mode_str,
+    save_user_prefs,
 };
+use std::collections::BTreeMap;
 use crate::menu::drills::game_idx;
 use crate::menu::{
     AppPhase, ModeRunRecord, RecentSessionEntry, UiAction, UiDrawContext, UiState, draw_ui,
@@ -14,7 +16,7 @@ use crate::pacing::FramePacer;
 use crate::raw_input::{RawInputAction, RawInputManager, RawMouseEvent, drain_and_interleave};
 use crate::scripted::ScriptedDriver;
 use aim_core::camera::Camera;
-use aim_core::drills::{Drill, DrillInput, DrillKind, look_angles};
+use aim_core::drills::{Drill, DrillCustomConfig, DrillInput, DrillKind, look_angles};
 use aim_core::hit::{HitZone, Ray};
 use aim_core::profile::{FinderResult, Game};
 use aim_core::replay::{
@@ -222,6 +224,8 @@ struct AimApp {
     exited: bool,
     fatal_error: Option<String>,
     selected_game_idx: usize,
+    game_profiles: BTreeMap<String, GameProfileEntry>,
+    show_boundary_walls: bool,
     /// Running Valorant/Overwatch drill; replaces `engine` for play while Some.
     drill: Option<Drill>,
     /// User state saved when a drill starts, restored when it ends.
@@ -284,6 +288,27 @@ impl AimApp {
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
         );
+        let mut game_profiles = cfg.game_profiles.clone();
+        // Keep persistent game_profiles and drill profiles aligned on startup.
+        for (game, game_id) in [(Game::Valorant, GameId::Valorant), (Game::Overwatch, GameId::Overwatch)] {
+            let key = game_id.cli_name().to_string();
+            if let Some(entry) = game_profiles.get(&key) {
+                let dp = ui_state.drill.profile_mut(game);
+                dp.sens = entry.in_game_sens;
+                dp.dpi = entry.dpi;
+                if game == Game::Overwatch {
+                    dp.fov_h = entry.fov_deg.clamp(80.0, 103.0);
+                }
+            } else {
+                let dp = ui_state.drill.profile(game);
+                let mut entry = GameProfileEntry::default_for_game(game_id);
+                entry.in_game_sens = dp.sens;
+                entry.dpi = dp.dpi;
+                entry.fov_deg = dp.fov_h;
+                game_profiles.insert(key, entry);
+            }
+        }
+        let show_boundary_walls = cfg.show_boundary_walls;
         if let Some(dir) = &ui_state.drill.prefs_dir {
             let (h, warn) = ScenarioHistory::load(&ScenarioHistory::path(dir));
             ui_state.scenario_history = h;
@@ -317,6 +342,8 @@ impl AimApp {
             audio_cfg: cfg.audio,
             ui_scale: cfg.ui_scale,
             hud_mode: cfg.hud_mode,
+            game_profiles,
+            show_boundary_walls,
             recoil: RecoilState::new(
                 scenario_cfg.kind.forced_weapon().unwrap_or(cfg.weapon),
                 0xA11E,
@@ -910,6 +937,16 @@ impl AimApp {
             .ui_state
             .saved_normal_duration_secs
             .unwrap_or(self.scenario_cfg.duration_secs);
+        let active_key = sens.game.cli_name().to_string();
+        self.game_profiles.insert(
+            active_key,
+            GameProfileEntry::from_active(
+                sens,
+                self.r6_multiplier,
+                self.ui_state.weapon,
+                self.crosshair_builder,
+            ),
+        );
         let prefs = UserPrefs {
             game: sens.game.cli_name().to_string(),
             in_game_sens: sens.in_game_sens,
@@ -929,6 +966,14 @@ impl AimApp {
             hud_mode: self.hud_mode,
             weapon: self.ui_state.weapon,
             mousepad_cm: self.ui_state.finder_cfg.mousepad_cm,
+            game_profiles: self.game_profiles.clone(),
+            target_size_scale: self.scenario_cfg.sanitized_target_size_scale(),
+            strafe_speed_scale: self.scenario_cfg.sanitized_strafe_speed_scale(),
+            allow_free_movement: self.scenario_cfg.allow_free_movement,
+            target_count_override: self.scenario_cfg.target_count_override,
+            bounds_mode: self.scenario_cfg.bounds_mode,
+            show_boundary_walls: self.show_boundary_walls,
+            varied_target_sizes: self.scenario_cfg.varied_target_sizes,
         };
         match save_user_prefs(path, &prefs) {
             Ok(()) => {
@@ -971,7 +1016,18 @@ impl AimApp {
         dui.result = None;
         // Game drills use their own profile; General drills the selected one.
         let game = kind.profile_game(dui.game);
-        let profile = dui.profile(game).clone();
+        let mut profile = dui.profile(game).clone();
+        let profile_key = match game {
+            Game::Valorant => GameId::Valorant.cli_name(),
+            Game::Overwatch => GameId::Overwatch.cli_name(),
+        };
+        if let Some(saved) = self.game_profiles.get(profile_key) {
+            profile.sens = saved.in_game_sens;
+            profile.dpi = saved.dpi;
+            if game == Game::Overwatch {
+                profile.fov_h = saved.fov_deg.clamp(80.0, 103.0);
+            }
+        }
         let level = dui.history(game).level(kind);
         let seed = if self.is_scripted {
             self.scenario_cfg.seed
@@ -981,7 +1037,14 @@ impl AimApp {
                 .map_or(0, |d| d.as_nanos() as u64)
         };
         self.sens_cfg = profile.to_sensitivity_config();
-        let drill = Drill::new(kind, profile, level, seed, self.scenario_cfg.duration_secs);
+        let drill_custom = DrillCustomConfig {
+            strafe_speed_scale: self.scenario_cfg.sanitized_strafe_speed_scale(),
+            target_size_scale: self.scenario_cfg.sanitized_target_size_scale(),
+            bounds_mode: self.scenario_cfg.bounds_mode,
+            show_boundary_walls: self.show_boundary_walls,
+        };
+        let drill = Drill::new(kind, profile, level, seed, self.scenario_cfg.duration_secs)
+            .with_custom(drill_custom);
         if let Some(fov) = drill.scope_fov() {
             // Scoped weapon: aim-down-sights zooms to the weapon's FOV.
             self.sens_cfg.ads.zoom_fov_deg = fov;
@@ -1329,6 +1392,7 @@ impl AimApp {
                     .set_config(self.audio_cfg, self.is_scripted || self.background_mode);
                 self.ui_scale = UiScaleSetting::Auto;
                 self.hud_mode = HudMode::Standard;
+                self.show_boundary_walls = true;
                 self.save_user_prefs_if_configured();
             }
             UiAction::Resume => {
@@ -2064,10 +2128,10 @@ impl AimApp {
             show_crosshair: !ui_interactive && (self.is_scripted || !self.round_finished()),
         };
         let mut depth = self.engine.config().kind.arena_depth();
-        if self.drill.is_some() {
-            // Drill bots spawn 2..30 m ahead of the player; walls sit just outside that.
-            depth.arena_bounds_min = [-30.0, 0.0, -34.0];
-            depth.arena_bounds_max = [30.0, 10.0, 8.0];
+        if let Some(drill) = &self.drill {
+            let (min, max) = drill.arena_bounds();
+            depth.arena_bounds_min = min;
+            depth.arena_bounds_max = max;
         }
         let show_viewmodel = self.cosmetics.show_weapon
             && matches!(
@@ -2131,6 +2195,8 @@ impl AimApp {
         let sens_cfg = &mut self.sens_cfg;
         let r6_mult = &mut self.r6_multiplier;
         let selected_game_idx = &mut self.selected_game_idx;
+        let game_profiles = &mut self.game_profiles;
+        let show_boundary_walls = &mut self.show_boundary_walls;
         let scenario_cfg = &mut self.scenario_cfg;
         let crosshair_builder = &mut self.crosshair_builder;
         let cosmetics = &mut self.cosmetics;
@@ -2148,6 +2214,8 @@ impl AimApp {
                     sens_cfg,
                     r6_mult,
                     selected_game_idx,
+                    game_profiles,
+                    show_boundary_walls,
                     scenario_cfg,
                     crosshair_builder,
                     cosmetics,

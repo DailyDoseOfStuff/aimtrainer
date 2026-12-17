@@ -77,6 +77,15 @@ const GRID_YS: [f64; 3] = [0.65, 1.6, 2.55];
 const GRIDSHOT_Z: f64 = -10.0;
 const GRIDSHOT_ANGULAR_DEG: f64 = 1.5;
 const GRIDSHOT_RADIUS: f64 = 0.130_907_38; // 10.0 * tan(1.5 deg / 2)
+const GRIDSHOT_SMALL_ANGULAR_DEG: f64 = 0.85;
+const GRIDSHOT_SMALL_RADIUS: f64 = 0.074_177_84; // 10.0 * tan(0.85 deg / 2)
+const GRIDSHOT_BIG_ANGULAR_DEG: f64 = 4.6;
+const GRIDSHOT_BIG_RADIUS: f64 = 0.401_648_16; // 10.0 * tan(4.6 deg / 2)
+const GRIDSHOT_VAL_LONG_DIST_MIN: f64 = 60.0;
+const GRIDSHOT_VAL_LONG_DIST_MAX: f64 = 85.0;
+const GRIDSHOT_VAL_LONG_NOMINAL: f64 = 72.5;
+const GRIDSHOT_VAL_LONG_RADIUS: f64 = 0.26; // ~0.41 deg at 72.5m (0.35 deg at 85m, 0.50 deg at 60m)
+const VARIED_SIZE_MULTIPLIERS: [f64; 5] = [0.55, 0.80, 1.0, 1.40, 1.85];
 
 const FLICK_ANCHOR: DVec3 = DVec3::new(0.0, 1.6, -10.0);
 const FLICK_RADIUS: f64 = 0.35;
@@ -311,6 +320,13 @@ pub enum ScenarioKind {
     WallRiderArcs,
     CloseSpinTracking,
     WideSwingFlick,
+    GridshotBig,
+    GridshotSmall,
+    GridshotMultiSize,
+    GridshotLongRange,
+    SlowStrafes,
+    MediumStrafes,
+    RapidStrafes,
 }
 
 impl ScenarioKind {
@@ -338,7 +354,7 @@ impl ScenarioKind {
         Self::Blinkshot,
     ];
 
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 60] = [
         Self::Gridshot,
         Self::Flick,
         Self::Microshot,
@@ -392,6 +408,13 @@ impl ScenarioKind {
         Self::WallRiderArcs,
         Self::CloseSpinTracking,
         Self::WideSwingFlick,
+        Self::GridshotBig,
+        Self::GridshotSmall,
+        Self::GridshotMultiSize,
+        Self::GridshotLongRange,
+        Self::SlowStrafes,
+        Self::MediumStrafes,
+        Self::RapidStrafes,
     ];
 
     /// Recoil practice: each one plays with a fixed recoil profile.
@@ -460,6 +483,13 @@ impl ScenarioKind {
             Self::WallRiderArcs => "wall_rider_arcs",
             Self::CloseSpinTracking => "close_spin_tracking",
             Self::WideSwingFlick => "wide_swing_flick",
+            Self::GridshotBig => "gridshot_big",
+            Self::GridshotSmall => "gridshot_small",
+            Self::GridshotMultiSize => "gridshot_multi_size",
+            Self::GridshotLongRange => "gridshot_60_85m",
+            Self::SlowStrafes => "slow_strafes",
+            Self::MediumStrafes => "medium_strafes",
+            Self::RapidStrafes => "rapid_strafes",
         }
     }
 
@@ -493,7 +523,11 @@ impl ScenarioKind {
             | Self::HeadLevelAngleHold
             | Self::FarMicroWall
             | Self::Turn180Flick
-            | Self::WideSwingFlick => ScenarioCategory::Flick,
+            | Self::WideSwingFlick
+            | Self::GridshotBig
+            | Self::GridshotSmall
+            | Self::GridshotMultiSize
+            | Self::GridshotLongRange => ScenarioCategory::Flick,
             Self::Tracking
             | Self::Controlstrafes
             | Self::SmoothPill
@@ -511,7 +545,10 @@ impl ScenarioKind {
             | Self::Orbit360Tracking
             | Self::DashBlinkTarget
             | Self::WallRiderArcs
-            | Self::CloseSpinTracking => ScenarioCategory::Track,
+            | Self::CloseSpinTracking
+            | Self::SlowStrafes
+            | Self::MediumStrafes
+            | Self::RapidStrafes => ScenarioCategory::Track,
             Self::Multiclick
             | Self::TargetSwitch
             | Self::Switchtrack
@@ -539,7 +576,10 @@ impl ScenarioKind {
             | Self::Turn180Flick
             | Self::WideSwingFlick
             | Self::WallRiderArcs
-            | Self::CloseSpinTracking => CategoryGroup::Movement,
+            | Self::CloseSpinTracking
+            | Self::SlowStrafes
+            | Self::MediumStrafes
+            | Self::RapidStrafes => CategoryGroup::Movement,
             Self::Gridshot
             | Self::Flick
             | Self::Microshot
@@ -575,7 +615,11 @@ impl ScenarioKind {
             | Self::CrouchPeek
             | Self::CounterStrafeTap
             | Self::HeadLevelAngleHold
-            | Self::FarMicroWall => CategoryGroup::Precision,
+            | Self::FarMicroWall
+            | Self::GridshotBig
+            | Self::GridshotSmall
+            | Self::GridshotMultiSize
+            | Self::GridshotLongRange => CategoryGroup::Precision,
         }
     }
 
@@ -650,6 +694,13 @@ impl ScenarioKind {
             Self::WallRiderArcs => "Wall-Rider Arcs",
             Self::CloseSpinTracking => "Close-Range Spin Tracking",
             Self::WideSwingFlick => "Wide Swing Flick",
+            Self::GridshotBig => "Gridshot Big",
+            Self::GridshotSmall => "Gridshot Small",
+            Self::GridshotMultiSize => "Gridshot Multi-Size",
+            Self::GridshotLongRange => "Gridshot 60-85m (VAL)",
+            Self::SlowStrafes => "Slow Strafes",
+            Self::MediumStrafes => "Medium Strafes",
+            Self::RapidStrafes => "Rapid Strafes",
         }
     }
 
@@ -716,6 +767,13 @@ impl ScenarioKind {
             Self::WideSwingFlick => {
                 "Targets spawn 40 to 120 degrees to either side to train wide swing flicks"
             }
+            Self::GridshotBig => "3x3 grid speed clicking with large targets and instant respawn",
+            Self::GridshotSmall => "3x3 grid precision clicking with small 0.85° targets",
+            Self::GridshotMultiSize => "3x3 grid with mixed small, medium, and large target sizes",
+            Self::GridshotLongRange => "VALORANT long-range 3x3 grid at 60-85m distance",
+            Self::SlowStrafes => "Open-arena slow smooth strafe tracking with free WASD movement",
+            Self::MediumStrafes => "Open-arena mid-tempo reactive strafe tracking with free WASD movement",
+            Self::RapidStrafes => "Open-arena rapid high-speed ADAD strafe tracking with free WASD movement",
         }
     }
 
@@ -934,6 +992,34 @@ impl ScenarioKind {
                 "Wide sideways swings and a clean stop on the target",
                 "Clean stop · Low under-rotation",
             ),
+            Self::GridshotBig => (
+                "High-tempo click timing and rhythmic target transitions on large 3x3 orbs",
+                "High KPM · Smooth pathing · 95%+ accuracy",
+            ),
+            Self::GridshotSmall => (
+                "Precision micro-flicking on compact 3x3 grid targets",
+                "Crisp stopping accuracy · Clean micro-corrections",
+            ),
+            Self::GridshotMultiSize => (
+                "Dynamic size adaptation across mixed small, medium, and large 3x3 targets",
+                "Scale flick speed to target size · High accuracy across all sizes",
+            ),
+            Self::GridshotLongRange => (
+                "Extreme long-range VALORANT sightline clicking across 60-85m distances",
+                "Clean micro-adjustments at 60-85m (Breeze/Abyss range) without over-flicking",
+            ),
+            Self::SlowStrafes => (
+                "Smooth low-speed tracking and crosshair matching while moving freely",
+                "Continuous center-mass contact · Low jitter",
+            ),
+            Self::MediumStrafes => (
+                "Balanced mid-speed reactive tracking and strafe mirroring in open space",
+                "Fast reacquire on direction changes · High OTR",
+            ),
+            Self::RapidStrafes => (
+                "High-speed ADAD strafe reactivity and fast reversal reading in open space",
+                "Composed reversal snaps · Sustained tracking under speed",
+            ),
         }
     }
 
@@ -975,7 +1061,18 @@ impl ScenarioKind {
                 nominal_distance_m: 12.0,
                 depth_range_m: [-13.5, -10.5],
             },
-            Self::Gridshot | Self::Flick | Self::Decisionshot => ArenaDepthConfig {
+            Self::GridshotLongRange => ArenaDepthConfig {
+                arena_bounds_min: [-24.0, 0.0, -92.0],
+                arena_bounds_max: [24.0, 18.0, 8.0],
+                nominal_distance_m: GRIDSHOT_VAL_LONG_NOMINAL,
+                depth_range_m: [-GRIDSHOT_VAL_LONG_DIST_MAX, -GRIDSHOT_VAL_LONG_DIST_MIN],
+            },
+            Self::Gridshot
+            | Self::GridshotBig
+            | Self::GridshotSmall
+            | Self::GridshotMultiSize
+            | Self::Flick
+            | Self::Decisionshot => ArenaDepthConfig {
                 arena_bounds_min: [-8.0, 0.0, -13.0],
                 arena_bounds_max: [8.0, 7.0, 6.0],
                 nominal_distance_m: 10.0,
@@ -1126,6 +1223,12 @@ impl ScenarioKind {
                 nominal_distance_m: 9.5,
                 depth_range_m: [-12.0, 12.0],
             },
+            Self::SlowStrafes | Self::MediumStrafes | Self::RapidStrafes => ArenaDepthConfig {
+                arena_bounds_min: [-20.0, 0.0, -24.0],
+                arena_bounds_max: [20.0, 9.0, 10.0],
+                nominal_distance_m: 12.0,
+                depth_range_m: [-14.0, -10.0],
+            },
             Self::DashBlinkTarget => ArenaDepthConfig {
                 arena_bounds_min: [-16.0, 0.0, -26.0],
                 arena_bounds_max: [16.0, 12.0, 10.0],
@@ -1206,6 +1309,9 @@ impl ScenarioKind {
                 | Self::DashBlinkTarget
                 | Self::WallRiderArcs
                 | Self::CloseSpinTracking
+                | Self::SlowStrafes
+                | Self::MediumStrafes
+                | Self::RapidStrafes
         )
     }
 
@@ -1409,6 +1515,7 @@ impl ScenarioKind {
                     origin: DVec3::new(-1.1, 0.65, GRIDSHOT_Z),
                     step_x: 1.1,
                     step_y: 0.95,
+                    z_range: None,
                 },
                 respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
                 lifetime: LifetimePolicy {
@@ -2911,6 +3018,234 @@ impl ScenarioKind {
                 cover_boxes: &[],
                 angular_diameter_deg: Some(CLOSE_SPIN_ANGULAR_DEG),
             },
+            Self::GridshotBig => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Grid {
+                    cols: 3,
+                    rows: 3,
+                    origin: DVec3::new(-1.15, 0.65, GRIDSHOT_Z),
+                    step_x: 1.15,
+                    step_y: 1.05,
+                    z_range: None,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 3,
+                target_radius: GRIDSHOT_BIG_RADIUS,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: Some(GRIDSHOT_BIG_ANGULAR_DEG),
+            },
+            Self::GridshotSmall => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Grid {
+                    cols: 3,
+                    rows: 3,
+                    origin: DVec3::new(-0.95, 0.80, GRIDSHOT_Z),
+                    step_x: 0.95,
+                    step_y: 0.80,
+                    z_range: None,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 3,
+                target_radius: GRIDSHOT_SMALL_RADIUS,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: Some(GRIDSHOT_SMALL_ANGULAR_DEG),
+            },
+            Self::GridshotMultiSize => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Grid {
+                    cols: 3,
+                    rows: 3,
+                    origin: DVec3::new(-1.15, 0.65, GRIDSHOT_Z),
+                    step_x: 1.15,
+                    step_y: 1.0,
+                    z_range: None,
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 3,
+                target_radius: GRIDSHOT_RADIUS * 1.45,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: Some(2.15),
+            },
+            Self::GridshotLongRange => ScenarioRules {
+                archetype: BotArchetype::Sphere,
+                spawner: SpawnerKind::Grid {
+                    cols: 3,
+                    rows: 3,
+                    origin: DVec3::new(-5.2, 1.6, -GRIDSHOT_VAL_LONG_NOMINAL),
+                    step_x: 5.2,
+                    step_y: 2.4,
+                    z_range: Some([-GRIDSHOT_VAL_LONG_DIST_MAX, -GRIDSHOT_VAL_LONG_DIST_MIN]),
+                },
+                respawn: RespawnPolicy::OnDeath { delay_secs: 0.0 },
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Static,
+                health_rule: HealthRule::StaticClicking,
+                auto_fire: false,
+                target_count: 3,
+                target_radius: GRIDSHOT_VAL_LONG_RADIUS,
+                max_hp: 1,
+                score_hit: 0,
+                score_kill: 100,
+                score_miss: 25,
+                headshot_multiplier: 1.0,
+                player_movement: false,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: Some(0.41),
+            },
+            Self::SlowStrafes => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.36,
+                    height: 1.75,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.15, -12.0),
+                    radius: 0.36,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [1.4, 2.2],
+                    interval_range: [0.9, 1.8],
+                    dampener: 0.9,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-8.5, 1.10, -14.0),
+                    bounds_max: DVec3::new(8.5, 1.20, -10.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.36,
+                max_hp: 3000,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: None,
+            },
+            Self::MediumStrafes => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.34,
+                    height: 1.75,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.15, -12.0),
+                    radius: 0.34,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [3.2, 4.8],
+                    interval_range: [0.45, 1.0],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-9.0, 1.10, -14.0),
+                    bounds_max: DVec3::new(9.0, 1.20, -10.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.34,
+                max_hp: 3000,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: None,
+            },
+            Self::RapidStrafes => ScenarioRules {
+                archetype: BotArchetype::Pill {
+                    radius: 0.34,
+                    height: 1.75,
+                },
+                spawner: SpawnerKind::FixedPoint {
+                    pos: DVec3::new(0.0, 1.15, -12.0),
+                    radius: 0.34,
+                },
+                respawn: RespawnPolicy::Persistent,
+                lifetime: LifetimePolicy {
+                    lifetime_secs: None,
+                    despawn_penalty: 0,
+                },
+                motion: MotionProfile::Strafer {
+                    speed_range: [6.2, 8.8],
+                    interval_range: [0.18, 0.48],
+                    dampener: 1.0,
+                    reverse_on_hit: false,
+                    bounds_min: DVec3::new(-9.5, 1.10, -14.0),
+                    bounds_max: DVec3::new(9.5, 1.20, -10.0),
+                },
+                health_rule: HealthRule::PureTracking,
+                auto_fire: false,
+                target_count: 1,
+                target_radius: 0.34,
+                max_hp: 3000,
+                score_hit: 1000,
+                score_kill: 0,
+                score_miss: 200,
+                headshot_multiplier: 1.0,
+                player_movement: true,
+                moving_inaccuracy_deg: 0.0,
+                cover_boxes: &[],
+                angular_diameter_deg: None,
+            },
         }
     }
 }
@@ -3011,6 +3346,24 @@ impl FromStr for ScenarioKind {
                 Ok(Self::CloseSpinTracking)
             }
             "wide_swing_flick" | "wide-swing-flick" | "wideswingflick" => Ok(Self::WideSwingFlick),
+            "gridshot_big" | "gridshot-big" | "gridshotbig" | "big_gridshot" | "big-gridshot"
+            | "gridshot_ultimate" | "gridshot-ultimate" => Ok(Self::GridshotBig),
+            "gridshot_small" | "gridshot-small" | "gridshotsmall" | "small_gridshot"
+            | "small-gridshot" | "gridshot_precision" => Ok(Self::GridshotSmall),
+            "gridshot_multi_size" | "gridshot-multi-size" | "gridshotmultisize"
+            | "gridshot_multi" | "gridshot-multi" | "multi_size_gridshot" => {
+                Ok(Self::GridshotMultiSize)
+            }
+            "gridshot_60_85m" | "gridshot-60-85m" | "gridshot_long_range"
+            | "gridshot-long-range" | "gridshot_val_long" | "gridshot_long"
+            | "valorant_60_85m" => Ok(Self::GridshotLongRange),
+            "slow_strafes" | "slow-strafes" | "slowstrafes" | "strafe_slow" | "strafe-slow" => {
+                Ok(Self::SlowStrafes)
+            }
+            "medium_strafes" | "medium-strafes" | "mediumstrafes" | "strafe_medium"
+            | "strafe-medium" => Ok(Self::MediumStrafes),
+            "rapid_strafes" | "rapid-strafes" | "rapidstrafes" | "strafe_fast" | "strafe-fast"
+            | "hyper_strafes" | "hyper-strafes" => Ok(Self::RapidStrafes),
             _ => Err(format!("unknown scenario: '{s}'")),
         }
     }
@@ -3021,41 +3374,86 @@ impl FromStr for ScenarioKind {
 pub enum TargetSizeTier {
     #[default]
     Default,
-    Standard,
-    Small,
+    Micro,
     FarMicro,
+    Small,
+    Standard,
+    Large,
+    Giant,
 }
 
 impl TargetSizeTier {
-    pub const ALL: [Self; 4] = [Self::Default, Self::Standard, Self::Small, Self::FarMicro];
+    pub const ALL: [Self; 7] = [
+        Self::Default,
+        Self::Micro,
+        Self::FarMicro,
+        Self::Small,
+        Self::Standard,
+        Self::Large,
+        Self::Giant,
+    ];
     pub const CLICK_TIERS: [Self; 3] = [Self::Standard, Self::Small, Self::FarMicro];
 
     pub fn angular_diameter_deg(self) -> Option<f64> {
         match self {
             Self::Default => None,
-            Self::Standard => Some(1.0),
-            Self::Small => Some(0.64),
+            Self::Micro => Some(0.35),
             Self::FarMicro => Some(0.45),
+            Self::Small => Some(0.64),
+            Self::Standard => Some(1.0),
+            Self::Large => Some(2.2),
+            Self::Giant => Some(4.6),
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "Default",
-            Self::Standard => "Standard (1.0°)",
-            Self::Small => "Small (0.64°)",
+            Self::Micro => "Micro (0.35°)",
             Self::FarMicro => "Far Micro (0.45°)",
+            Self::Small => "Small (0.64°)",
+            Self::Standard => "Standard (1.0°)",
+            Self::Large => "Large (2.2°)",
+            Self::Giant => "Giant (4.6°)",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Default => "Default",
-            Self::Standard => "1.0°",
-            Self::Small => "0.64°",
+            Self::Micro => "0.35°",
             Self::FarMicro => "0.45°",
+            Self::Small => "0.64°",
+            Self::Standard => "1.0°",
+            Self::Large => "2.2°",
+            Self::Giant => "4.6°",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerBoundsMode {
+    /// Player can move freely across the full visible arena room (colliding with actual walls/cover).
+    #[default]
+    OpenArena,
+    /// Player is confined to a practice lane with visible perimeter boundary walls.
+    WalledZone,
+}
+
+impl PlayerBoundsMode {
+    pub const ALL: [Self; 2] = [Self::OpenArena, Self::WalledZone];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenArena => "Open Arena (Free Roam)",
+            Self::WalledZone => "Walled Practice Zone",
+        }
+    }
+}
+
+fn default_scale_one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -3065,6 +3463,36 @@ pub struct ScenarioConfig {
     pub seed: u64,
     #[serde(default)]
     pub size_tier: TargetSizeTier,
+    #[serde(default = "default_scale_one")]
+    pub target_size_scale: f64,
+    #[serde(default = "default_scale_one")]
+    pub strafe_speed_scale: f64,
+    #[serde(default)]
+    pub allow_free_movement: bool,
+    #[serde(default)]
+    pub target_count_override: Option<usize>,
+    #[serde(default)]
+    pub bounds_mode: PlayerBoundsMode,
+    #[serde(default)]
+    pub varied_target_sizes: bool,
+}
+
+impl ScenarioConfig {
+    pub fn sanitized_target_size_scale(&self) -> f64 {
+        if self.target_size_scale.is_finite() {
+            self.target_size_scale.clamp(0.35, 2.5)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn sanitized_strafe_speed_scale(&self) -> f64 {
+        if self.strafe_speed_scale.is_finite() {
+            self.strafe_speed_scale.clamp(0.25, 3.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 impl Default for ScenarioConfig {
@@ -3074,6 +3502,12 @@ impl Default for ScenarioConfig {
             duration_secs: 30.0,
             seed: 42,
             size_tier: TargetSizeTier::Default,
+            target_size_scale: 1.0,
+            strafe_speed_scale: 1.0,
+            allow_free_movement: false,
+            target_count_override: None,
+            bounds_mode: PlayerBoundsMode::OpenArena,
+            varied_target_sizes: false,
         }
     }
 }
@@ -3115,6 +3549,7 @@ pub enum SpawnerKind {
         origin: DVec3,
         step_x: f64,
         step_y: f64,
+        z_range: Option<[f64; 2]>,
     },
     Area {
         min: DVec3,
@@ -3834,8 +4269,183 @@ impl ScenarioEngine {
     }
 
     pub fn active_rules(&self) -> ScenarioRules {
-        self.custom_rules
-            .unwrap_or_else(|| self.config.kind.rules())
+        let mut rules = self
+            .custom_rules
+            .unwrap_or_else(|| self.config.kind.rules());
+        if self.config.allow_free_movement {
+            rules.player_movement = true;
+        }
+        if let Some(count) = self.config.target_count_override {
+            let max_allowed = match rules.spawner {
+                SpawnerKind::Grid { cols, rows, .. } => {
+                    (cols * rows).saturating_sub(1).clamp(1, MAX_SCENARIO_TARGETS)
+                }
+                _ => MAX_SCENARIO_TARGETS.min(12),
+            };
+            rules.target_count = count.clamp(1, max_allowed);
+        }
+        let speed_scale = self.config.sanitized_strafe_speed_scale();
+        if (speed_scale - 1.0).abs() > 1e-9 {
+            rules.motion = match rules.motion {
+                MotionProfile::Static => MotionProfile::Static,
+                MotionProfile::Strafer {
+                    speed_range,
+                    interval_range,
+                    dampener,
+                    reverse_on_hit,
+                    bounds_min,
+                    bounds_max,
+                } => MotionProfile::Strafer {
+                    speed_range: [speed_range[0] * speed_scale, speed_range[1] * speed_scale],
+                    interval_range,
+                    dampener,
+                    reverse_on_hit,
+                    bounds_min,
+                    bounds_max,
+                },
+                MotionProfile::SourceStrafe {
+                    speed_range,
+                    accelerate,
+                    friction,
+                    stop_speed,
+                    interval_range,
+                    is_3d,
+                    bounds_min,
+                    bounds_max,
+                } => MotionProfile::SourceStrafe {
+                    speed_range: [speed_range[0] * speed_scale, speed_range[1] * speed_scale],
+                    accelerate: accelerate * speed_scale,
+                    friction,
+                    stop_speed,
+                    interval_range,
+                    is_3d,
+                    bounds_min,
+                    bounds_max,
+                },
+                MotionProfile::CircleTrack {
+                    center,
+                    radius_x,
+                    radius_y,
+                    angular_speed,
+                } => MotionProfile::CircleTrack {
+                    center,
+                    radius_x,
+                    radius_y,
+                    angular_speed: angular_speed * speed_scale,
+                },
+                MotionProfile::RandomPath {
+                    speed_range,
+                    turn_interval_range,
+                    steering_rate,
+                    bounds_min,
+                    bounds_max,
+                } => MotionProfile::RandomPath {
+                    speed_range: [speed_range[0] * speed_scale, speed_range[1] * speed_scale],
+                    turn_interval_range,
+                    steering_rate: steering_rate * speed_scale,
+                    bounds_min,
+                    bounds_max,
+                },
+                MotionProfile::Vertical {
+                    speed_range,
+                    interval_range,
+                    bounds_y,
+                } => MotionProfile::Vertical {
+                    speed_range: [speed_range[0] * speed_scale, speed_range[1] * speed_scale],
+                    interval_range,
+                    bounds_y,
+                },
+                MotionProfile::ForwardBack {
+                    speed_range,
+                    interval_range,
+                    bounds_z,
+                } => MotionProfile::ForwardBack {
+                    speed_range: [speed_range[0] * speed_scale, speed_range[1] * speed_scale],
+                    interval_range,
+                    bounds_z,
+                },
+                MotionProfile::Jumper {
+                    jump_vel_range,
+                    gravity,
+                    interval_range,
+                    floor_y,
+                    max_y,
+                } => MotionProfile::Jumper {
+                    jump_vel_range: [
+                        jump_vel_range[0] * speed_scale.sqrt(),
+                        jump_vel_range[1] * speed_scale.sqrt(),
+                    ],
+                    gravity,
+                    interval_range,
+                    floor_y,
+                    max_y,
+                },
+                MotionProfile::Chasing {
+                    orbit_speed,
+                    dist_range,
+                    anchor,
+                } => MotionProfile::Chasing {
+                    orbit_speed: orbit_speed * speed_scale,
+                    dist_range,
+                    anchor,
+                },
+                MotionProfile::Glider {
+                    cruise_range,
+                    boost_speed,
+                    boost_interval_range,
+                    gravity,
+                    hover_y,
+                    bounds_min,
+                    bounds_max,
+                } => MotionProfile::Glider {
+                    cruise_range: [cruise_range[0] * speed_scale, cruise_range[1] * speed_scale],
+                    boost_speed: boost_speed * speed_scale,
+                    boost_interval_range,
+                    gravity,
+                    hover_y,
+                    bounds_min,
+                    bounds_max,
+                },
+                MotionProfile::Chaos {
+                    speed_range,
+                    flip_interval_range,
+                    dash_chance,
+                    dash_speed,
+                    snap_rate,
+                    bounds_min,
+                    bounds_max,
+                } => MotionProfile::Chaos {
+                    speed_range: [speed_range[0] * speed_scale, speed_range[1] * speed_scale],
+                    flip_interval_range,
+                    dash_chance,
+                    dash_speed: dash_speed * speed_scale,
+                    snap_rate: snap_rate * speed_scale,
+                    bounds_min,
+                    bounds_max,
+                },
+                MotionProfile::Whirl {
+                    anchor,
+                    radius_range,
+                    angular_speed_range,
+                    arc_half_rad,
+                    flip_interval_range,
+                    bob_amp,
+                    base_y,
+                } => MotionProfile::Whirl {
+                    anchor,
+                    radius_range,
+                    angular_speed_range: [
+                        angular_speed_range[0] * speed_scale,
+                        angular_speed_range[1] * speed_scale,
+                    ],
+                    arc_half_rad,
+                    flip_interval_range,
+                    bob_amp,
+                    base_y,
+                },
+            };
+        }
+        rules
     }
 
     pub fn config(&self) -> &ScenarioConfig {
@@ -4705,18 +5315,42 @@ impl ScenarioEngine {
 
     fn spawn_radius_for(&self, spawn_pos: DVec3, rules: &ScenarioRules) -> f64 {
         let d = (spawn_pos - self.eye()).length();
+        let scale = self.config.sanitized_target_size_scale();
         if self.custom_rules.is_none()
             && self.config.kind.supports_size_tier()
             && let Some(tier_deg) = self.config.size_tier.angular_diameter_deg()
         {
-            return radius_for_angular_diameter(d, tier_deg);
+            return clamp_radius_min_angular(radius_for_angular_diameter(d, tier_deg) * scale, d);
         }
-        clamp_radius_min_angular(rules.target_radius, d)
+        clamp_radius_min_angular(rules.target_radius * scale, d)
     }
 
-    fn apply_spawn_radius(&self, target: &mut TargetState, rules: &ScenarioRules) {
+    fn uses_varied_target_sizes(&self) -> bool {
+        self.config.varied_target_sizes || self.config.kind == ScenarioKind::GridshotMultiSize
+    }
+
+    fn pick_varied_size_multiplier(&mut self) -> f64 {
+        let len = VARIED_SIZE_MULTIPLIERS.len();
+        // Guarantee immediate size variety across the initial wave (e.g. small, medium, large),
+        // then sample freely across all 5 size tiers on subsequent respawns.
+        let idx = if self.next_target_id <= len as u64 {
+            let order = [0_usize, 2, 4, 1, 3];
+            order[((self.next_target_id.saturating_sub(1)) as usize) % len]
+        } else {
+            self.rng.random_range(0..len)
+        };
+        VARIED_SIZE_MULTIPLIERS[idx]
+    }
+
+    fn apply_spawn_radius(&mut self, target: &mut TargetState, rules: &ScenarioRules) {
         let center = target.center();
-        let radius = self.spawn_radius_for(center, rules);
+        let d = (center - self.eye()).length();
+        let size_mult = if self.uses_varied_target_sizes() {
+            self.pick_varied_size_multiplier()
+        } else {
+            1.0
+        };
+        let radius = clamp_radius_min_angular(self.spawn_radius_for(center, rules) * size_mult, d);
         if let Collider::Sphere { .. } = target.collider {
             target.collider = Collider::Sphere { center, radius };
         }
@@ -4725,9 +5359,10 @@ impl ScenarioEngine {
             height,
         } = target.archetype
         {
+            let scale = self.config.sanitized_target_size_scale() * size_mult;
             target.archetype = BotArchetype::Pill {
-                radius: pill_r.max(radius),
-                height,
+                radius: (pill_r * scale).max(radius),
+                height: (height * scale).max(2.0 * (pill_r * scale).max(radius)),
             };
         }
     }
@@ -4749,7 +5384,10 @@ impl ScenarioEngine {
         self.motion_states = [TargetMotionState::default(); MAX_SCENARIO_TARGETS];
         self.pending_respawns = [PendingRespawn::default(); MAX_SCENARIO_TARGETS];
 
-        if self.custom_rules.is_none() {
+        if self.custom_rules.is_none()
+            && self.config.target_count_override.is_none()
+            && !self.config.varied_target_sizes
+        {
             let rules = self.active_rules();
             match self.config.kind {
                 ScenarioKind::Gridshot => {
@@ -5199,7 +5837,10 @@ impl ScenarioEngine {
         rules: ScenarioRules,
     ) {
         // Legacy baseline scenarios preserve exact M1-M3 behavior & RNG sequence
-        if self.custom_rules.is_none() {
+        if self.custom_rules.is_none()
+            && self.config.target_count_override.is_none()
+            && !self.config.varied_target_sizes
+        {
             match self.config.kind {
                 ScenarioKind::Gridshot
                 | ScenarioKind::Flick
@@ -5841,18 +6482,70 @@ impl ScenarioEngine {
             SpawnerKind::AlternatingAnchor { anchor, .. } => anchor,
             SpawnerKind::Grid {
                 cols,
+                rows,
                 origin,
                 step_x,
                 step_y,
-                ..
+                z_range,
             } => {
-                let c = exclude_idx.unwrap_or(0) % cols.max(1);
-                let r = exclude_idx.unwrap_or(0) / cols.max(1);
-                DVec3::new(
-                    origin.x + c as f64 * step_x,
-                    origin.y + r as f64 * step_y,
-                    origin.z,
-                )
+                let cols = cols.max(1);
+                let rows = rows.max(1);
+                let total = cols * rows;
+                let mut free_slots = Vec::with_capacity(total);
+                let eps_sq = (step_x.abs().min(step_y.abs()) * 0.25).max(0.05).powi(2);
+                for slot in 0..total {
+                    let c = slot % cols;
+                    let r = slot / cols;
+                    let cand = DVec3::new(
+                        origin.x + c as f64 * step_x,
+                        origin.y + r as f64 * step_y,
+                        origin.z,
+                    );
+                    let occupied = self.targets.iter().enumerate().any(|(idx, t)| {
+                        let tc = t.center();
+                        // When z_range is active, project X back onto origin.z to test slot occupancy.
+                        let proj = if z_range.is_some() && tc.z.abs() > 1e-6 && origin.z.abs() > 1e-6 {
+                            let scale = origin.z / tc.z;
+                            DVec3::new(tc.x * scale, tc.y, origin.z)
+                        } else {
+                            tc
+                        };
+                        let _ = idx == exclude_idx.unwrap_or(usize::MAX);
+                        (proj - cand).length_squared() < eps_sq
+                    });
+                    if !occupied {
+                        free_slots.push(cand);
+                    }
+                }
+                let base = if !free_slots.is_empty() {
+                    let pick = self.rng.random_range(0..free_slots.len());
+                    free_slots[pick]
+                } else {
+                    let slot = self.rng.random_range(0..total);
+                    let c = slot % cols;
+                    let r = slot / cols;
+                    DVec3::new(
+                        origin.x + c as f64 * step_x,
+                        origin.y + r as f64 * step_y,
+                        origin.z,
+                    )
+                };
+                if let Some([z_lo, z_hi]) = z_range {
+                    let (lo, hi) = if z_lo <= z_hi { (z_lo, z_hi) } else { (z_hi, z_lo) };
+                    let z = if (hi - lo).abs() < 1e-9 {
+                        lo
+                    } else {
+                        self.rng.random_range(lo..=hi)
+                    };
+                    let x_scale = if origin.z.abs() > 1e-6 {
+                        z / origin.z
+                    } else {
+                        1.0
+                    };
+                    DVec3::new(base.x * x_scale, base.y, z)
+                } else {
+                    base
+                }
             }
             SpawnerKind::Ring360 {
                 center,
@@ -7935,7 +8628,7 @@ mod tests {
     #[test]
     fn all_18_scenarios_match_aimlabs_parity_and_depth_bounds() {
         assert_eq!(ScenarioKind::PARITY_18.len(), 18);
-        assert_eq!(ScenarioKind::ALL.len(), 53);
+        assert_eq!(ScenarioKind::ALL.len(), 60);
 
         struct ParityRow {
             kind: ScenarioKind,
@@ -8927,7 +9620,7 @@ mod tests {
 
     #[test]
     fn arena_depth_bounds_valid_for_all_40_scenarios() {
-        assert_eq!(ScenarioKind::ALL.len(), 53);
+        assert_eq!(ScenarioKind::ALL.len(), 60);
         for kind in ScenarioKind::ALL {
             let depth = kind.arena_depth();
             for axis in 0..3 {
@@ -9002,6 +9695,9 @@ mod tests {
             ScenarioKind::WallRiderArcs,
             ScenarioKind::CloseSpinTracking,
             ScenarioKind::WideSwingFlick,
+            ScenarioKind::SlowStrafes,
+            ScenarioKind::MediumStrafes,
+            ScenarioKind::RapidStrafes,
         ];
         for kind in ScenarioKind::ALL {
             let group = kind.category_group();
@@ -9460,6 +10156,7 @@ mod tests {
                 duration_secs: 20.0,
                 seed: 3,
                 size_tier: tier,
+                ..ScenarioConfig::default()
             });
             let (c, r) = sphere_center_and_radius(eng.targets()[0].collider);
             let deg = angular_diameter_deg(r, (c - eng.eye()).length());
@@ -9541,5 +10238,251 @@ mod tests {
                 "clamped target angular diameter {deg:.4} deg < 0.3"
             );
         }
+    }
+
+    #[test]
+    fn gridshot_big_has_large_targets_and_spawns_three_non_overlapping_targets() {
+        let cfg_big = ScenarioConfig {
+            kind: ScenarioKind::GridshotBig,
+            seed: 42,
+            ..ScenarioConfig::default()
+        };
+        let cfg_std = ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            seed: 42,
+            ..ScenarioConfig::default()
+        };
+        let mut big = ScenarioEngine::new(cfg_big);
+        let std_eng = ScenarioEngine::new(cfg_std);
+        assert_eq!(big.targets().len(), 3);
+        let collider_r = |c: Collider| match c {
+            Collider::Sphere { radius, .. } | Collider::Capsule { radius, .. } => radius,
+            Collider::Aabb { min, max } => (max.x - min.x) * 0.5,
+        };
+        let r_big = collider_r(big.targets()[0].collider);
+        let r_std = collider_r(std_eng.targets()[0].collider);
+        assert!(
+            r_big > r_std * 1.4,
+            "GridshotBig targets should be substantially larger than standard Gridshot ({r_big} vs {r_std})"
+        );
+        // Ensure all 3 spawned grid targets occupy distinct slots
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                assert!(
+                    big.targets()[i].center().distance(big.targets()[j].center()) > 0.5,
+                    "GridshotBig targets must not overlap"
+                );
+            }
+        }
+        // Shoot target 0 and confirm instant respawn onto a free slot
+        let hit_pos = big.targets()[0].center();
+        let ray = Ray::new(DVec3::ZERO, (hit_pos - DVec3::ZERO).normalize());
+        let outcome = big.handle_shot(&ray, 1_000_000);
+        assert!(matches!(outcome, ShotOutcome::Hit { .. }));
+        assert_eq!(big.targets().len(), 3);
+    }
+
+    #[test]
+    fn strafe_speed_scenarios_have_distinct_speeds_and_open_movement() {
+        let slow = ScenarioKind::SlowStrafes.rules();
+        let med = ScenarioKind::MediumStrafes.rules();
+        let rapid = ScenarioKind::RapidStrafes.rules();
+        let speed_of = |r: ScenarioRules| match r.motion {
+            MotionProfile::Strafer { speed_range, .. } => speed_range,
+            other => panic!("expected Strafer motion, got {other:?}"),
+        };
+        let [_s_lo, s_hi] = speed_of(slow);
+        let [m_lo, m_hi] = speed_of(med);
+        let [r_lo, _r_hi] = speed_of(rapid);
+        assert!(s_hi < m_lo && m_hi < r_lo, "expected Slow < Medium < Rapid speeds");
+        assert!(slow.player_movement && med.player_movement && rapid.player_movement);
+        for kind in [
+            ScenarioKind::SlowStrafes,
+            ScenarioKind::MediumStrafes,
+            ScenarioKind::RapidStrafes,
+        ] {
+            let depth = kind.arena_depth();
+            assert!(depth.arena_bounds_max[0] >= 18.0);
+        }
+    }
+
+    #[test]
+    fn custom_scenario_config_scales_size_speed_count_and_free_movement() {
+        // Target size scale + count override + free movement on Gridshot
+        let base_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            seed: 7,
+            ..ScenarioConfig::default()
+        });
+        let custom_eng = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            seed: 7,
+            target_size_scale: 1.75,
+            target_count_override: Some(5),
+            allow_free_movement: true,
+            ..ScenarioConfig::default()
+        });
+        assert_eq!(custom_eng.targets().len(), 5);
+        let collider_r = |c: Collider| match c {
+            Collider::Sphere { radius, .. } | Collider::Capsule { radius, .. } => radius,
+            Collider::Aabb { min, max } => (max.x - min.x) * 0.5,
+        };
+        assert!(
+            (collider_r(custom_eng.targets()[0].collider)
+                / collider_r(base_eng.targets()[0].collider)
+                - 1.75)
+                .abs()
+                < 0.01,
+            "target_size_scale should scale spawned radius"
+        );
+        assert!(custom_eng.active_rules().player_movement);
+
+        // Strafe speed scale on MediumStrafes
+        let slow_cfg = ScenarioConfig {
+            kind: ScenarioKind::MediumStrafes,
+            strafe_speed_scale: 0.5,
+            ..ScenarioConfig::default()
+        };
+        let fast_cfg = ScenarioConfig {
+            kind: ScenarioKind::MediumStrafes,
+            strafe_speed_scale: 2.0,
+            ..ScenarioConfig::default()
+        };
+        let slow_spd = match ScenarioEngine::new(slow_cfg).active_rules().motion {
+            MotionProfile::Strafer { speed_range, .. } => speed_range,
+            _ => unreachable!(),
+        };
+        let fast_spd = match ScenarioEngine::new(fast_cfg).active_rules().motion {
+            MotionProfile::Strafer { speed_range, .. } => speed_range,
+            _ => unreachable!(),
+        };
+        assert!((fast_spd[0] / slow_spd[0] - 4.0).abs() < 1e-6);
+        assert!((fast_spd[1] / slow_spd[1] - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gridshot_long_range_spawns_in_60_to_85m_valorant_units() {
+        let mut engine = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::GridshotLongRange,
+            duration_secs: 60.0,
+            seed: 77,
+            ..ScenarioConfig::default()
+        });
+        assert_eq!(engine.targets().len(), 3);
+        let depth = ScenarioKind::GridshotLongRange.arena_depth();
+        assert!((depth.depth_range_m[0] - (-85.0)).abs() < 1e-6);
+        assert!((depth.depth_range_m[1] - (-60.0)).abs() < 1e-6);
+
+        let mut min_dist = f64::INFINITY;
+        let mut max_dist = 0.0_f64;
+        for _ in 0..30 {
+            for t in engine.targets() {
+                let c = t.center();
+                let z_dist = -c.z;
+                assert!(
+                    (60.0..=85.0).contains(&z_dist),
+                    "target z-distance {z_dist}m outside 60-85m VALORANT range"
+                );
+                min_dist = min_dist.min(z_dist);
+                max_dist = max_dist.max(z_dist);
+                if let Collider::Sphere { radius, .. } = t.collider {
+                    let ang = angular_diameter_deg(radius, (c - engine.eye()).length());
+                    assert!(
+                        ang >= MIN_ANGULAR_DIAMETER_DEG - 1e-6,
+                        "angular diameter {ang} below minimum"
+                    );
+                }
+            }
+            // Kill first target to trigger respawn at a new 60-85m depth
+            let c = engine.targets()[0].center();
+            let dir = (c - engine.eye()).normalize();
+            let ray = Ray::new(engine.eye(), dir);
+            let _ = engine.handle_shot(&ray, 1_000_000);
+        }
+        assert!(
+            max_dist - min_dist > 5.0,
+            "expected targets to span across 60-85m range, got {min_dist:.2}m..{max_dist:.2}m"
+        );
+    }
+
+    #[test]
+    fn multiple_target_sizes_variants_tiers_and_varied_mode() {
+        let small = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::GridshotSmall,
+            seed: 10,
+            ..ScenarioConfig::default()
+        });
+        let std = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            seed: 10,
+            ..ScenarioConfig::default()
+        });
+        let big = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::GridshotBig,
+            seed: 10,
+            ..ScenarioConfig::default()
+        });
+        let r_of = |e: &ScenarioEngine| match e.targets()[0].collider {
+            Collider::Sphere { radius, .. } => radius,
+            _ => panic!("expected sphere"),
+        };
+        assert!(r_of(&small) < r_of(&std));
+        assert!(r_of(&std) < r_of(&big));
+
+        // TargetSizeTier has 7 tiers in strictly increasing angular size (excluding Default)
+        assert_eq!(TargetSizeTier::ALL.len(), 7);
+        let tiers = [
+            TargetSizeTier::Micro,
+            TargetSizeTier::FarMicro,
+            TargetSizeTier::Small,
+            TargetSizeTier::Standard,
+            TargetSizeTier::Large,
+            TargetSizeTier::Giant,
+        ];
+        for w in tiers.windows(2) {
+            assert!(w[0].angular_diameter_deg().unwrap() < w[1].angular_diameter_deg().unwrap());
+        }
+
+        // GridshotMultiSize spawns 3 distinct target radii simultaneously
+        let multi = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::GridshotMultiSize,
+            seed: 42,
+            ..ScenarioConfig::default()
+        });
+        assert_eq!(multi.targets().len(), 3);
+        let mut radii: Vec<f64> = multi
+            .targets()
+            .iter()
+            .map(|t| match t.collider {
+                Collider::Sphere { radius, .. } => radius,
+                _ => panic!("expected sphere"),
+            })
+            .collect();
+        radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(
+            radii[2] > radii[0] * 1.5,
+            "expected distinct target sizes in GridshotMultiSize, got {radii:?}"
+        );
+
+        // varied_target_sizes toggle also works on standard Gridshot
+        let varied = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::Gridshot,
+            seed: 42,
+            varied_target_sizes: true,
+            ..ScenarioConfig::default()
+        });
+        let mut v_radii: Vec<f64> = varied
+            .targets()
+            .iter()
+            .map(|t| match t.collider {
+                Collider::Sphere { radius, .. } => radius,
+                _ => panic!("expected sphere"),
+            })
+            .collect();
+        v_radii.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!(
+            v_radii[2] > v_radii[0] * 1.5,
+            "expected varied target sizes when varied_target_sizes=true, got {v_radii:?}"
+        );
     }
 }
