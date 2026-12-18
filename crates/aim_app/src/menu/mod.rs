@@ -186,7 +186,13 @@ pub struct UiState {
     pub program_search: String,
     /// Map whose details panel is open on the Play page.
     pub inspected_scenario: Option<ScenarioKind>,
+    /// Currently selected item in the revamped left sidebar (Map or Drill).
+    pub selected_card: programs::PlayCard,
+    /// When true, the left sidebar shows all maps/drills across both Precision and Movement.
+    pub sidebar_show_all: bool,
     pub scenario_size_tiers: std::collections::HashMap<ScenarioKind, TargetSizeTier>,
+    /// Per-scenario saved customization options keyed by `ScenarioKind::as_str()`.
+    pub mode_options: std::collections::BTreeMap<String, crate::config::ModeOptions>,
     pub countdown_secs: f64,
     pub selected_modes: Vec<ScenarioKind>,
     pub playlist_index: usize,
@@ -226,8 +232,11 @@ impl UiState {
             nav_tab: NavTab::Play,
             program_filter: ProgramFilter::All,
             program_search: String::new(),
-            inspected_scenario: None,
+            inspected_scenario: Some(default_kind),
+            selected_card: programs::PlayCard::Map(default_kind),
+            sidebar_show_all: true,
             scenario_size_tiers: std::collections::HashMap::new(),
+            mode_options: std::collections::BTreeMap::new(),
             countdown_secs: if is_scripted { 0.0 } else { 3.0 },
             selected_modes: vec![default_kind],
             playlist_index: 0,
@@ -295,9 +304,65 @@ impl UiState {
         self.selected_modes.get(self.playlist_index).copied()
     }
 
+    pub fn mode_options_for(&self, kind: ScenarioKind) -> crate::config::ModeOptions {
+        self.mode_options
+            .get(kind.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn mode_options_mut(&mut self, kind: ScenarioKind) -> &mut crate::config::ModeOptions {
+        self.mode_options
+            .entry(kind.as_str().to_string())
+            .or_default()
+    }
+
+    pub fn reset_mode_options(&mut self, kind: ScenarioKind) {
+        self.mode_options.remove(kind.as_str());
+        self.scenario_size_tiers.remove(&kind);
+    }
+
+    pub fn apply_mode_options(&self, kind: ScenarioKind, cfg: &mut ScenarioConfig) {
+        let opts = self.mode_options_for(kind);
+        let tier = if opts.size_tier != TargetSizeTier::Default {
+            opts.size_tier
+        } else {
+            self.size_tier_for(kind)
+        };
+        cfg.size_tier = if kind.supports_size_tier() {
+            tier
+        } else {
+            TargetSizeTier::Default
+        };
+        if (opts.target_size_scale - 1.0).abs() > 1e-6 {
+            cfg.target_size_scale = opts.target_size_scale;
+        }
+        cfg.distance_override_m = opts.distance_override_m;
+        if (opts.strafe_speed_scale - 1.0).abs() > 1e-6 {
+            cfg.strafe_speed_scale = opts.strafe_speed_scale;
+        }
+        if let Some(secs) = opts.duration_secs {
+            cfg.duration_secs = secs.clamp(5.0, 300.0);
+        }
+        if opts.target_count_override.is_some() {
+            cfg.target_count_override = opts.target_count_override;
+        }
+        if opts.varied_target_sizes {
+            cfg.varied_target_sizes = true;
+        }
+        if opts.allow_free_movement {
+            cfg.allow_free_movement = true;
+        }
+    }
+
     pub fn size_tier_for(&self, kind: ScenarioKind) -> TargetSizeTier {
         if !kind.supports_size_tier() {
             return TargetSizeTier::Default;
+        }
+        if let Some(opts) = self.mode_options.get(kind.as_str())
+            && opts.size_tier != TargetSizeTier::Default
+        {
+            return opts.size_tier;
         }
         self.scenario_size_tiers
             .get(&kind)
@@ -308,8 +373,12 @@ impl UiState {
     pub fn set_size_tier_for(&mut self, kind: ScenarioKind, tier: TargetSizeTier) {
         if !kind.supports_size_tier() || tier == TargetSizeTier::Default {
             self.scenario_size_tiers.remove(&kind);
+            if let Some(opts) = self.mode_options.get_mut(kind.as_str()) {
+                opts.size_tier = TargetSizeTier::Default;
+            }
         } else {
             self.scenario_size_tiers.insert(kind, tier);
+            self.mode_options_mut(kind).size_tier = tier;
         }
     }
 
@@ -779,6 +848,8 @@ pub fn reset_customizations_to_default(
     scenario_cfg.duration_secs = ScenarioConfig::default().duration_secs;
     scenario_cfg.size_tier = TargetSizeTier::Default;
     scenario_cfg.varied_target_sizes = false;
+    scenario_cfg.distance_override_m = None;
+    ui_state.mode_options.clear();
     scenario_cfg.target_size_scale = 1.0;
     scenario_cfg.strafe_speed_scale = 1.0;
     scenario_cfg.allow_free_movement = false;

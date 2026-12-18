@@ -281,6 +281,7 @@ impl AimApp {
 
         let mut ui_state = UiState::new(scenario_cfg.kind, is_scripted);
         ui_state.weapon = cfg.weapon;
+        ui_state.mode_options = cfg.mode_options.clone();
         ui_state.finder_cfg.mousepad_cm = cfg.mousepad_cm;
         ui_state.drill = crate::menu::drills::DrillUi::load(
             cfg.user_prefs_path
@@ -974,6 +975,7 @@ impl AimApp {
             bounds_mode: self.scenario_cfg.bounds_mode,
             show_boundary_walls: self.show_boundary_walls,
             varied_target_sizes: self.scenario_cfg.varied_target_sizes,
+            mode_options: self.ui_state.mode_options.clone(),
         };
         match save_user_prefs(path, &prefs) {
             Ok(()) => {
@@ -1331,7 +1333,7 @@ impl AimApp {
                 self.ui_state.playlist_results.clear();
                 if let Some(kind) = self.ui_state.current_playlist_mode() {
                     self.scenario_cfg.kind = kind;
-                    self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
+                    self.ui_state.apply_mode_options(kind, &mut self.scenario_cfg);
                     self.start_round_with_countdown();
                 }
             }
@@ -1430,7 +1432,7 @@ impl AimApp {
                     self.ui_state.playlist_index += 1;
                     if let Some(kind) = self.ui_state.current_playlist_mode() {
                         self.scenario_cfg.kind = kind;
-                        self.scenario_cfg.size_tier = self.ui_state.size_tier_for(kind);
+                        self.ui_state.apply_mode_options(kind, &mut self.scenario_cfg);
                         self.start_round_with_countdown();
                     }
                 }
@@ -2127,7 +2129,7 @@ impl AimApp {
             hitmarker_alpha: self.hitmarker.alpha,
             show_crosshair: !ui_interactive && (self.is_scripted || !self.round_finished()),
         };
-        let mut depth = self.engine.config().kind.arena_depth();
+        let mut depth = self.engine.effective_arena_depth();
         if let Some(drill) = &self.drill {
             let (min, max) = drill.arena_bounds();
             depth.arena_bounds_min = min;

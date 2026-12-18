@@ -188,6 +188,48 @@ impl HudMode {
     }
 }
 
+/// Per-scenario persisted customization options (target size, distance 5-85m, speed, count, etc.).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeOptions {
+    pub size_tier: aim_core::scenario::TargetSizeTier,
+    pub target_size_scale: f64,
+    pub distance_override_m: Option<f64>,
+    pub strafe_speed_scale: f64,
+    pub duration_secs: Option<f64>,
+    pub target_count_override: Option<usize>,
+    pub varied_target_sizes: bool,
+    pub allow_free_movement: bool,
+}
+
+impl Default for ModeOptions {
+    fn default() -> Self {
+        Self {
+            size_tier: aim_core::scenario::TargetSizeTier::Default,
+            target_size_scale: 1.0,
+            distance_override_m: None,
+            strafe_speed_scale: 1.0,
+            duration_secs: None,
+            target_count_override: None,
+            varied_target_sizes: false,
+            allow_free_movement: false,
+        }
+    }
+}
+
+impl ModeOptions {
+    pub fn is_default(&self) -> bool {
+        self.size_tier == aim_core::scenario::TargetSizeTier::Default
+            && (self.target_size_scale - 1.0).abs() < 1e-6
+            && self.distance_override_m.is_none()
+            && (self.strafe_speed_scale - 1.0).abs() < 1e-6
+            && self.duration_secs.is_none()
+            && self.target_count_override.is_none()
+            && !self.varied_target_sizes
+            && !self.allow_free_movement
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GameProfileEntry {
     pub in_game_sens: f64,
@@ -409,6 +451,8 @@ pub struct UserPrefs {
     pub show_boundary_walls: bool,
     /// Spawn mixed target sizes simultaneously in any scenario.
     pub varied_target_sizes: bool,
+    /// Per-scenario saved customization options keyed by `ScenarioKind::as_str()`.
+    pub mode_options: BTreeMap<String, ModeOptions>,
 }
 
 impl<'de> Deserialize<'de> for UserPrefs {
@@ -442,6 +486,7 @@ impl<'de> Deserialize<'de> for UserPrefs {
             bounds_mode: Option<serde_json::Value>,
             show_boundary_walls: Option<serde_json::Value>,
             varied_target_sizes: Option<serde_json::Value>,
+            mode_options: Option<serde_json::Value>,
         }
 
         fn field_or<T: serde::de::DeserializeOwned>(
@@ -480,6 +525,7 @@ impl<'de> Deserialize<'de> for UserPrefs {
             bounds_mode: field_or(raw.bounds_mode, def.bounds_mode),
             show_boundary_walls: field_or(raw.show_boundary_walls, def.show_boundary_walls),
             varied_target_sizes: field_or(raw.varied_target_sizes, def.varied_target_sizes),
+            mode_options: field_or(raw.mode_options, def.mode_options),
         })
     }
 }
@@ -515,6 +561,7 @@ impl Default for UserPrefs {
             bounds_mode: PlayerBoundsMode::OpenArena,
             show_boundary_walls: true,
             varied_target_sizes: false,
+            mode_options: BTreeMap::new(),
         }
     }
 }
@@ -876,6 +923,7 @@ pub struct AppConfig {
     pub countdown_secs: f64,
     pub mousepad_cm: f64,
     pub game_profiles: BTreeMap<String, GameProfileEntry>,
+    pub mode_options: BTreeMap<String, ModeOptions>,
     pub show_boundary_walls: bool,
     pub user_prefs_path: Option<PathBuf>,
     pub prefs_load_warning: Option<String>,
@@ -928,6 +976,7 @@ impl Default for AppConfig {
             countdown_secs: 3.0,
             mousepad_cm: 0.0,
             game_profiles: BTreeMap::new(),
+            mode_options: BTreeMap::new(),
             show_boundary_walls: true,
             user_prefs_path: None,
             prefs_load_warning: None,
@@ -2409,6 +2458,10 @@ pub(crate) fn parse_and_load_with_env_and_loader(
                 });
             profiles
         },
+        mode_options: loaded_prefs
+            .as_ref()
+            .map(|p| p.mode_options.clone())
+            .unwrap_or_default(),
         show_boundary_walls: loaded_prefs
             .as_ref()
             .map_or(true, |p| p.show_boundary_walls),

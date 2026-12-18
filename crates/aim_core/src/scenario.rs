@@ -1259,6 +1259,25 @@ impl ScenarioKind {
         }
     }
 
+    /// Arena depth configuration adjusted for a custom target distance override (in meters, 3..=90m).
+    pub fn arena_depth_with_distance(self, distance_override_m: Option<f64>) -> ArenaDepthConfig {
+        let mut depth = self.arena_depth();
+        if let Some(raw_d) = distance_override_m
+            && raw_d.is_finite()
+        {
+            let d = raw_d.clamp(3.0, 90.0);
+            let df = d as f32;
+            let half_x = (df * 0.34).max(depth.arena_bounds_max[0]).max(8.0);
+            let max_y = (df * 0.24).max(depth.arena_bounds_max[1]).max(7.0);
+            let back_z = depth.arena_bounds_min[2].min(-(df + 7.0));
+            depth.arena_bounds_min = [-half_x, depth.arena_bounds_min[1], back_z];
+            depth.arena_bounds_max = [half_x, max_y, depth.arena_bounds_max[2].max(6.0)];
+            depth.nominal_distance_m = d;
+            depth.depth_range_m = [-d, -d];
+        }
+        depth
+    }
+
     pub fn supports_size_tier(self) -> bool {
         !self.is_tracking() && matches!(self.rules().archetype, BotArchetype::Sphere)
     }
@@ -3475,6 +3494,9 @@ pub struct ScenarioConfig {
     pub bounds_mode: PlayerBoundsMode,
     #[serde(default)]
     pub varied_target_sizes: bool,
+    /// Optional custom target distance in meters (VALORANT 1:1 meter units, clamped to 3..=90m).
+    #[serde(default)]
+    pub distance_override_m: Option<f64>,
 }
 
 impl ScenarioConfig {
@@ -3493,6 +3515,12 @@ impl ScenarioConfig {
             1.0
         }
     }
+
+    pub fn sanitized_distance_override_m(&self) -> Option<f64> {
+        self.distance_override_m
+            .filter(|d| d.is_finite())
+            .map(|d| d.clamp(3.0, 90.0))
+    }
 }
 
 impl Default for ScenarioConfig {
@@ -3508,6 +3536,7 @@ impl Default for ScenarioConfig {
             target_count_override: None,
             bounds_mode: PlayerBoundsMode::OpenArena,
             varied_target_sizes: false,
+            distance_override_m: None,
         }
     }
 }
@@ -4268,10 +4297,260 @@ impl ScenarioEngine {
         engine
     }
 
+    pub fn effective_arena_depth(&self) -> ArenaDepthConfig {
+        self.config
+            .kind
+            .arena_depth_with_distance(self.config.sanitized_distance_override_m())
+    }
+
     pub fn active_rules(&self) -> ScenarioRules {
         let mut rules = self
             .custom_rules
             .unwrap_or_else(|| self.config.kind.rules());
+        if let Some(dist_m) = self.config.sanitized_distance_override_m() {
+            let base_dist = self.config.kind.arena_depth().nominal_distance_m.max(1.0);
+            let z_scale = (dist_m / base_dist).clamp(0.25, 12.0);
+            let y_scale = (0.45 + 0.55 * z_scale).min(z_scale).clamp(0.45, 5.0);
+            let shift_box = |bmin: DVec3, bmax: DVec3| -> (DVec3, DVec3) {
+                let half_z = ((bmax.z - bmin.z) * 0.5).abs().min(dist_m * 0.15);
+                let new_min = DVec3::new(
+                    bmin.x * z_scale,
+                    bmin.y.max(0.55),
+                    (-dist_m - half_z).min(-2.5),
+                );
+                let new_max = DVec3::new(
+                    bmax.x * z_scale,
+                    (bmin.y.max(0.55) + (bmax.y - bmin.y).max(0.1) * y_scale).max(bmax.y),
+                    (-dist_m + half_z).min(-2.0),
+                );
+                (new_min, new_max)
+            };
+            rules.spawner = match rules.spawner {
+                SpawnerKind::Grid {
+                    cols,
+                    rows,
+                    origin,
+                    step_x,
+                    step_y,
+                    ..
+                } => SpawnerKind::Grid {
+                    cols,
+                    rows,
+                    origin: DVec3::new(origin.x * z_scale, origin.y.max(0.65), -dist_m),
+                    step_x: step_x * z_scale,
+                    step_y: step_y * y_scale,
+                    z_range: None,
+                },
+                SpawnerKind::Area {
+                    min,
+                    max,
+                    min_separation,
+                } => {
+                    let (nmin, nmax) = shift_box(min, max);
+                    SpawnerKind::Area {
+                        min: nmin,
+                        max: nmax,
+                        min_separation: min_separation * z_scale.min(3.0),
+                    }
+                }
+                SpawnerKind::FixedPoint { pos, radius } => SpawnerKind::FixedPoint {
+                    pos: DVec3::new(pos.x * z_scale, pos.y, -dist_m),
+                    radius,
+                },
+                SpawnerKind::AlternatingAnchor {
+                    anchor,
+                    min_dist,
+                    max_dist,
+                    bounds_x,
+                    bounds_y,
+                } => SpawnerKind::AlternatingAnchor {
+                    anchor: DVec3::new(anchor.x * z_scale, anchor.y, -dist_m),
+                    min_dist: min_dist * z_scale,
+                    max_dist: max_dist * z_scale,
+                    bounds_x: [bounds_x[0] * z_scale, bounds_x[1] * z_scale],
+                    bounds_y,
+                },
+                SpawnerKind::Ring360 {
+                    center,
+                    radius_range,
+                    height_range,
+                } => {
+                    let span = ((radius_range[1] - radius_range[0]) * 0.5).abs().min(dist_m * 0.25);
+                    SpawnerKind::Ring360 {
+                        center,
+                        radius_range: [(dist_m - span).max(2.5), dist_m + span],
+                        height_range,
+                    }
+                }
+                SpawnerKind::Chain {
+                    min,
+                    max,
+                    step_range,
+                } => {
+                    let (nmin, nmax) = shift_box(min, max);
+                    SpawnerKind::Chain {
+                        min: nmin,
+                        max: nmax,
+                        step_range: [step_range[0] * z_scale, step_range[1] * z_scale],
+                    }
+                }
+            };
+            rules.motion = match rules.motion {
+                MotionProfile::Static => MotionProfile::Static,
+                MotionProfile::Strafer {
+                    speed_range,
+                    interval_range,
+                    dampener,
+                    reverse_on_hit,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    let (nmin, nmax) = shift_box(bounds_min, bounds_max);
+                    MotionProfile::Strafer {
+                        speed_range,
+                        interval_range,
+                        dampener,
+                        reverse_on_hit,
+                        bounds_min: nmin,
+                        bounds_max: nmax,
+                    }
+                }
+                MotionProfile::SourceStrafe {
+                    speed_range,
+                    accelerate,
+                    friction,
+                    stop_speed,
+                    interval_range,
+                    is_3d,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    let (nmin, nmax) = shift_box(bounds_min, bounds_max);
+                    MotionProfile::SourceStrafe {
+                        speed_range,
+                        accelerate,
+                        friction,
+                        stop_speed,
+                        interval_range,
+                        is_3d,
+                        bounds_min: nmin,
+                        bounds_max: nmax,
+                    }
+                }
+                MotionProfile::CircleTrack {
+                    center,
+                    radius_x,
+                    radius_y,
+                    angular_speed,
+                } => MotionProfile::CircleTrack {
+                    center: DVec3::new(center.x * z_scale, center.y, -dist_m),
+                    radius_x: radius_x * z_scale,
+                    radius_y: radius_y * y_scale,
+                    angular_speed,
+                },
+                MotionProfile::RandomPath {
+                    speed_range,
+                    turn_interval_range,
+                    steering_rate,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    let (nmin, nmax) = shift_box(bounds_min, bounds_max);
+                    MotionProfile::RandomPath {
+                        speed_range,
+                        turn_interval_range,
+                        steering_rate,
+                        bounds_min: nmin,
+                        bounds_max: nmax,
+                    }
+                }
+                MotionProfile::ForwardBack {
+                    speed_range,
+                    interval_range,
+                    bounds_z,
+                } => {
+                    let span = ((bounds_z[1] - bounds_z[0]) * 0.5).abs().min(dist_m * 0.35);
+                    MotionProfile::ForwardBack {
+                        speed_range,
+                        interval_range,
+                        bounds_z: [(-dist_m - span).min(-2.5), (-dist_m + span).min(-2.0)],
+                    }
+                }
+                MotionProfile::Chasing {
+                    orbit_speed,
+                    dist_range,
+                    anchor,
+                } => {
+                    let span = ((dist_range[1] - dist_range[0]) * 0.5).abs().min(dist_m * 0.25);
+                    MotionProfile::Chasing {
+                        orbit_speed,
+                        dist_range: [(dist_m - span).max(2.5), dist_m + span],
+                        anchor,
+                    }
+                }
+                MotionProfile::Glider {
+                    cruise_range,
+                    boost_speed,
+                    boost_interval_range,
+                    gravity,
+                    hover_y,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    let (nmin, nmax) = shift_box(bounds_min, bounds_max);
+                    MotionProfile::Glider {
+                        cruise_range,
+                        boost_speed,
+                        boost_interval_range,
+                        gravity,
+                        hover_y,
+                        bounds_min: nmin,
+                        bounds_max: nmax,
+                    }
+                }
+                MotionProfile::Chaos {
+                    speed_range,
+                    flip_interval_range,
+                    dash_chance,
+                    dash_speed,
+                    snap_rate,
+                    bounds_min,
+                    bounds_max,
+                } => {
+                    let (nmin, nmax) = shift_box(bounds_min, bounds_max);
+                    MotionProfile::Chaos {
+                        speed_range,
+                        flip_interval_range,
+                        dash_chance,
+                        dash_speed,
+                        snap_rate,
+                        bounds_min: nmin,
+                        bounds_max: nmax,
+                    }
+                }
+                MotionProfile::Whirl {
+                    anchor,
+                    radius_range,
+                    angular_speed_range,
+                    arc_half_rad,
+                    flip_interval_range,
+                    bob_amp,
+                    base_y,
+                } => {
+                    let span = ((radius_range[1] - radius_range[0]) * 0.5).abs().min(dist_m * 0.25);
+                    MotionProfile::Whirl {
+                        anchor,
+                        radius_range: [(dist_m - span).max(2.5), dist_m + span],
+                        angular_speed_range,
+                        arc_half_rad,
+                        flip_interval_range,
+                        bob_amp,
+                        base_y,
+                    }
+                }
+                other => other,
+            };
+        }
         if self.config.allow_free_movement {
             rules.player_movement = true;
         }
@@ -4830,7 +5109,7 @@ impl ScenarioEngine {
     }
 
     fn clamp_player_to_arena_and_cover(&mut self, rules: &ScenarioRules) {
-        let depth = self.config.kind.arena_depth();
+        let depth = self.effective_arena_depth();
         let pad = SCENARIO_PLAYER_RADIUS;
         let min_x = (f64::from(depth.arena_bounds_min[0]) + pad).min(0.0);
         let max_x = (f64::from(depth.arena_bounds_max[0]) - pad).max(0.0);
@@ -5387,6 +5666,7 @@ impl ScenarioEngine {
         if self.custom_rules.is_none()
             && self.config.target_count_override.is_none()
             && !self.config.varied_target_sizes
+            && self.config.distance_override_m.is_none()
         {
             let rules = self.active_rules();
             match self.config.kind {
@@ -5840,6 +6120,7 @@ impl ScenarioEngine {
         if self.custom_rules.is_none()
             && self.config.target_count_override.is_none()
             && !self.config.varied_target_sizes
+            && self.config.distance_override_m.is_none()
         {
             match self.config.kind {
                 ScenarioKind::Gridshot
@@ -10484,5 +10765,37 @@ mod tests {
             v_radii[2] > v_radii[0] * 1.5,
             "expected varied target sizes when varied_target_sizes=true, got {v_radii:?}"
         );
+    }
+
+    #[test]
+    fn distance_override_scales_gridshot_and_tracking_from_5m_to_80m() {
+        for dist_m in [5.0_f64, 25.0, 60.0, 80.0] {
+            let engine = ScenarioEngine::new(ScenarioConfig {
+                kind: ScenarioKind::Gridshot,
+                seed: 12,
+                distance_override_m: Some(dist_m),
+                size_tier: TargetSizeTier::Large,
+                ..ScenarioConfig::default()
+            });
+            assert_eq!(engine.targets().len(), 3);
+            let depth = engine.effective_arena_depth();
+            assert!((depth.nominal_distance_m - dist_m).abs() < 1e-6);
+            assert!(depth.arena_bounds_min[2] <= -(dist_m as f32 + 5.0));
+            for t in engine.targets() {
+                let z_dist = -t.center().z;
+                assert!(
+                    (z_dist - dist_m).abs() < 1e-6,
+                    "expected Gridshot target at {dist_m}m, got {z_dist}m"
+                );
+            }
+        }
+        // Tracking scenario also shifts cleanly to custom distance
+        let track = ScenarioEngine::new(ScenarioConfig {
+            kind: ScenarioKind::SlowStrafes,
+            seed: 5,
+            distance_override_m: Some(45.0),
+            ..ScenarioConfig::default()
+        });
+        assert!((-track.targets()[0].center().z - 45.0).abs() < 1e-6);
     }
 }
